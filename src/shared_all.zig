@@ -65,3 +65,9 @@ var shared_env_request_override: std.atomic.Value(?*const env_mod.RequestTable) 
 export fn mlx_serve_shared_env_request_override() callconv(.c) *anyopaque {
     return @ptrCast(&shared_env_request_override);
 }
+
+const dspark_mod = @import("engines/mlx/spec/dspark.zig");
+var shared_dspark_costs: dspark_mod.SharedCosts = .{};
+export fn mlx_serve_shared_dspark_costs() callconv(.c) *anyopaque {
+    return @ptrCast(&shared_dspark_costs);
+}

@@ -50,9 +50,9 @@ pub fn verifyArgmax(logits: mlx.mlx_array, mask: ?mlx.mlx_array, s: mlx.mlx_stre
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
         try mlx.check(mlx.mlx_where(&masked, m, neg_inf, logits, s));
-        try mlx.check(mlx.mlx_argmax_axis(&out, masked, 2, false, s));
+        try mlx.check(mlx.mlx_argmax_axis(&out, masked, -1, false, s));
     } else {
-        try mlx.check(mlx.mlx_argmax_axis(&out, logits, 2, false, s));
+        try mlx.check(mlx.mlx_argmax_axis(&out, logits, -1, false, s));
     }
     return .{ .arr = out };
 }

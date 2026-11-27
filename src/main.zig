@@ -1059,6 +1059,50 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--woa-fast-mode") and i + 1 < args.len) {
             i += 1;
             env.set(.MLX_SERVE_DSV41_WOA_FAST, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-delta") and i + 1 < args.len) {
+            i += 1;
+            const ddelta = @import("plugins/deepseek_v41/decode/dspark_delta.zig");
+            const path_z = std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom");
+            const max_b = @import("plugins/deepseek_v41/deepseek_v41.zig").VERIFY_MAX_DRAFTS;
+            _ = ddelta.validateFile(std.heap.page_allocator, path_z, max_b) catch |e| {
+                log.err("--dspark-delta {s}: {t}\n", .{ args[i], e });
+                std.process.exit(1);
+            };
+            env.set(.MLX_SERVE_DSV41_DSPARK_DELTA, path_z.ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-grow") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSPARK_GROW, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-copy-rows") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSPARK_COPY_ROWS, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-timing")) {
+            env.set(.MLX_SERVE_DSPARK_TIMING, "1");
+        } else if (std.mem.eql(u8, args[i], "--dspark-warm")) {
+            env.set(.MLX_SERVE_DSPARK_WARM, "1");
+        } else if (std.mem.eql(u8, args[i], "--dspark-pay-model")) {
+            env.set(.MLX_SERVE_DSPARK_PAY_MODEL, "1");
+        } else if (std.mem.eql(u8, args[i], "--dspark-overlap")) {
+            env.set(.MLX_SERVE_DSPARK_OVERLAP, "1");
+        } else if (std.mem.eql(u8, args[i], "--dspark-queue") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSPARK_QUEUE, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-costs") and i + 1 < args.len) {
+            i += 1;
+            @import("engines/mlx/spec/dspark.zig").loadCosts(std.heap.page_allocator, args[i]) catch |e| {
+                log.err("--dspark-costs {s}: {t}\n", .{ args[i], e });
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--dspark-draft-ratio") and i + 1 < args.len) {
+            i += 1;
+            const r = std.fmt.parseFloat(f32, args[i]) catch {
+                log.err("--dspark-draft-ratio: invalid float '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            if (!(r > 0) or !std.math.isFinite(r)) {
+                log.err("--dspark-draft-ratio: must be > 0, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            @import("engines/mlx/spec/dspark.zig").setMeasuredDraftRatio(r);
         } else if (std.mem.eql(u8, args[i], "--dspark-grow-policy")) {
             env.set(.MLX_SERVE_DSPARK_GROW_POLICY, "1");
         } else if (std.mem.eql(u8, args[i], "--dspark-grow-policy-parts") and i + 1 < args.len) {

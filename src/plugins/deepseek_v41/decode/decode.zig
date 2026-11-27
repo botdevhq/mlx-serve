@@ -18,6 +18,7 @@ pub const moe_up = @import("moe_up.zig");
 pub const moe_fp4 = @import("moe_fp4.zig");
 pub const hybrid_fused = @import("hybrid_fused.zig");
 pub const vexact_qmv = @import("vexact_qmv.zig");
+pub const dspark_delta = @import("dspark_delta.zig");
 pub const moe_down = @import("moe_down.zig");
 
 const dsv41 = @import("../deepseek_v41.zig");

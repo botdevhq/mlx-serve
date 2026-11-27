@@ -551,11 +551,20 @@ pub fn moduleRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
 pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.Dsv41Model) !?DrafterStepResult {
     const t1 = self.next_token_id;
     const idx = try self.mtpLookupIndex(allocator);
-    const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
-    const longest = dsparkCopyLen(found, self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl));
+    const capped = env.span(.MLX_SERVE_DSPARK_COPY_ROWS) != null;
+    const drafts = if (capped)
+        copyDraftLimit(dsv41_mod.maxVerifyDrafts(mdl), dsv41_mod.fusedVerifyRows(), exactSchedule(self))
+    else
+        dsv41_mod.maxVerifyDrafts(mdl);
+    if (drafts == 0) return null;
+    const found = idx.matchBest(t1, @intCast(drafts));
+    // A capped copy (`--dspark-copy-rows`) may be as long as the stage block: it still skips the stage forward.
+    const min_copy = if (capped) copyThreshold(mdl.ds_block, drafts) else dsv41_mod.copyBlock(mdl);
+    const longest = dsparkCopyLen(found, self.max_tokens -| self.completion_tokens -| 1, min_copy);
     if (longest == 0) return null;
     const n = sizedCopyLen(self, longest, found.?.suffix);
     if (n == 0) return null;
+    var watch = if (DsparkTiming.on()) io_util.Stopwatch.init(self.timer.io) else null;
     const ids = try allocator.alloc(u32, n + 1);
     ids[0] = t1;
     @memcpy(ids[1..], found.?.draft[0..n]);
@@ -567,6 +576,15 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &copy)
     else
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap);
+    if (watch) |*w| {
+        const rows = n + 1;
+        if (rows >= 6 and rows <= 8) {
+            const bucket = &self.dspark_time.copy[rows - 6];
+            bucket.rounds += 1;
+            bucket.tokens += 1 + round.accepted;
+            bucket.ns += w.read();
+        }
+    }
     self.noteCopy(n, round.accepted);
     if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
     return self.commitDsparkRound(allocator, round, st.n);
@@ -583,6 +601,44 @@ fn sizedCopyLen(self: *Generator, longest: usize, suffix: u32) usize {
 
 fn copySizing() bool {
     return !env.present(.DSV41_COPY_SIZE) or env.on(.DSV41_COPY_SIZE);
+}
+
+const default_copy_rows = 6;
+const max_wide_copy_rows = 8;
+const smooth_rows = 8;
+
+/// An unset or malformed cap keeps the served six-row policy. Count t1 in the cap.
+pub fn copyDrafts(max: usize) usize {
+    if (max == 0) return 0;
+    const rows = if (env.span(.MLX_SERVE_DSPARK_COPY_ROWS)) |v|
+        std.fmt.parseInt(usize, v, 10) catch default_copy_rows
+    else
+        default_copy_rows;
+    return @min(max, @max(rows, 2) - 1);
+}
+
+fn copyDraftLimit(max: usize, fused_rows: usize, exact: bool) usize {
+    const drafts = copyDrafts(max);
+    if (drafts < default_copy_rows or drafts >= max_wide_copy_rows) return drafts;
+    // R7 and R8 require the corresponding fused dispatch. Ordinary stochastic
+    // acceptance draws by round and cannot reproduce a stream across shapes.
+    return @min(drafts, if (exact) fused_rows -| 1 else default_copy_rows - 1);
+}
+
+fn copyThreshold(block: usize, drafts: usize) usize {
+    // Widening the cap must still accept a six-row match at a span or budget boundary.
+    const minimum = if (drafts < max_wide_copy_rows) @min(drafts, default_copy_rows - 1) else drafts;
+    return @min(block, minimum -| 1);
+}
+
+pub fn exactSchedule(self: *const Generator) bool {
+    const vx = dsv41_mod.verify_exact;
+    if (vx.mask() & vx.servedBits() != vx.servedBits()) return false;
+    return !self.dspark_stochastic or (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling));
+}
+
+pub fn smoothFor(self: *const Generator) bool {
+    return costsSlot().smooth and exactSchedule(self);
 }
 
 /// One DSpark round on module `mod` (deepseek_v4 or deepseek_v41, which
@@ -605,6 +661,7 @@ pub fn dsparkStep(self: *Generator, allocator: std.mem.Allocator, comptime mod: 
 pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     const tok = (try self.next(allocator)) orelse return null;
     self.dspark_plain += 1;
+    self.dspark_time.last_end = null;
     const pol = &self.dspark_pol.?;
     // A served drafter's plain steps fade its counts; a module's time the plain step.
     if (pol.rounds) |*ctl| ctl.acc.idle();
@@ -636,43 +693,490 @@ fn msSince(w: *const io_util.Stopwatch) f32 {
 /// for (none = the trunk token alone), and teach the calibration and the drafting backoff what it bought.
 pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.Dsv41Model) !?DrafterStepResult {
     const watch = io_util.Stopwatch.init(self.timer.io);
+    const timing = DsparkTiming.on();
+    if (timing) if (self.dspark_time.last_end) |*w| {
+        self.dspark_time.gap_ns += w.read();
+        self.dspark_time.gaps += 1;
+    };
+    const wait0 = mdl.ds_wait_ns;
     const pol = &self.dspark_pol.?;
     const st = &mdl.dec_state.?;
     const t1 = self.next_token_id;
+    const hits0 = mdl.ds_prefetch_hits;
+    const miss0 = mdl.ds_prefetch_misses;
+    // `--dspark-grow K`: after a round that kept its whole block (or via GrowGate / dynamic B in {3,5,7} when
+    // `--dspark-grow-policy` + `--dspark-delta` are active), draft K; the row choice below still decides what is
+    // verified, and whatever it leaves out is dropped unverified (never committed).
+    const grow = DsparkTiming.growBlock();
+    const use_ema_grow = growPolicyEmaGrow();
+    const use_dink = growPolicyDinkelbach();
+    const dynamic_b = dynamicBlockEnabled(mdl.hasDsparkDelta());
+    const trained_base = mdl.ds_block;
+    const req_block: usize = if (dynamic_b)
+        (if (self.dspark_next_block > 0) self.dspark_next_block else trained_base)
+    else if (grow != null and self.dspark_grow_next)
+        grow.?
+    else
+        trained_base;
+    const grown = grow != null and req_block > trained_base;
+    mdl.ds_draft_block = if (req_block != trained_base) req_block else 0;
+    defer mdl.ds_draft_block = 0;
+    const block = mdl.draftBlock();
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
-    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
-    // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
+    self.dspark_time.prefetch_hits += mdl.ds_prefetch_hits - hits0;
+    self.dspark_time.prefetch_misses += mdl.ds_prefetch_misses - miss0;
+    const smooth = smoothFor(self);
+    const prices = policyCostsFor(smooth, pol.plain.ms, use_dink);
+    const d_ms = policyDraftMs(block, pol.plain.ms, use_dink);
+    const available = if (smooth) @min(d.len, smooth_rows - 1, dsv41_mod.fusedVerifyRows() - 1, dsv41_mod.maxVerifyDrafts(mdl)) else d.len;
+    d.len = if (use_dink)
+        verifyDraftsDinkelbach(d.confidence[0..available], &pol.calib, &prices, d_ms, pol.dinkelbach.lambda(pol.plain.ms))
+    else
+        verifyDraftsAt(d.confidence[0..available], &pol.calib, &prices);
     d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
+    // Without a measured ladder the built-in prior/512 ladders know nothing of the op-chain cliff past fused rows.
+    if (!smooth and measuredCosts() == null) d.len = @min(d.len, dsv41_mod.fusedVerifyRows() - 1);
+    const verified_rows: u32 = @intCast(d.len + 1);
+    // The block the next round drafts if this one keeps every draft it verifies.
+    const next_block: usize = if (dynamic_b) blk: {
+        const nb = pol.grow_gate.peekNextBlock(verified_rows, @intCast(d.len), trained_base, grow orelse trained_base, true);
+        break :blk if (nb != trained_base) nb else 0;
+    } else if (grow) |g| (if (use_ema_grow)
+        (if (pol.grow_gate.peekNext(@intCast(d.len))) g else 0)
+    else
+        (if (d.len == block) g else 0)) else 0;
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
+    // `--dspark-queue P`: the next draft goes on the GPU behind this verify when every draft is kept with
+    // calibrated probability >= P (a one-row round always) and the budget leaves a next round.
+    const queue = !self.dspark_stochastic and queueWorth(d.confidence[0..d.len], &pol.calib, DsparkTiming.queueMin()) and
+        self.completion_tokens + d.len + 2 < self.max_tokens;
     const verify_watch = io_util.Stopwatch.init(self.timer.io);
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d)
+    else if (queue)
+        try dsv41_mod.dsparkRoundQueued(mdl, allocator, st, t1, &d, cap, next_block)
     else
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
     const verify_ms = msSince(&verify_watch);
-    if (d.len == 0) samplePlainMs(self, verify_ms);
+    if (d.len == 0 and !queue) samplePlainMs(self, verify_ms);
+    if (queue) {
+        self.dspark_time.queued += 1;
+        if (round.accepted == d.len) self.dspark_time.queued_kept += 1;
+    }
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;
         pol.calib.observe(sigmoid(c), k < round.accepted);
     }
+    if (dynamic_b) {
+        const nb = pol.grow_gate.observeRound(verified_rows, round.accepted, trained_base, grow orelse trained_base, true);
+        self.dspark_next_block = nb;
+        self.dspark_grow_next = grow != null and nb > trained_base;
+    } else {
+        self.dspark_next_block = 0;
+        self.dspark_grow_next = if (use_ema_grow)
+            (grow != null and pol.grow_gate.observe(round.accepted))
+        else
+            (next_block > 0 and round.accepted == d.len);
+    }
+    self.dspark_time.recordPositions(d.len, round.accepted, grown, trained_base);
     self.dspark_stats.record(@intCast(d.len), round.accepted);
-    pol.drafting.record(@as(f32, @floatFromInt(round.tokens.len)) * pol.plain.ms, msSince(&watch));
+    if (use_dink) pol.dinkelbach.observe(@intCast(round.tokens.len), d_ms + prices[d.len + 1], pol.plain.ms);
+    const wall_ns = watch.read();
+    const wall_ms = @as(f32, @floatFromInt(wall_ns)) / @as(f32, std.time.ns_per_ms);
+    // `--dspark-pay-model`: the backoff prices the round from the verify ladder and the draft's share instead of the
+    // wall clock: the same tokens give the same decision every run (plain_ms scales both sides and cancels).
+    const spent_ms = if (DsparkTiming.payModel()) d_ms + prices[d.len + 1] else wall_ms;
+    pol.drafting.record(@as(f32, @floatFromInt(round.tokens.len)) * pol.plain.ms, spent_ms);
+    if (timing) {
+        self.dspark_time.record(d.len + 1, wall_ns, mdl.ds_draft_ns, round.phases.verify_ns, round.phases.rollback_ns, mdl.ds_wait_ns - wait0);
+        self.dspark_time.last_end = io_util.Stopwatch.init(self.timer.io);
+    }
+    // `--dspark-overlap`: the next round's draft starts on the GPU now, while the scheduler streams and checks stops.
+    // Only when the next round will draft and the budget leaves one; a stop, a grammar or a slot switch drops it.
+    if (!queue and DsparkTiming.overlap() and pol.drafting.owed == 0 and self.completion_tokens + round.tokens.len + 1 < self.max_tokens) {
+        const pf_block: usize = if (dynamic_b)
+            (if (self.dspark_next_block != trained_base) self.dspark_next_block else 0)
+        else if (grow != null and self.dspark_grow_next)
+            grow.?
+        else
+            0;
+        const prev_b = mdl.ds_draft_block;
+        mdl.ds_draft_block = pf_block;
+        defer mdl.ds_draft_block = prev_b;
+        dsv41_mod.dsparkPrefetch(mdl, allocator, st, round.next_token) catch mdl.dropPrefetch();
+    }
     return self.commitDsparkRound(allocator, round, st.n);
+}
+
+/// `--dspark-queue`: whether queuing the next draft behind a verify of these drafts pays: the calibrated chance that
+/// every one is kept (the product of the per-draft conditionals `chooseRows` uses) is at least `min`. Null `min` = off.
+pub fn queueWorth(conf_logits: []const f32, calib: *const dflash_policy.Calibration, min: ?f32) bool {
+    const lo = min orelse return false;
+    var all: f32 = 1;
+    for (conf_logits) |c| all *= calib.probability(sigmoid(c));
+    return all >= lo;
 }
 
 pub fn sigmoid(x: f32) f32 {
     return 1 / (1 + @exp(-x));
 }
 
+/// `--dspark-timing`: where a DSpark round's time goes, per request (`[spec-stats] dspark timing:`). GPU wait = host
+/// time blocked in the draft and verify evaluations; host = a round's wall less that (the GPU waits on the host);
+/// gap = from one drafted round's end to the next's start (scheduler, streaming, stop checks).
+pub const DsparkTiming = struct {
+    pub const MAX_ROWS = dflash_policy.MAX_ROWS;
+    /// Solo copy verify and rollback, separate from the stage-round timing histogram.
+    const Copy = struct { rounds: u64 = 0, tokens: u64 = 0, ns: u64 = 0 };
+    copy: [3]Copy = @splat(.{}),
+    rounds: u64 = 0,
+    wall_ns: u64 = 0,
+    draft_ns: u64 = 0,
+    wait_ns: u64 = 0,
+    rollback_ns: u64 = 0,
+    /// `--dspark-overlap`: rounds whose draft came from the prefetch, and prefetches dropped.
+    prefetch_hits: u64 = 0,
+    prefetch_misses: u64 = 0,
+    /// `--dspark-queue`: rounds that queued the next draft behind their verify, and those that kept every draft.
+    queued: u64 = 0,
+    queued_kept: u64 = 0,
+    /// Per draft position k (index k - 1) of the stage rounds: rounds that verified it with every draft before it
+    /// kept (`pos_try`), and those that kept it too (`pos_hit`): the acceptance profile, P(k | 1..k-1).
+    pos_try: [MAX_ROWS - 1]u64 = @splat(0),
+    pos_hit: [MAX_ROWS - 1]u64 = @splat(0),
+    /// `--dspark-grow`: grown rounds, and those that kept more drafts than the trained block.
+    grown: u64 = 0,
+    grown_past: u64 = 0,
+    gap_ns: u64 = 0,
+    gaps: u64 = 0,
+    /// Verify (chunk built, run, argmax read) by rows verified, t1 included; index = rows.
+    verify_ns: [MAX_ROWS + 1]u64 = @splat(0),
+    verify_n: [MAX_ROWS + 1]u64 = @splat(0),
+    /// Round wall by rows verified.
+    round_ns: [MAX_ROWS + 1]u64 = @splat(0),
+    last_end: ?io_util.Stopwatch = null,
+
+    pub fn on() bool {
+        return env.get(.MLX_SERVE_DSPARK_TIMING) != null;
+    }
+
+    /// A stage round that verified `drafts` and kept `accepted` (`grown`: it drafted the grown block).
+    pub fn recordPositions(t: *DsparkTiming, drafts: usize, accepted: usize, grown: bool, trained: usize) void {
+        for (0..@min(drafts, t.pos_try.len)) |k| {
+            if (k > accepted) break;
+            t.pos_try[k] += 1;
+            if (k < accepted) t.pos_hit[k] += 1;
+        }
+        if (grown) {
+            t.grown += 1;
+            if (accepted > trained) t.grown_past += 1;
+        }
+    }
+
+    /// `--dspark-pay-model`: the drafting backoff prices rounds by the model (`modelRoundMs`), not the wall clock.
+    pub fn payModel() bool {
+        return env.get(.MLX_SERVE_DSPARK_PAY_MODEL) != null;
+    }
+
+    /// `--dspark-grow K`: drafts after a round that kept its whole block (the trained block .. `VERIFY_MAX_DRAFTS`);
+    /// null = off.
+    pub fn growBlock() ?usize {
+        const v = env.span(.MLX_SERVE_DSPARK_GROW) orelse return null;
+        const k = std.fmt.parseInt(usize, v, 10) catch return null;
+        return if (k >= 1) @min(k, dsv41_mod.VERIFY_MAX_DRAFTS) else null;
+    }
+
+    /// `--dspark-queue P`: the least calibrated chance of keeping every draft at which a round queues the next draft
+    /// behind its verify; null = off.
+    pub fn queueMin() ?f32 {
+        const v = env.span(.MLX_SERVE_DSPARK_QUEUE) orelse return null;
+        const p = std.fmt.parseFloat(f32, v) catch return null;
+        return if (std.math.isFinite(p)) std.math.clamp(p, 0, 1) else null;
+    }
+
+    /// `--dspark-overlap`: the next round's draft is built and started on the GPU before the round returns.
+    pub fn overlap() bool {
+        return env.get(.MLX_SERVE_DSPARK_OVERLAP) != null;
+    }
+
+    pub fn record(t: *DsparkTiming, rows: usize, wall_ns: u64, draft_ns: u64, verify_ns: u64, rollback_ns: u64, wait_ns: u64) void {
+        const r = @min(rows, MAX_ROWS);
+        t.rounds += 1;
+        t.wall_ns += wall_ns;
+        t.draft_ns += draft_ns;
+        t.wait_ns += @min(wait_ns, wall_ns);
+        t.rollback_ns += rollback_ns;
+        t.verify_ns[r] += verify_ns;
+        t.verify_n[r] += 1;
+        t.round_ns[r] += wall_ns;
+    }
+
+    fn ms(ns: u64, n: u64) f64 {
+        return if (n == 0) 0 else @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(n)) / 1e6;
+    }
+
+    /// `rows:verify_ms/round_ms/count` for every row count seen.
+    pub fn formatRows(t: *const DsparkTiming, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        var first = true;
+        for (1..MAX_ROWS + 1) |r| if (t.verify_n[r] > 0) {
+            w.print("{s}{d}:{d:.1}/{d:.1}/{d}", .{ if (first) "" else ",", r, ms(t.verify_ns[r], t.verify_n[r]), ms(t.round_ns[r], t.verify_n[r]), t.verify_n[r] }) catch break;
+            first = false;
+        };
+        return w.buffered();
+    }
+
+    /// `1:hit/try,2:hit/try,...` up to the last position tried.
+    pub fn formatPositions(t: *const DsparkTiming, buf: []u8) []const u8 {
+        var n: usize = 0;
+        for (t.pos_try, 0..) |x, k| if (x > 0) {
+            n = k + 1;
+        };
+        var w = std.Io.Writer.fixed(buf);
+        for (0..n) |k| w.print("{s}{d}:{d}/{d}", .{ if (k == 0) "" else ",", k + 1, t.pos_hit[k], t.pos_try[k] }) catch break;
+        return w.buffered();
+    }
+
+    pub fn line(t: *const DsparkTiming, buf: []u8, rows_buf: []u8, plain_ms: f32) []const u8 {
+        var pos_buf: [320]u8 = undefined;
+        return std.fmt.bufPrint(buf, "rounds={d} round_ms={d:.2} draft_ms={d:.2} gpu_wait_ms={d:.2} host_ms={d:.2} rollback_ms={d:.2} gap_ms={d:.2} plain_ms={d:.2} prefetch={d}/{d} queued={d}/{d} grown={d}/{d} pos(hit/try)={s} rows(verify_ms/round_ms/n)={s}", .{
+            t.rounds,                       ms(t.wall_ns, t.rounds), ms(t.draft_ns, t.rounds), ms(t.wait_ns, t.rounds),
+            ms(t.wall_ns - t.wait_ns, t.rounds), ms(t.rollback_ns, t.rounds), ms(t.gap_ns, t.gaps), plain_ms,
+            t.prefetch_hits, t.prefetch_misses, t.queued_kept, t.queued, t.grown_past, t.grown, t.formatPositions(&pos_buf), t.formatRows(rows_buf),
+        }) catch "?";
+    }
+};
+
+/// Live read of `MLX_SERVE_DSPARK_GROW_POLICY` (`--dspark-grow-policy` / `--dspark-grow-policy-parts`, never latched).
+pub fn growPolicyMask() u8 {
+    return dflash_policy.growPolicyMaskOf(env.span(.MLX_SERVE_DSPARK_GROW_POLICY));
+}
+
+pub fn growPolicyEmaGrow() bool {
+    return (growPolicyMask() & dflash_policy.grow_policy_grow_bit) != 0;
+}
+
+pub fn growPolicyStageBw() bool {
+    return (growPolicyMask() & dflash_policy.grow_policy_stagebw_bit) != 0;
+}
+
+pub fn growPolicyDinkelbach() bool {
+    return (growPolicyMask() & dflash_policy.grow_policy_policy_bit) != 0;
+}
+
+/// Dynamic draft width `B in {3, 5, 7}`: active only when BOTH `--dspark-delta` AND `--dspark-grow-policy` (`grow`)
+/// are enabled so stock behavior without `--dspark-delta` or `--dspark-grow-policy` is 100% preserved.
+pub fn dynamicBlockEnabled(has_delta: bool) bool {
+    return has_delta and growPolicyEmaGrow();
+}
+
+/// A verify-cost table measured on this model and machine (`--dspark-costs FILE`, written by `--dspark-bench-verify`):
+/// verify ms by rows (1 = t1 alone). The policy scales its ratios to the request's own plain step; null = the built-in
+/// ladder (`dflash_policy.priorCosts`, or DeepSeek-512 when `--dspark-grow-policy-parts policy` is active).
+pub const SharedCosts = struct {
+    pub const Preset = enum { none, prior, smooth, dsv41, dsv41_dpf };
+
+    costs: ?[dflash_policy.MAX_ROWS + 1]f32 = null,
+    ratio: ?f32 = null,
+    smooth: bool = false,
+    preset: Preset = .none,
+};
+
+var test_costs: SharedCosts = .{};
+
+pub inline fn costsSlot() *SharedCosts {
+    if (@import("builtin").is_test) return &test_costs;
+    const f = @extern(*const fn () callconv(.c) *anyopaque, .{ .name = "mlx_serve_shared_dspark_costs" });
+    return @ptrCast(@alignCast(f()));
+}
+
+pub fn measuredCosts() ?[dflash_policy.MAX_ROWS + 1]f32 {
+    return costsSlot().costs;
+}
+
+pub fn setMeasuredCosts(v: ?[dflash_policy.MAX_ROWS + 1]f32) void {
+    costsSlot().costs = v;
+}
+
+/// A draft's ms over a plain step's, from the costs file (`draft_ms / plain_ms`) or, without one, DSTEST-D's
+/// measurement on the M5 Ultra (4.26 / 15.6).
+pub fn measuredDraftRatio() ?f32 {
+    return costsSlot().ratio;
+}
+
+pub fn setMeasuredDraftRatio(v: ?f32) void {
+    costsSlot().ratio = v;
+}
+const PRIOR_DRAFT_RATIO: f32 = 4.26 / 15.6;
+
+/// `--dspark-pay-model`: what a drafted round of `rows` verify rows costs by the model: the draft plus the verify
+/// ladder at `rows`, in a plain step of `plain_ms`.
+pub fn modelRoundMs(rows: usize, plain_ms: f32) f32 {
+    const use_dink = growPolicyDinkelbach();
+    const c = policyCostsFor(false, plain_ms, use_dink);
+    return policyDraftMs(0, plain_ms, use_dink) + c[@min(rows, dflash_policy.MAX_ROWS)];
+}
+
+fn draftMs(plain_ms: f32) f32 {
+    return (measuredDraftRatio() orelse PRIOR_DRAFT_RATIO) * plain_ms;
+}
+
+/// Draft cost for true-round Dinkelbach pricing:
+/// - when `use_dink` is OFF: legacy `draftMs(plain_ms)` unchanged.
+/// - explicit `--dspark-draft-ratio` / costs file ratio always wins when set.
+/// - when `block > 0`: scales by actual chosen draft width `B` via `(1.85 + 0.29 * B) / 16.34 * plain_ms`
+///   (`B=3 -> 2.72 ms`, `B=5 -> 3.30 ms`, `B=7 -> 3.88 ms` at `plain_ms = 16.34`).
+/// - when `block == 0`: falls back to the calibrated 512 M5 Ultra ratio.
+pub fn policyDraftMs(block: usize, plain_ms: f32, use_dink: bool) f32 {
+    if (!use_dink) return draftMs(plain_ms);
+    if (measuredDraftRatio()) |r| return r * plain_ms;
+    if (block > 0) return dflash_policy.draftMsForBlock(block, plain_ms);
+    const ratio = if (dsv41_mod.decProjFastMask() != 0)
+        dflash_policy.DSV41_512_DPF_DRAFT_RATIO
+    else
+        dflash_policy.DSV41_512_DRAFT_RATIO;
+    return ratio * plain_ms;
+}
+
+/// Verify cost ladder for a stage round:
+/// - `smooth` wins when active (`--dspark-costs smooth` on exact schedules).
+/// - explicit measured table (`--dspark-costs FILE` or `X-MLX-Override: dspark-costs=c1:c2:...`) wins next.
+/// - explicit preset (`prior`, `dsv41`, `dsv41-dpf`) selects that built-in ladder.
+/// - default when `use_dink` is ON: DeepSeek-512 ladder (`dsv41-dpf` if `--dec-proj-fast` is on, else `dsv41`).
+/// - default when `use_dink` is OFF: GLM `priorCosts` (unchanged).
+pub fn policyCostsFor(smooth: bool, plain_ms: f32, use_dink: bool) dflash_policy.Costs {
+    if (smooth) return smoothCosts(plain_ms);
+    if (measuredCosts() != null) return verifyCosts(plain_ms);
+    const slot = costsSlot();
+    return switch (slot.preset) {
+        .prior => dflash_policy.priorCosts(plain_ms),
+        .dsv41 => dflash_policy.dsv41Costs(plain_ms, false),
+        .dsv41_dpf => dflash_policy.dsv41Costs(plain_ms, true),
+        .none, .smooth => if (use_dink)
+            dflash_policy.dsv41Costs(plain_ms, dsv41_mod.decProjFastMask() != 0)
+        else
+            dflash_policy.priorCosts(plain_ms),
+    };
+}
+
+/// Label for `[spec-stats] dspark timing: ... costs=...`.
+pub fn costsLabel(self: *const Generator) []const u8 {
+    if (smoothFor(self)) return "smooth";
+    if (measuredCosts() != null) return "measured";
+    const slot = costsSlot();
+    return switch (slot.preset) {
+        .prior => "prior",
+        .dsv41 => "dsv41",
+        .dsv41_dpf => "dsv41-dpf",
+        .none, .smooth => if (growPolicyDinkelbach())
+            (if (dsv41_mod.decProjFastMask() != 0) "dsv41-dpf" else "dsv41")
+        else
+            "prior",
+    };
+}
+
+/// Line through stack5b R1 (16.9 ms) and R6 (38.6 ms). R7/R8 extrapolate;
+/// rows beyond the fit are unavailable even when --dspark-grow requests more.
+pub fn smoothCosts(plain_ms: f32) dflash_policy.Costs {
+    var costs: dflash_policy.Costs = @splat(std.math.inf(f32));
+    costs[0] = 0;
+    for (1..smooth_rows + 1) |r| {
+        const ms = 16.9 + @as(f32, @floatFromInt(r - 1)) * ((38.6 - 16.9) / 5.0);
+        costs[r] = ms / 16.9 * plain_ms;
+    }
+    return costs;
+}
+
+/// Select a named built-in ladder (`smooth`, `prior`, `dsv41`, `dsv41-dpf`), or load a bench file containing at least
+/// two verify prices.
+pub fn loadCosts(gpa: std.mem.Allocator, path: []const u8) !void {
+    if (std.mem.eql(u8, path, "smooth")) {
+        costsSlot().smooth = true;
+        costsSlot().preset = .smooth;
+        setMeasuredCosts(null);
+        return;
+    }
+    if (std.mem.eql(u8, path, "prior")) {
+        costsSlot().smooth = false;
+        costsSlot().preset = .prior;
+        setMeasuredCosts(null);
+        return;
+    }
+    if (std.mem.eql(u8, path, "dsv41")) {
+        costsSlot().smooth = false;
+        costsSlot().preset = .dsv41;
+        setMeasuredCosts(null);
+        return;
+    }
+    if (std.mem.eql(u8, path, "dsv41-dpf")) {
+        costsSlot().smooth = false;
+        costsSlot().preset = .dsv41_dpf;
+        setMeasuredCosts(null);
+        return;
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 16));
+    defer gpa.free(raw);
+    setMeasuredCosts(try parseCosts(gpa, raw));
+    setMeasuredDraftRatio(parseDraftRatio(gpa, raw));
+    costsSlot().smooth = false;
+    costsSlot().preset = .none;
+}
+
+/// `draft_ms / plain_ms` of a costs file, null when either is missing or not positive.
+pub fn parseDraftRatio(gpa: std.mem.Allocator, raw: []const u8) ?f32 {
+    const T = struct { draft_ms: f32 = 0, plain_ms: f32 = 0 };
+    const p = std.json.parseFromSlice(T, gpa, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    defer p.deinit();
+    const v = p.value;
+    return if (v.draft_ms > 0 and v.plain_ms > 0 and std.math.isFinite(v.draft_ms / v.plain_ms)) v.draft_ms / v.plain_ms else null;
+}
+
+pub fn parseCosts(gpa: std.mem.Allocator, raw: []const u8) ![dflash_policy.MAX_ROWS + 1]f32 {
+    const T = struct { verify_ms_by_rows: []const f32 };
+    const p = try std.json.parseFromSlice(T, gpa, raw, .{ .ignore_unknown_fields = true });
+    defer p.deinit();
+    const v = p.value.verify_ms_by_rows;
+    if (v.len < 2) return error.DsparkCostsShort;
+    for (v) |x| if (!(x > 0) or !std.math.isFinite(x)) return error.DsparkCostsValue;
+    var out: [dflash_policy.MAX_ROWS + 1]f32 = undefined;
+    out[0] = 0;
+    for (1..dflash_policy.MAX_ROWS + 1) |r| {
+        out[r] = if (r <= v.len) v[r - 1] else v[v.len - 1] + (v[v.len - 1] - v[v.len - 2]) * @as(f32, @floatFromInt(r - v.len));
+    }
+    return out;
+}
+
+/// The verify ladder the policy prices rows with: the measured table scaled so one row costs `plain_ms`, else the
+/// built-in prior.
+pub fn verifyCosts(plain_ms: f32) dflash_policy.Costs {
+    const t = measuredCosts() orelse return dflash_policy.priorCosts(plain_ms);
+    var out: dflash_policy.Costs = undefined;
+    out[0] = 0;
+    for (1..dflash_policy.MAX_ROWS + 1) |r| out[r] = t[r] / t[1] * plain_ms;
+    return out;
+}
+
 /// Drafts a DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
 /// `calib`) buys the most tokens per ms of verify, on the verify ladder scaled to this request's plain step.
 pub fn dsparkVerifyDrafts(conf_logits: []const f32, calib: *const dflash_policy.Calibration, plain_ms: f32) usize {
+    return verifyDraftsAt(conf_logits, calib, &verifyCosts(plain_ms));
+}
+
+fn verifyDraftsAt(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs) usize {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(conf_logits.len, p.len);
     for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
-    const costs = dflash_policy.priorCosts(plain_ms);
-    return dflash_policy.chooseRows(p[0..n], &costs).rows - 1;
+    return dflash_policy.chooseRows(p[0..n], costs).rows - 1;
+}
+
+/// Dinkelbach true-round stopping over calibrated confidence logits (`--dspark-grow-policy-parts policy`).
+pub fn verifyDraftsDinkelbach(conf_logits: []const f32, calib: *const dflash_policy.Calibration, costs: *const dflash_policy.Costs, draft_ms: f32, lam: ?f32) usize {
+    var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+    const n = @min(conf_logits.len, p.len);
+    for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
+    return dflash_policy.chooseRowsDinkelbach(p[0..n], costs, draft_ms, lam).rows - 1;
 }
 
 /// A draft round's bookkeeping; the module stands at `position`.

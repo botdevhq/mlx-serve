@@ -83,6 +83,14 @@ pub fn logSpecStats(self: *const Generator) void {
             "  [spec-stats] dspark policy: plain_ticks={d} skipped={d} probes={d} plain_ms={d:.2} acc_pos={s} rows_hist={s}\n",
             .{ self.dspark_plain, pol.drafting.skipped, pol.drafting.probes, pol.plain.ms, self.dspark_stats.formatAcc(&acc_buf), self.dspark_stats.formatRows(&rows_buf) },
         );
+        for (self.dspark_time.copy, 6..) |bucket, rows| {
+            if (bucket.rounds > 0) log.info("  [spec-stats] dspark copy rows={d} rounds={d} tokens={d} total_ns={d}\n", .{ rows, bucket.rounds, bucket.tokens, bucket.ns });
+        }
+        if (self.dspark_pol) |pol| if (@import("dspark.zig").DsparkTiming.on() and self.dspark_time.rounds > 0) {
+            var line_buf: [1024]u8 = undefined;
+            var trows: [256]u8 = undefined;
+            log.info("  [spec-stats] dspark timing: {s} costs={s}\n", .{ self.dspark_time.line(&line_buf, &trows, pol.plain.ms), @import("dspark.zig").costsLabel(self) });
+        };
         return;
     }
     if (self.mtp != null and (self.mtp_attempted > 0 or self.mtp_lookup_rounds > 0)) {

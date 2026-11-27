@@ -249,6 +249,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
             error.HybridJson, error.HybridFormat, error.HybridGeometry, error.HybridBanks, error.HybridEncoding, error.HybridPartition, error.HybridManifestRead => Verdict.refuse(.failed, "deepseek_v41: hybrid.json is malformed or does not match the model"),
             error.HybridBaseIndex, error.HybridBaseShard, error.HybridBaseTensor, error.HybridBase, error.HybridBaseRead, error.HybridBaseMissing => Verdict.refuse(.failed, "deepseek_v41: hybrid base expert tensors are unreadable or mismatched"),
             error.HybridColdMissing, error.HybridColdSize, error.HybridColdFile => Verdict.refuse(.failed, "deepseek_v41: a hybrid cold expert file is missing or malformed"),
+            error.DsparkDeltaMissing, error.DsparkDeltaFile, error.DsparkDeltaSchema, error.DsparkDeltaMeta, error.DsparkDeltaForeign, error.DsparkDeltaFrozenExperts, error.DsparkDeltaMissingTensor, error.DsparkDeltaShape => Verdict.refuse(.failed, "deepseek_v41: the DSpark drafter delta (--dspark-delta / MLX_SERVE_DSV41_DSPARK_DELTA) is missing, malformed or violates dspark-delta-v1 rules (the log names it)"),
             error.HybridHotMissing, error.HybridHotSize, error.HybridHotFile, error.HybridHotRead => Verdict.refuse(.failed, "deepseek_v41: a hybrid hot expert file is missing or malformed"),
             error.DsparkStagesOption, error.DsparkStagesMissing, error.DsparkStagesSize, error.DsparkStagesFile, error.DsparkStagesFormat, error.DsparkStagesShape => Verdict.refuse(.failed, "deepseek_v41: DSpark stages file is missing or malformed"),
             else => Verdict.refuse(.failed, "deepseek_v41: the pack does not load"),
@@ -342,6 +343,29 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .hybrid = m.hybrid_plan, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     if (@import("../../env.zig").span(.MLX_SERVE_DSPARK_BENCH)) |out| try benchToFile(m.mdl, out);
+    if (m.mdl.n_mtp > 0 and @import("../../env.zig").get(.MLX_SERVE_DSPARK_WARM) != null) {
+        const w = @import("../../sdk/util/io_util.zig").Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        const grow: usize = if (@import("../../env.zig").span(.MLX_SERVE_DSPARK_GROW)) |v| @min(std.fmt.parseInt(usize, v, 10) catch 0, dsv41.VERIFY_MAX_DRAFTS) else 0;
+        const prev_conf = m.mdl.ds_want_conf;
+        m.mdl.ds_want_conf = true;
+        defer m.mdl.ds_want_conf = prev_conf;
+        _ = try dsv41.benchVerify(m.mdl, gpa, 256, 256, @max(7, grow + 1, dsv41.fusedVerifyRows() + 1), 1);
+        const policy_mod = @import("../../engines/mlx/spec/dflash/policy.zig");
+        const warm_shrink = m.mdl.hasDsparkDelta() and
+            (policy_mod.growPolicyMaskOf(@import("../../env.zig").span(.MLX_SERVE_DSPARK_GROW_POLICY)) & policy_mod.grow_policy_grow_bit) != 0;
+        if (warm_shrink and m.mdl.ds_block > policy_mod.GrowGate.SHRINK_BLOCK) {
+            m.mdl.ds_draft_block = policy_mod.GrowGate.SHRINK_BLOCK;
+            defer m.mdl.ds_draft_block = 0;
+            _ = try dsv41.benchVerify(m.mdl, gpa, 256, 256, 1, 1);
+        }
+        if (grow > m.mdl.ds_block) {
+            m.mdl.ds_draft_block = grow;
+            defer m.mdl.ds_draft_block = 0;
+            _ = try dsv41.benchVerify(m.mdl, gpa, 256, 256, 1, 1);
+        }
+        const ms = w.read() / std.time.ns_per_ms;
+        std.log.info("deepseek_v41: DSpark shapes warmed in {d} ms", .{ms});
+    }
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
     if (m.mdl.dspark) |*w| if (!m.mdl.draft_shard) try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);

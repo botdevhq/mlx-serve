@@ -478,6 +478,9 @@ pub const DsparkW = struct {
     markov_embed: A, // [vocab, rank]
     markov_head: A, // [vocab, rank] in the activation dtype: a draft step reads all of it
     conf: A, // f32 [1, dim + rank]
+    head_ext: dkern.dspark_delta.HeadExt = .{},
+    post_lora: dkern.dspark_delta.PostLora = .{},
+    delta_loaded: bool = false,
 };
 
 /// Rope as MLX `fast_rope` periods (`1 / inv_freq`), and their negation
@@ -500,6 +503,12 @@ pub const Dsv41Model = struct {
     vocab: usize,
     n_mtp: usize = 0,
     ds_block: usize = 0,
+    /// Per-round draft block override (0 = `ds_block`; set by `--dspark-grow` / dynamic B).
+    ds_draft_block: usize = 0,
+    /// Cumulative host wait in DSpark evaluations (`--dspark-timing`).
+    ds_wait_ns: u64 = 0,
+    ds_prefetch_hits: u64 = 0,
+    ds_prefetch_misses: u64 = 0,
     /// `dsparkDraft` collects it.
     /// queued draft keeps it: it belongs to a draft already collected).
     /// Rows per attention span (tests narrow it to drive several spans).
@@ -703,7 +712,17 @@ pub const Dsv41Model = struct {
         return self.head.w.ctx != null or self.head.ext != null;
     }
 
-    fn own(self: *Dsv41Model, x: A) !A {
+    pub fn draftBlock(self: *const Dsv41Model) usize {
+        return if (self.ds_draft_block > 0) @min(self.ds_draft_block, VERIFY_MAX_DRAFTS) else self.ds_block;
+    }
+
+    pub fn hasDsparkDelta(self: *const Dsv41Model) bool {
+        return if (self.dspark) |ds| ds.delta_loaded else false;
+    }
+
+    pub fn dropPrefetch(_: *Dsv41Model) void {}
+
+    pub fn own(self: *Dsv41Model, x: A) !A {
         self.owned.append(self.gpa, x) catch |e| {
             _ = mlx.mlx_array_free(x);
             return e;
@@ -2314,6 +2333,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
+        try dkern.dspark_delta.applyFromEnv(m);
     }
     if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
     {
@@ -9858,7 +9878,29 @@ pub fn snapshotArithmetic(m: *const Dsv41Model) u64 {
         std.hash.autoHash(&h, exactBatchMaxSlots());
     }
     if (env.one(.MLX_SERVE_DSV41_ENGRAM_MMAP)) h.update("dsv41-engram-mmap-v1");
+    const grow_pol_mask = @import("../../engines/mlx/spec/dflash/policy.zig").growPolicyMaskOf(env.span(.MLX_SERVE_DSPARK_GROW_POLICY));
+    if (grow_pol_mask != 0) {
+        h.update("dsv41-dspark-grow-policy-v1");
+        std.hash.autoHash(&h, grow_pol_mask);
+    }
+    if (dkern.dspark_delta.activePath()) |delta_path| {
+        h.update("dsv41-dspark-delta-v1");
+        std.hash.autoHash(&h, delta_path.len);
+        h.update(delta_path);
+    }
     return h.final();
+}
+
+pub fn isStageExpertKey(bare: []const u8) bool {
+    if (!std.mem.startsWith(u8, bare, "mtp.")) return false;
+    const rest = bare["mtp.".len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+    _ = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
+    return std.mem.startsWith(u8, rest[dot..], ".ffn.experts.");
+}
+
+pub fn decProjFastMask() u8 {
+    return @import("decode/attn_proj.zig").decProjFastMask();
 }
 
 pub fn snapshotPrefixKey(arithmetic: u64, vision: u64) u64 {
@@ -10968,7 +11010,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     m.ablation = st.ablation;
     defer m.ablation = ablation_was;
     const c = &m.cfg;
-    const B = m.ds_block;
+    const B = m.draftBlock();
     const hc = c.dsv4_hc_mult;
     const d = c.hidden_size;
     const ds = &m.dspark.?;
@@ -11021,7 +11063,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
 /// `draftRows`' read of its evaluated outputs `ev` (`draftGraph`'s): the ids after `t1`, the confidences and the block's
 /// length by the threshold, and the rows with `keep_logits`.
 fn draftRead(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, t1: u32, ev: []const A, want_conf: bool, keep_logits: bool) !DsparkDraft {
-    const B = m.ds_block;
+    const B = m.draftBlock();
     const all = ev[0];
     const rows_all = ev[2];
     const out_ids = try gpa.alloc(u32, B + 1);
@@ -11114,7 +11156,7 @@ fn wantsConfidence(m: *const Dsv41Model) bool {
 
 pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, t1s: []const u32, keep_logits: bool) !BatchGraph {
     const c = &m.cfg;
-    const B = m.ds_block;
+    const B = m.draftBlock();
     const N = states.len;
     const ids = try gpa.alloc(i32, N * B);
     defer gpa.free(ids);
@@ -11135,7 +11177,7 @@ pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []
 }
 
 fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
-    const B = m.ds_block;
+    const B = m.draftBlock();
     const N = t1s.len;
     const want_conf = wantsConfidence(m);
     const data = mlx.mlx_array_data_int32(g.ids) orelse return error.NoData;
@@ -11172,21 +11214,26 @@ fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: 
 /// the head and the Markov head, and each step's token is the best of every rank's (`vocabArgmax`).
 pub fn draftTail(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, want_conf: bool, keep_logits: bool) !BatchGraph {
     const ds = &m.dspark.?;
-    const B = m.ds_block;
+    const B = m.draftBlock();
     const N = dim(x, 0) / B;
     const d = m.cfg.hidden_size;
     const head_rows = if (N == 1 and dkern.ffn_in.fusionListed("stagebw") and m.dec.ds_bw_head_norm != null)
         try dkern.in_proj.headNorm(sc, m.dec.ds_bw_head_norm.?, x, pre, ds.norm, try hcEps(sc, m))
     else null;
     const flat = if (head_rows) |v| v[1] else try hcCollapse(sc, x, pre);
-    const normed = if (head_rows) |v| v[0] else try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps);
+    const normed_raw = if (head_rows) |v| v[0] else try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps);
+    const normed = try dkern.dspark_delta.applyPostLora(sc, ds, normed_raw, m.act);
     const hout = try sc.reshape(flat, &.{ ci(N), ci(B), ci(d) });
     const head = if (m.draft_shard) &m.head_part.?.lin else &m.head;
     const logits = try sc.reshape(try sc.astype(try head.apply(sc, normed), .float32), &.{ ci(N), ci(B), -1 });
+    var cur = firsts;
+    if (ds.head_ext.kind == .gated) {
+        const g = try dkern.dspark_delta.runGatedHead(sc, m, ds, logits, flat, cur, N, B, want_conf, keep_logits);
+        return .{ .ids = g[0], .conf = g[1], .logits = g[2] };
+    }
     var toks: [16]A = undefined;
     var confs: [16]A = undefined;
     var rows_k: [16]A = undefined;
-    var cur = firsts;
     for (0..B) |k| {
         const step = try markovStep(sc, m, logits, hout, cur, k, want_conf);
         rows_k[k] = step.row;
@@ -11599,6 +11646,30 @@ pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, 
 }
 
 /// `dsparkRound` over a given draft (a copied continuation).
+
+pub fn dsparkPrefetch(_: *Dsv41Model, _: std.mem.Allocator, _: *State, _: u32) !void {}
+
+pub fn dsparkRoundQueued(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize, _: usize) !DsparkRound {
+    return dsparkRoundWith(m, gpa, st, t1, d, accepted_cap);
+}
+
+pub fn finishGroupVerify(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, accepted_drafts: []const u32) !void {
+    errdefer for (states) |st| st.retire();
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    for (states, accepted_drafts) |st, accepted| {
+        try finishVerify(m, gpa, st, accepted + 1);
+        for (st.layers) |layer| {
+            if (layer.pend_kv.ctx != null) try ev.append(gpa, layer.pend_kv);
+            if (layer.pend_gate.ctx != null) try ev.append(gpa, layer.pend_gate);
+        }
+        if (st.mh.ctx != null) try ev.append(gpa, st.mh);
+        for (st.ds) |r| try ev.append(gpa, r.buf);
+    }
+    if (ev.items.len != 0) try evalAll(ev.items);
+    if (mlx.errorPending()) return error.MlxError;
+}
+
 pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize) !DsparkRound {
     var pending = try dsparkBeginWith(m, gpa, st, t1, d);
     defer pending.deinit();
@@ -11608,7 +11679,7 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     // and its bonus token take the same masked argmax, so no masked id is ever committed.
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
-    const vl = if (exactServes(m) and m.exact.argmax and m.suppress.ctx != null) blk: {
+    const vl = if (((exactServes(m) and m.exact.argmax) or vexact.mask() != 0) and m.suppress.ctx != null) blk: {
         const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
         defer _ = mlx.mlx_array_free(neg_inf);
         try mlx.check(mlx.mlx_where(&masked, m.suppress, neg_inf, pending.vl_g, m.s));
@@ -11618,7 +11689,9 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     var am32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(am32);
     try mlx.check(mlx.mlx_astype(&am32, am, .int32, m.s));
+    const tw = monoUs();
     try mlx.check(mlx.mlx_array_eval(am32));
+    m.ds_wait_ns += @intCast((monoUs() - tw) * 1000);
     const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
     var accepted: usize = 0;
     while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;

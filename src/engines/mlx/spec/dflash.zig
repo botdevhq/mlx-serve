@@ -70,6 +70,8 @@ pub const DflashPol = struct {
     /// Set on the request a load times its ladder with: the rounds it runs, and when the last one ended.
     timing: ?spec_rounds.Timing = null,
     timing_watch: ?io_util.Stopwatch = null,
+    grow_gate: dflash_policy.GrowGate = .{},
+    dinkelbach: dflash_policy.Dinkelbach = .{},
 };
 
 /// DFlash block-drafter step. ONE assistant forward proposes

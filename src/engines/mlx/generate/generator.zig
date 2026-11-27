@@ -175,6 +175,12 @@ pub const Generator = struct {
     dspark_pol: ?DflashPol = null,
     dspark_stats: dflash_policy.PositionStats = .{},
     dspark_plain: u64 = 0,
+    /// `--dspark-grow`: next DSpark round drafts the grown block.
+    dspark_grow_next: bool = false,
+    /// Dynamic draft block width (`B in {3, 5, 7}`) selected for next DSpark round (0 = pack base `ds_block`).
+    dspark_next_block: usize = 0,
+    /// `--dspark-timing` breakdown.
+    dspark_time: @import("../spec/dspark.zig").DsparkTiming = .{},
     /// Rounds run as one slot of a DSpark group round (`spec/dspark_group.zig`), included in `dspark_attempted`.
     dspark_group_rounds: u64 = 0,
 
