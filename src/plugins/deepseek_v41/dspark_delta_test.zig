@@ -262,7 +262,7 @@ fn runDrafted(l: *Loaded, out: *[N]u32) !DraftRun {
     var first_conf: []f32 = &.{};
     {
         var d: [1]dsv41.DsparkDraft = undefined;
-        try dsv41.dsparkDraftBatched(l.m, gpa, &.{&st}, &.{tok}, false, &d);
+        try dsv41.dsparkDraftBatched(l.m, gpa, &.{&st}, &.{0}, &.{tok}, false, &d);
         defer d[0].deinit(gpa);
         first_ids = try gpa.dupe(u32, d[0].ids);
         first_conf = try gpa.dupe(f32, d[0].confidence);

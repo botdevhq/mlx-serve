@@ -169,7 +169,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
         const idx = try gen.mtpLookupIndex(allocs[k]);
-        const max_copy = @min(dspark_mod.copyDrafts(dsv41_mod.maxVerifyDrafts(mdl)), dsv41_mod.maxVerifyDrafts(mdl));
+        const max_copy = @min(dspark.copyDrafts(dsv41_mod.maxVerifyDrafts(mdl)), dsv41_mod.maxVerifyDrafts(mdl));
         const found = idx.matchBest(t1, @intCast(max_copy));
         const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
         // A group with no row to spare verifies no stage draft: it drafts none.

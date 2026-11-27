@@ -32,7 +32,7 @@ pub fn bwShape(rows: usize, topk: usize) bool {
 /// Widened `stagebw` shape cap (`--dspark-grow-policy-parts stagebw`): serves grown B=7 (21 picks) and B=8 (24 picks)
 /// within the 32-lane Metal simdgroup cap (bit-identical to `stagefp4` via strided multi-pick slots).
 pub fn bwShapeWide(rows: usize, topk: usize) bool {
-    return rows > 0 and topk > 0 and rows * topk <= 24;
+    return rows > 0 and rows <= decode.max_rows and topk > 0 and rows * topk <= 24;
 }
 
 /// Active `stagebw` shape gate: default `<= 15` picks unless `--dspark-grow-policy` includes `stagebw`.
@@ -113,7 +113,7 @@ pub fn runUp(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, t
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(topk + 1), ci(n) }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * n * (if (kern.bw) @min(topk * rows + 1, 16) else topk * rows + 1)), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * n * (topk * rows + 1)), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, up_threads, 1, 1));
     inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "TOPK", topk } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));

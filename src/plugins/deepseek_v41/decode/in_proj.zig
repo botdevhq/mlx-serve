@@ -218,6 +218,27 @@ pub fn argsOf(ly: *const v41.Layer, x: A, cpre: A, eps: A) Args {
 }
 
 /// The attention input of `ly` for `x` `[R, hc, D]` and the previous mix `cpre`, or null (see `plan`).
+/// `plan` for `rows` rows of a bf16 stream of the model's width: what the layer's formats and the config allow.
+pub fn planRows(m: *const v41.Dsv41Model, ly: *const v41.Layer, rows: usize) ?Plan {
+    if (device.deviceGeneration().gen < first_gen) return null;
+    const c = &m.cfg;
+    const d: usize = c.hidden_size;
+    if (rows < 1 or rows > decode.max_rows or c.dsv4_hc_mult != hc or d % 256 != 0 or d > 8192) return null;
+    const q = ly.q_kv orelse return null;
+    if (q.qp.mode != .mxfp8 or q.qp.bits != 8 or q.qp.group_size != 32 or q.b.ctx != null) return null;
+    const nq: usize = c.dsv4_q_lora_rank + c.head_dim;
+    if (nq % rt != 0 or !is(q.w, .uint32, &.{ nq, d / 4 }) or !is(q.s, .uint8, &.{ nq, d / 32 })) return null;
+    const f = ly.hc_attn;
+    if (!is(f.fn_w, .float32, &.{ n_mix, hc * d }) or !is(f.scale, .float32, &.{n_mix}) or !is(f.base, .float32, &.{n_mix}) or !is(ly.attn_norm, .bfloat16, &.{d})) return null;
+    var p: Plan = .{ .rows = rows, .dim = d, .nq = nq, .qa = c.dsv4_q_lora_rank, .fuse = rows <= fuse_rows };
+    if (ly.idx) |*iw| p.nw = bf16Rows(&iw.weights_proj, d) orelse return null;
+    if (ly.comp) |*cw| {
+        p.nc = bf16Rows(&cw.wkv, d) orelse return null;
+        p.comp_f32 = ly.ratio > 1;
+    }
+    return p;
+}
+
 pub fn run(sc: *v41.Scope, k: *const Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, cpre: A) !?Out {
     const p = plan(m, ly, x) orelse return null;
     return try launch(sc, k, p, argsOf(ly, x, cpre, try v41.hcEps(sc, m)));

@@ -1,7 +1,8 @@
-const std = @import("std");
 //! Every `Shared` the process holds, referenced so the unit that owns their storage under `-Dunits` (the host,
 //! `src/host_unit.zig`) exports each one even when its own code never reads it; the engine and plugin units link to
 //! those exports (`sdk/util/shared.zig`). A new `Shared` goes on this list.
+
+const std = @import("std");
 
 comptime {
     _ = @import("sdk/util/err_name.zig").last_tls;

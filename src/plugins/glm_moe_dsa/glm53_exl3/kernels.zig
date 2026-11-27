@@ -18,7 +18,7 @@ const Allocator = std.mem.Allocator;
 /// sha256 of kernels/glm53_exl3/manifest.json: pins every text.
 pub const manifest_sha256 = "e03389a3295242904c6ae3393f4c9bc309351e1e34b66b20d6234d0a34217ca9";
 pub const format = "mlx-stream-glm53-exl3-kernels-v1";
-const dir = "../../../sdk/quant/exl3/stream/kernels/glm53_exl3/";
+const dir = "../rt/exl3_stream/kernels/glm53_exl3/";
 
 /// The bank these texts decode: EXL3 codebook mcg at sushi's multiplier, window 16, K 3 and 4, four minis per expert.
 pub const bank_codebook = "mcg";

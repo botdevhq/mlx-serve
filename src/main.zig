@@ -989,7 +989,7 @@ pub fn main(init: std.process.Init) !void {
             ane_media.share = v;
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-disk-dir") and i + 1 < args.len) {
             i += 1;
-            server.launch().prefix_cache_disk_dir = std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom");
+            server_mod.launch().prefix_cache_disk_dir = std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom");
         } else if (std.mem.eql(u8, args[i], "--engram-mmap")) {
             env.set(.MLX_SERVE_DSV41_ENGRAM_MMAP, "1");
         } else if (std.mem.eql(u8, args[i], "--exact-batch")) {
@@ -1068,7 +1068,7 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--dspark-delta {s}: {t}\n", .{ args[i], e });
                 std.process.exit(1);
             };
-            env.set(.MLX_SERVE_DSV41_DSPARK_DELTA, path_z.ptr);
+            env.set(.MLX_SERVE_DSPARK_DELTA, path_z.ptr);
         } else if (std.mem.eql(u8, args[i], "--dspark-grow") and i + 1 < args.len) {
             i += 1;
             env.set(.MLX_SERVE_DSPARK_GROW, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);

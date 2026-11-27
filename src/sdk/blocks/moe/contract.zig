@@ -3082,7 +3082,6 @@ fn registerGathers(set: *kc.Set) !void {
     }
     const chain = "gather_qmv gate and up -> sigmoid -> multiply -> multiply";
     const clamp_chain = "gather_qmv gate and up -> minimum, clip -> sigmoid -> multiply -> multiply";
-    const scaled_chain = "gather_qmv gate and up -> take, multiply (the gate and up scales) -> minimum, clip -> sigmoid -> multiply -> multiply";
     inline for (.{ .{ 4, 64 }, .{ 3, 64 }, .{ 8, 64 }, .{ 5, 32 }, .{ 6, 64 }, .{ 2, 64 } }) |bg| {
         try add(set, .init(a, .gateup, .affine, bg[0], bg[1]), std.fmt.comptimePrint("gather_qmv_gateup bf16 ({d}-bit g{d})", .{ bg[0], bg[1] }), up_served, chain, null);
     }
@@ -3115,11 +3114,6 @@ fn registerGathers(set: *kc.Set) !void {
             var g = Gather.init(a, kk[0], f[0], 4, f[1]);
             g.gscale = true;
             try add(set, g, kk[2] ++ " bf16 (" ++ f[2] ++ ", gate scale)", kk[1], "gather_qmv gate and up -> take, multiply (the gate scale) -> sigmoid -> multiply -> multiply", null);
-            g = Gather.init(a, kk[0], f[0], 4, f[1]);
-            g.gscale = true;
-            g.uscale = true;
-            g.limit = LIMIT;
-            try add(set, g, kk[2] ++ " bf16 (" ++ f[2] ++ ", gate and up scales, limit 10)", kk[1], scaled_chain, null);
         }
     }
     // Down + score weighting + top-k sum, at 8 lanes a row (every GPU but M5) and 16 (M5).

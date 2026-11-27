@@ -27,7 +27,6 @@ const gather_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const log = @import("../../sdk/util/log.zig");
 const clampedSwiGLU = @import("../../sdk/blocks/mlp/activations.zig").clampedSwiGLU;
 const engram = @import("engram.zig");
-const system = @import("../../sdk/util/system.zig");
 const cache_codec = @import("cache_codec.zig");
 const cache_abi = @import("../../abi/plugin.zig");
 const glm5 = @import("../glm5_next/glm5_next.zig");
@@ -2859,6 +2858,7 @@ fn routedTrunkBytes(gpa: std.mem.Allocator, dir_path: []const u8) !u64 {
         }
     }
     return total;
+}
 
 /// The DSpark stages load when the pack ships them, unless `--no-mtp` or the model's `mtp` setting turn them off
 /// (`applyModelSettings` folds both into `mtp_override`); V4's `MLX_SERVE_DSV4_DSPARK` turns them on either way.
@@ -3167,12 +3167,8 @@ pub const State = struct {
     snap_vision_key: u64 = 0,
     /// prompt/ced_lazy.zig: the decoder layers' window rings and the DSpark rows hold the last chunk's replay, unevaluated.
     ced_lazy: bool = false,
-    /// `MLX_SERVE_DSV41_ENGRAM_KV_CACHE`: this state's id as the cache's owner (0: none yet).
-    /// `MLX_SERVE_DSV41_DRAFT_VOCAB`: the draft vocabulary with this request's prompt ids added (`draftPromptVocab`).
-    draft_extra: ?DraftExtra = null,
-    /// A sampled request's drafts score every id, as without `MLX_SERVE_DSV41_DRAFT_VOCAB` (`draftPromptVocab`): its
-    /// proposal q is then the whole row's, and a sampled round's drafts and tokens are the whole vocabulary's.
-    draft_whole: bool = false,
+    /// Arithmetic fingerprint armed for snapshot capture.
+    snap_arithmetic: u64 = 0,
     /// True after a `Want.encode` chunk: encoder layers `[0..ced_split)` and compressed caches are up to date at `n`,
     /// while decoder layers `[ced_split..n_layers)` window rings, `ds` and `mh` are stale until a `cedTail` pass runs.
     decoder_stale: bool = false,
@@ -3184,7 +3180,6 @@ pub const State = struct {
     variant: ?abl.Variant = .none,
 
     pub fn deinit(self: *State) void {
-        if (self.draft_extra) |*x| x.deinit();
         abl.stateDisarm(self);
         if (self.snap) |*sn| sn.deinit(self.gpa);
         self.gpa.free(self.snap_ids);
@@ -3853,6 +3848,8 @@ pub const Shared = struct {
     /// so its MoE routes the last row only (`moeLast`).
     last_row: bool = false,
     wo_a_counter: ?A = null,
+    idx_q: A = none,
+    idx_w: A = none,
 };
 
 /// `x` normed attention input `[L, dim]` at positions [p0, p0 + L). With `pre` (the rows' projections,
@@ -4454,6 +4451,10 @@ pub fn attnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A, win:
 }
 
 pub fn attnDecodeSplit(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A, win: Ring, comp_rows: A, topk: A, p0: usize, scale: f32, splits: c_int, inv: ?A) !A {
+    return launchAttnSplit(sc, m, ly, q, win, comp_rows, topk, p0, scale, splits, inv, if (splits == 1) m.attn_dec_kernel else m.attn_split_kernel);
+}
+
+fn launchAttnSplit(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A, win: Ring, comp_rows: A, topk: A, p0: usize, scale: f32, splits: c_int, inv: ?A, kernel: mlx.mlx_fast_metal_kernel) !A {
     const rd: c_int = if (inv != null) @intCast(m.cfg.dsv4_rope_head_dim) else 0;
     const periods = inv orelse try sc.zeros(&.{1}, .float32);
     const L = dim(q, 0);
@@ -4486,7 +4487,7 @@ pub fn attnDecodeSplit(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, q: A,
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (splits == 1) m.attn_dec_kernel else m.attn_split_kernel, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, sc.s));
     if (splits == 1) {
         var o = mlx.mlx_array_new();
         return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
@@ -5666,6 +5667,17 @@ pub const PlanOpts = struct {
 ///   thresholds; padding it to `q x E` would multiply its work by the cold share of experts over the cold share of
 ///   picks), or with `cold_dequant` as `coldCalls` cuts them.
 /// Caller frees (`PrefillPlan.deinit`).
+pub const PlanBank = struct { rows: usize, ggml: bool = false, rows_x_in: usize = 0 };
+
+fn planCountingEnabled() bool {
+    return false;
+}
+
+fn hotPaired(m: *const Dsv41Model) bool {
+    const hy = m.hybrid orelse return false;
+    return hy.gate_up_fused and !hy.gate_up_f32 and verify_qmm_nax.verifyQmmNaxAvailable();
+}
+
 pub fn planPrefill(a: std.mem.Allocator, kind: []const u8, row: []const u32, banks: []const ?PlanBank, num_experts: usize, o: PlanOpts) !PrefillPlan {
     const is_hybrid = o.hybrid;
     const cold_dequant = o.cold_dequant;
@@ -5834,6 +5846,18 @@ fn at_of(calls: []const PrefillCall, c: PrefillCall, j: usize) u32 {
 /// `slotPrefill`; with `guard`, `error.Dsv41CedFastUnproven` when a cold ggml bank's call cannot be shown to take the
 /// kernel today's call takes (an MLX bank's call keeps its class by `planPrefill`'s padding; its paired matrix-unit
 /// gather is checked for its K step).
+
+fn naxPlanHolds(counts: []const usize, experts: usize, k: usize, n: usize, paired: bool) bool {
+    if (counts[0] > std.math.maxInt(c_int)) return false;
+    const first = gather_nax.plan(ci(counts[0]), ci(experts), ci(k), ci(n), paired);
+    for (counts[1..]) |c| {
+        if (c > std.math.maxInt(c_int)) return false;
+        const p = gather_nax.plan(ci(c), ci(experts), ci(k), ci(n), paired);
+        if (p.sched != first.sched or p.bk != first.bk) return false;
+    }
+    return true;
+}
+
 fn hybridSlotPrefillGuarded(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, li: usize, x: A, wts: A, sh: A, guard: ?ColdGuard) !A {
     const L = dim(x, 0);
     const k = dim(wts, 1);
@@ -5875,7 +5899,7 @@ fn hybridSlotPrefillGuarded(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, 
         for (c.pairs, 0..) |pr, j| sure += @intFromBool(plan.inv[pr] == at_of(plan.calls, c, j) and pr / k >= g.sure_from);
         // a call that holds fill rows only: nothing reads its results
         if (sure == 0) continue;
-        const range = ced_fast.pairsRange(sure, g.unknown_rows, k);
+        const range = [2]usize{ sure, sure + g.unknown_rows * k };
         if (cold) {
             if (!coldClassHolds(e, d, if (cold_f16) .float16 else dt, c.sorted, range[0], c.pairs.len, range[1])) return error.Dsv41CedFastUnproven;
         } else {
@@ -6003,11 +6027,7 @@ fn hybridSlotPrefillGuarded(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, 
     defer a.free(parts);
     for (calls, acts, parts) |c, xs, *o| {
         const e = &sl.banks[c.b].?;
-        o.* = if (served_pairs) |pairs| blk: {
-            const b = &e.down;
-            const dn = (try gather_nax.sortedGatherReplay(xs, b.w, b.s, b.b, c.rows, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), pairs, sc.s)) orelse return error.Dsv41TrimGatherUnavailable;
-            break :blk try sc.keep(dn);
-        } else if (c.uniq.len > 0)
+        o.* = if (c.uniq.len > 0)
             try coldDequantMm(sc, xs, &e.down, c.uniq, c.rows)
         else if (c.sorted and e.down.qp.mode != .gguf)
             try sortedBank(sc, xs, null, &e.down, c.rows)
@@ -6016,23 +6036,8 @@ fn hybridSlotPrefillGuarded(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, 
         else
             try hybridMm(sc, xs, &e.down, none, c.rows, c.sorted);
     }
-    const out = if (downIntoCombineEnabled() and parts.len <= MOE_COMBINE_PARTS and partsShareDtype(parts)) blk: {
-        // The combine reads each down call's rows where the call wrote them: no `[total, 1, d]` concatenation.
-        var offs: [MOE_COMBINE_PARTS + 1]i32 = @splat(0);
-        var ins: [MOE_COMBINE_PARTS_INS.len]A = undefined;
-        for (0..MOE_COMBINE_PARTS) |j| ins[j] = if (j < parts.len) parts[j] else parts[0];
-        for (calls, 0..) |c, j| offs[j + 1] = ci(c.off + c.len);
-        for (calls.len + 1..offs.len) |j| offs[j] = offs[calls.len];
-        offs[0] = ci(calls[0].off);
-        ins[MOE_COMBINE_PARTS] = try sc.keep(mlx.mlx_array_new_data(&offs, &[_]c_int{ci(offs.len)}, 1, .int32));
-        ins[MOE_COMBINE_PARTS + 1] = inv_a;
-        ins[MOE_COMBINE_PARTS + 2] = try sc.astype(sh, dt);
-        down_into_combine_calls += 1;
-        break :blk try flatKernel(sc, m.moe_combine_parts_kernel, &ins, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) }, .{ .name = "NP", .v = ci(parts.len) } });
-    } else blk: {
-        const dn = try sc.concat(parts, 0); // [total, 1, d], call order
-        break :blk try flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(total), ci(d) }), inv_a, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
-    };
+    const dn = try sc.concat(parts, 0); // [total, 1, d], call order
+    const out = try flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(total), ci(d) }), inv_a, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
     if (deps.items.len == 0) return out;
     // the statistics evaluate with the layer's output
     const iv = mlx.mlx_vector_array_new_data(&[_]A{out}, 1);
@@ -6047,8 +6052,7 @@ fn hybridSlotPrefillGuarded(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, 
 }
 
 /// A fused gate/up's activation times its routing weights (`moePrefill`'s).
-fn weightAct(sc: *Scope, m: *const Dsv41Model, a: A, w: A, len: usize, inter: usize, dt: mlx.mlx_dtype) !A {
-    if (m.moe_wt_kernel) |kw| return flatKernel(sc, kw, &.{ a, w }, &.{ ci(len), 1, ci(inter) }, dt, len * inter, &.{.{ .name = "N", .v = ci(inter) }});
+fn weightAct(sc: *Scope, _: *const Dsv41Model, a: A, w: A, len: usize, _: usize, dt: mlx.mlx_dtype) !A {
     return sc.astype(try sc.mul(a, try sc.reshape(w, &.{ ci(len), 1, 1 })), dt);
 }
 
@@ -6483,7 +6487,7 @@ fn coldBank(m: *Dsv41Model, w: *Weights, li: usize, b: usize, plan: hybrid.BankP
                 o.* = .{ .w = wt, .s = sent, .qp = .{ .bits = 0, .group_size = 0, .mode = .gguf } };
             },
             .affine => |af| {
-                const l = try getLin(w, @intCast(in_dim), "layers.{d}.ffn.cold{d}.{s}", .{ li, b, pn });
+                const l = try getLin(m, w, @intCast(in_dim), "layers.{d}.ffn.cold{d}.{s}", .{ li, b, pn });
                 const sh = mlx.getShape(l.w);
                 if (l.qp.mode != .affine or l.b.ctx == null or l.qp.bits != af.bits[p] or l.qp.group_size != af.group[p] or sh.len != 3 or sh[0] != ci(plan.experts.len) or
                     sh[1] != @as(c_int, @intCast(want.out)) or sh[2] != @as(c_int, @intCast(want.cols)) or mlx.mlx_array_dtype(l.w) != .uint32 or
@@ -7171,7 +7175,7 @@ fn freeHostSlots(sc: *Scope, sl: *const Slots) void {
 
 /// A hybrid layer's routed sum (f32 `[L, d]`) for decode-width rows: the device split, each bank's gathers, the rows
 /// summed over k in routed order. `act_li` runs the activation on the layer's compiled `ffn_act` (outside a region).
-fn hybridRouted(sc: *Scope, m: *const Dsv41Model, hy: *const Hybrid, li: usize, x: A, idx: A, wts: A, _: ?usize) !A {
+fn hybridRouted(sc: *Scope, m: *const Dsv41Model, hy: *const Hybrid, li: usize, x: A, idx: A, wts: A, act_li: ?usize) !A {
     const sl = try hybridSlots(sc, hy, li, idx);
     return rowSum(sc, try slotRows(sc, m, &sl, x, wts, act_li));
 }
@@ -7269,9 +7273,15 @@ pub const Routes = struct { idx: A, wts: A };
 /// kernel (`gate_gemm.router`, one running sum over K), the single sum: today's words. Where MLX splits K (fewer rows,
 /// the narrow calls) null: today's path (the single sum there is farther from float64 than MLX's split, the wide test's
 /// planted control).
+var router_sum_plant: bool = false;
+var router_bf16_logged = std.atomic.Value(bool).init(false);
+var router_bf16_count = std.atomic.Value(usize).init(0);
+var router_bf16_plant: bool = false;
+
 pub fn routerSum(rows: usize, e: usize, k: usize) ?ggemm.Sum {
     if (ggemm.mlxRegular(@intCast(rows), @intCast(e), @intCast(k))) return .single;
     return if (router_sum_plant) .single else null;
+}
 
 /// sqrt-softplus scores; the bias picks the top-k, the unbiased scores
 /// (normalized, times the routed scale) weigh them.
@@ -8734,7 +8744,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         h = try sc.concat(parts.items, 0);
     }
     // A tensor rank's logits are its rows of the head gathered with every rank's, a rank without a head its stream.
-    const logits = try headLogits(&sc, m, h, want == .all and st.verify != null);
+    const logits = try headLogits(&sc, m, h);
     // ced_lazy.zig: a replay that another replaying chunk of the prompt follows is left to its first reader: the
     // logits, the decoder layers' window rings and the DSpark rows stay unevaluated.
     const lazy = tail != null and ced_lazy.on() and m.tp == null and m.streamed == null and ids == .host and
@@ -9891,14 +9901,6 @@ pub fn snapshotArithmetic(m: *const Dsv41Model) u64 {
     return h.final();
 }
 
-pub fn isStageExpertKey(bare: []const u8) bool {
-    if (!std.mem.startsWith(u8, bare, "mtp.")) return false;
-    const rest = bare["mtp.".len..];
-    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
-    _ = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
-    return std.mem.startsWith(u8, rest[dot..], ".ffn.experts.");
-}
-
 pub fn decProjFastMask() u8 {
     return @import("decode/attn_proj.zig").decProjFastMask();
 }
@@ -10389,6 +10391,7 @@ pub fn stateFromSnapshot(m: *const Dsv41Model, gpa: std.mem.Allocator, sn: *cons
 /// Takes the armed snapshot once the state stands at its position.
 fn snapshotIfDue(m: *Dsv41Model) !void {
     const st = if (m.dec_state) |*st| st else return;
+    st.snap_arithmetic = snapshotArithmetic(m);
     return snapshotStateIfDue(st, m.state_gen);
 }
 
@@ -10420,7 +10423,7 @@ pub fn snapshotStateIfDue(st: *State, gen: u64) !void {
         .hist = hist,
         .ablation = abl.retain(st.ablation),
         .variant = st.variant,
-        .arithmetic = snapshotArithmetic(m),
+        .arithmetic = st.snap_arithmetic,
         .request_overridden = env.requestOverridden(),
     };
     st.snap_ids = &.{};
@@ -10688,11 +10691,39 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
-    if (!verify) for (states, gens) |st, g| try snapshotStateIfDue(st, g);
+    if (!verify) for (states, gens) |st, g| {
+        st.snap_arithmetic = snapshotArithmetic(m);
+        try snapshotStateIfDue(st, g);
+    };
     return sc.out(logits);
 }
 
 /// Layer `li` of `extendBatched`: the compiled stretches over every state's rows, attention per state.
+fn captureTarget(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, k: usize, x: A) !void {
+    if (m.n_mtp > 0) if (m.dsparkTarget(li)) |t| {
+        hold(&sp.mh[k * m.cfg.dsv4_n_dspark_target_layers + t], try sc.astype(try sc.mean(try sc.astype(x, .float32), 1, false), m.act));
+    };
+}
+
+fn spanEngramRows(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, k: usize, e: *EngramLayer, ek: usize) !A {
+    const lo, const hi = sp.bounds(k);
+    const nc = sp.ncols;
+    const rows = if (sp.prefetch) |pf| blk: {
+        // A batch reads grid k, state k's rows, as one span.
+        const raw = if (sp.offs.len > 0) try pf.take(k, ek, 0) else try pf.take(sp.p0, ek, k);
+        defer raw.deinit(gpa);
+        break :blk try sc.keep(try e.table.dequantAs(raw, (hi - lo) * nc, sc.s, m.act));
+    } else blk: {
+        const mine = try gpa.alloc(u32, (hi - lo) * nc);
+        defer gpa.free(mine);
+        for (lo..hi) |t| @memcpy(mine[(t - lo) * nc ..][0..nc], sp.eng_ids[(t * m.engrams.len + ek) * nc ..][0..nc]);
+        const raw = try e.table.read(gpa, mine);
+        defer raw.deinit(gpa);
+        break :blk try sc.keep(try e.table.dequantAs(raw, mine.len, sc.s, m.act));
+    };
+    return sc.reshape(rows, &.{ ci(hi - lo), -1 });
+}
+
 fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, counters: []const A) !void {
     const exact = counters.len > 0;
     const N = sp.xs.len;
@@ -10764,19 +10795,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
 /// projections over every state's rows in one launch each, rows roped at their own state's positions; each state's
 /// window, compressor, indexer and attention its own. Without NAX only (the attention there is the split kernel).
 fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const Spans, li: usize, parts: []const A, counters: []const A) !bool {
-    const exact = counters.len > 0;
     const kp = &(m.dec.in_proj orelse return false);
-    const kq = m.dec.wq_b orelse return false;
-    if ((!exact and m.dec.attn != null) or sp.L > (if (exact) exact_batch_max_slots else dkern.max_rows) or li >= m.regions.len or m.streamed != null) return false;
-    const ly = &m.layers[li];
-    const x = try sc.concat(parts, 0);
-    const a = try dkern.in_proj.run(sc, kp, m, ly, x, try sc.concat(sp.pres, 0)) orelse return false;
-    var pos: [exact_batch_max_slots]i32 = undefined;
-    for (states, 0..) |st, k| {
-        const lo, const hi = sp.bounds(k);
-        for (pos[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
-    }
-    const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0..sp.L], &.{ci(sp.L)})) orelse return false;
     const kq = m.dec.wq_b orelse return false;
     const row_cap = if (counters.len != 0) dkern.exactBatchRowsCap() else dkern.rowsCap();
     if (sp.L > row_cap or li >= m.regions.len or m.streamed != null) return false;
@@ -10834,7 +10853,6 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         }
         return true;
     }
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const inv = ropeFor(m, li).inv;
     var heads: [dkern.max_rows]A = undefined;
@@ -11022,10 +11040,23 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(d) });
     var pre = try onehotPre(sc, m, B);
     for (0..m.n_mtp) |si| x = try stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B);
-    const hout = try hcCollapse(sc, x, pre);
-    const logits = try sc.astype(try m.head.apply(sc, try sc.rms(hout, ds.norm, c.rms_norm_eps)), .float32);
+    const head_rows = if (dkern.ffn_in.fusionListed("stagebw") and m.dec.ds_bw_head_norm != null)
+        try dkern.in_proj.headNorm(sc, m.dec.ds_bw_head_norm.?, x, pre, ds.norm, try hcEps(sc, m))
+    else
+        null;
+    const hout = if (head_rows) |v| v[1] else try hcCollapse(sc, x, pre);
+    const normed_raw = if (head_rows) |v| v[0] else try sc.rms(hout, ds.norm, c.rms_norm_eps);
+    const normed = try dkern.dspark_delta.applyPostLora(sc, ds, normed_raw, m.act);
+    const logits = try sc.astype(try m.head.apply(sc, normed), .float32);
     var cur = try sc.ints(ids[0..1], &.{1});
     const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
+    if (ds.head_ext.kind == .gated) {
+        const g = try dkern.dspark_delta.runGatedHead(sc, m, ds, try sc.reshape(logits, &.{ 1, ci(B), -1 }), hout, cur, 1, B, want_conf, keep_logits);
+        const ids_1d = try sc.reshape(g[0], &.{ci(B)});
+        const conf_1d = if (want_conf) try sc.reshape(g[1], &.{ci(B)}) else ids_1d;
+        const rows_2d = if (keep_logits) try sc.reshape(g[2], &.{ ci(B), -1 }) else ids_1d;
+        return .{ .ev = .{ ids_1d, conf_1d, rows_2d }, .want_conf = want_conf };
+    }
     // The fused chain (`markov.chain`: the op chain's bytes in B + 1 launches), null for a draft it does not take (the op
     // chain below).
     const fused: ?markov.Out = try markov.chain(sc.s, .{ .logits = logits, .hout = hout, .t1 = cur, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = want_conf, .keep = keep_logits });
@@ -11654,7 +11685,6 @@ pub fn dsparkRoundQueued(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1:
 }
 
 pub fn finishGroupVerify(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, accepted_drafts: []const u32) !void {
-    errdefer for (states) |st| st.retire();
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     for (states, accepted_drafts) |st, accepted| {

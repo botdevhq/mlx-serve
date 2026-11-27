@@ -249,6 +249,7 @@ pub fn addStreamSources(b: *std.Build, m: *std.Build.Module, inject: bool) void 
     m.addCSourceFile(.{ .file = b.path(csrc ++ "/mlx_event_shim.cpp"), .flags = cxx });
     m.addCSourceFile(.{ .file = b.path(csrc ++ "/mlx_alloc_shim.cpp"), .flags = cxx });
     m.addIncludePath(b.path(csrc));
+    m.addIncludePath(b.path("lib/mlx/include"));
     m.addIncludePath(b.path("lib/mlx/include/metal_cpp"));
     m.addIncludePath(b.path("lib/mlxc-src"));
     m.linkSystemLibrary("mlx", .{ .use_pkg_config = .no });

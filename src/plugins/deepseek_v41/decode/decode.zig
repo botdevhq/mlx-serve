@@ -61,9 +61,6 @@ fn rowsCapNow() usize {
     return if (v) |t| std.math.clamp(std.fmt.parseInt(usize, t, 10) catch dflt, 1, max_rows) else dflt;
 }
 pub const exact_batch_max: usize = 16;
-pub fn rowsCap() usize {
-    return @import("../../../env.zig").int(.MLX_SERVE_DSV41_DEC_ROWS, usize, 6);
-}
 
 /// What this machine streams from memory in practice (a plain reduction on the M5 Ultra), bytes a microsecond.
 pub const stream_bytes_per_us: f64 = 1.065e6;
