@@ -16,6 +16,7 @@ const fixture = @import("../deepseek_v4/fixture.zig");
 const v4plugin = @import("../deepseek_v4/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
+const hybrid = @import("../../sdk/weights/hybrid.zig");
 const Weights = @import("../../sdk/weights/resident.zig").Weights;
 const Layout = @import("../../sdk/quant/native.zig").Layout;
 const streamed = @import("../../sdk/weights/streamed.zig");
@@ -93,6 +94,8 @@ pub const Model = struct {
     vision_dir: ?[:0]u8,
     caps: abi.Caps,
     s: mlx.mlx_stream,
+    /// A hybrid pack's manifest (`hybrid.json`), which the module's banks were built from; outlives `mdl`.
+    hybrid_plan: ?*hybrid.Manifest = null,
     /// A streamed pack's expert bank, and the prompt positions its slot rows were billed for.
     bank: ?Bank = null,
     bank_context: u64 = 0,
@@ -242,6 +245,12 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
             error.Dsv41TpOutsideQuant => Verdict.refuse(.unsupported, "deepseek_v41: a pack read by an outside quant plugin does not run split across two Macs"),
             error.OutsideQuantRefused => Verdict.refuse(.unsupported, "deepseek_v41: the outside quant plugin refused the pack (the log names why)"),
             error.StreamedBankUnclaimed => Verdict.refuse(.unsupported, "deepseek_v41: no installed quant plugin streams this pack's experts.bin (OpensourceWTF's EXL3 repacks: install turboexl3_ds41)"),
+            error.Dsv41HybridSplit => Verdict.refuse(.unsupported, "deepseek_v41: a hybrid pack (hybrid.json) runs whole on one Mac, without streaming, layer pairing or tensor splits"),
+            error.HybridJson, error.HybridFormat, error.HybridGeometry, error.HybridBanks, error.HybridEncoding, error.HybridPartition, error.HybridManifestRead => Verdict.refuse(.failed, "deepseek_v41: hybrid.json is malformed or does not match the model"),
+            error.HybridBaseIndex, error.HybridBaseShard, error.HybridBaseTensor, error.HybridBase, error.HybridBaseRead, error.HybridBaseMissing => Verdict.refuse(.failed, "deepseek_v41: hybrid base expert tensors are unreadable or mismatched"),
+            error.HybridColdMissing, error.HybridColdSize, error.HybridColdFile => Verdict.refuse(.failed, "deepseek_v41: a hybrid cold expert file is missing or malformed"),
+            error.HybridHotMissing, error.HybridHotSize, error.HybridHotFile, error.HybridHotRead => Verdict.refuse(.failed, "deepseek_v41: a hybrid hot expert file is missing or malformed"),
+            error.DsparkStagesOption, error.DsparkStagesMissing, error.DsparkStagesSize, error.DsparkStagesFile, error.DsparkStagesFormat, error.DsparkStagesShape => Verdict.refuse(.failed, "deepseek_v41: DSpark stages file is missing or malformed"),
             else => Verdict.refuse(.failed, "deepseek_v41: the pack does not load"),
         };
         return null;
@@ -312,7 +321,25 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.hybrid_plan = null;
+    if (try dsv41.readHybridManifest(gpa, ctx.model_dir.slice(), &m.cfg)) |plan| {
+        if (c.dsv41_streamed) return error.Dsv41HybridSplit;
+        const hp = try gpa.create(hybrid.Manifest);
+        hp.* = plan;
+        m.hybrid_plan = hp;
+    }
+    errdefer if (m.hybrid_plan) |hp| {
+        hp.deinit();
+        gpa.destroy(hp);
+        m.hybrid_plan = null;
+    };
+    const dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice()));
+    if (dspark) if (try dsv41.dsparkStagesFile(gpa, ctx.model_dir.slice(), &m.cfg)) |sf0| {
+        var sf = sf0;
+        defer sf.deinit(gpa);
+        try dsv41.applyDsparkStages(gpa, &m.weights, &sf);
+    };
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .hybrid = m.hybrid_plan, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
@@ -466,6 +493,11 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     if (m.idle) |*k| k.deinit();
     freeTap(m);
     m.mdl.deinit();
+    if (m.hybrid_plan) |hp| {
+        hp.deinit();
+        gpa.destroy(hp);
+        m.hybrid_plan = null;
+    }
     m.weights.deinit();
     gpa.destroy(m);
 }
@@ -934,7 +966,13 @@ fn auxImportArrays(mp: *anyopaque, ids: abi.Span(u32), header: abi.Str, arrays: 
 /// The load reads its Engram tables from disk per lookup and drops the tensors it never loads
 /// (`dsv41.residentDiskBytes`); the `mtp` setting decides the DSpark stages.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+    const c = config.of(p);
+    const mtp = mtpSetting(settings_json.slice());
+    if (dsv41.hybridDiskBytes(gpa, model_dir.slice(), c, mtp, shards) catch |e| return Verdict.named(.failed, @errorName(e))) |b| {
+        out.* = b;
+        return .ok;
+    }
+    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), c, mtp, shards) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 

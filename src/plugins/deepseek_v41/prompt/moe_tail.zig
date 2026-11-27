@@ -27,6 +27,7 @@ var engaged_logged: std.atomic.Value(bool) = .init(false);
 pub fn tail(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, li: usize, x: A, img: A, x1: A, sf: *const dsv41.Split) !?A {
     if (!opts.exact()) return null;
     if (li >= m.n_layers or m.streamed != null or m.tp != null or mlx.getShape(x)[0] <= dsv41.region_rows) return null;
+    if (m.hybrid) |hy| if (!hy.all_hot_resident) return null;
     const ly = &m.layers[li];
     if (ly.experts.ext != null or mlx.mlx_array_dtype(x) != m.act or mlx.mlx_array_dtype(x1) != m.act) return null;
     const r = try dsv41.route(sc, m, ly, x, img);

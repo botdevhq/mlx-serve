@@ -223,6 +223,8 @@ pub const Launch = struct {
     prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT,
     prefix_cache_mem_explicit: bool = false,
     prefix_cache_disk_bytes: u64 = 0,
+    /// `--prefix-cache-disk-dir`: the SSD tier's root (checked by `disk_tier.baseDir`); null: ~/.mlx-serve/kv-cache.
+    prefix_cache_disk_dir: ?[:0]const u8 = null,
     ssm_checkpoint_stride: u32 = 256,
     ssm_checkpoint_max: u32 = 16,
 };

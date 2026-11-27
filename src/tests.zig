@@ -270,6 +270,8 @@ test {
     _ = @import("sdk/weights/nocache_reader.zig");
     _ = @import("plugins/deepseek_v41/deepseek_v41.zig");
     _ = @import("sdk/quant/fp4.zig");
+    _ = @import("sdk/weights/hybrid_test.zig");
+    _ = @import("plugins/deepseek_v41/decode/hybrid_fused_test.zig");
     _ = @import("plugins/deepseek_v41/prompt/prefill_opts.zig");
     _ = @import("plugins/deepseek_v41/prompt/hc_v2.zig");
     _ = @import("plugins/deepseek_v41/prompt/idx_nax.zig");

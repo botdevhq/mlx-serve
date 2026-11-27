@@ -987,6 +987,33 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             ane_media.share = v;
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-disk-dir") and i + 1 < args.len) {
+            i += 1;
+            server.launch().prefix_cache_disk_dir = std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom");
+        } else if (std.mem.eql(u8, args[i], "--engram-mmap")) {
+            env.set(.MLX_SERVE_DSV41_ENGRAM_MMAP, "1");
+        } else if (std.mem.eql(u8, args[i], "--dec-hyb-dedup")) {
+            env.set(.MLX_SERVE_DSV41_DEC_HYB_DEDUP, "all");
+        } else if (std.mem.eql(u8, args[i], "--dec-hyb-dedup-parts") and i + 1 < args.len) {
+            i += 1;
+            _ = @import("plugins/deepseek_v41/decode/hybrid_fused.zig").parseDedup(args[i]) catch {
+                log.err("--dec-hyb-dedup-parts: invalid part in '{s}' (expected off|none|1|on|all|up|down)\n", .{args[i]});
+                std.process.exit(1);
+            };
+            env.set(.MLX_SERVE_DSV41_DEC_HYB_DEDUP, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dec-bw")) {
+            env.set(.MLX_SERVE_DSV41_DEC_BW, "1");
+        } else if (std.mem.eql(u8, args[i], "--dec-bw-parts") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSV41_DEC_BW, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dec-rows") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSV41_DEC_ROWS, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--fusion") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSV41_FUSION, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--prefill-pipe")) {
+            log.info("[prefill] --prefill-pipe accepted (superseded by native lossless wide prefill pipeline)\n", .{});
         } else if (std.mem.eql(u8, args[i], "--prefill-exact")) {
             env.set(.MLX_SERVE_DSV41_PREFILL_EXACT, "1");
         } else if (std.mem.eql(u8, args[i], "--dspark")) {

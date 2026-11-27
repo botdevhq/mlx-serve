@@ -16,6 +16,8 @@ const kernelSource = @import("../../mlx/kernels.zig").source;
 const mlx = @import("../../mlx/ffi.zig");
 const resident = @import("../../sdk/weights/resident.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
+const hybrid = @import("../../sdk/weights/hybrid.zig");
+const system = @import("../../sdk/util/system.zig");
 const embedding = @import("../../sdk/blocks/embedding.zig");
 const verify_qmm_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
 const gather_qmv = @import("../../sdk/blocks/moe/gather_qmv.zig");
@@ -524,6 +526,10 @@ pub const Dsv41Model = struct {
     streamed: ?streamed.Routed = null,
     /// The pack's routed experts live in a streamed bank: the trunk loads none (`InitOpts.streamed_experts`).
     streamed_experts: bool = false,
+    /// Hybrid experts (`hybrid.json` holds the trunk's routed experts; `loadLayer` skips them).
+    hybrid_experts: bool = false,
+    /// Hybrid resident hot+cold banks (`loadHybrid`); null on plain/streamed packs.
+    hybrid: ?*Hybrid = null,
     dspark: ?DsparkW = null,
     hash: ?engram.Hash = null,
     token_map: []u32 = &.{},
@@ -635,6 +641,14 @@ pub const Dsv41Model = struct {
         self.gpa.free(self.prompt);
         for (self.engrams) |*e| e.table.close();
         if (self.embed_tab) |*t| t.close();
+        if (self.hybrid) |hy| {
+            if (hy.usage != null) for (0..hy.pending.len) |li| hybridFold(self, hy, li) catch {};
+            for (0..hy.pending.len) |li| hybridColdFold(hy, li) catch {};
+            hybridColdSummary(hy, true);
+            hy.deinit(self.gpa);
+            self.gpa.destroy(hy);
+            self.hybrid = null;
+        }
         self.gpa.free(self.engrams);
         self.gpa.free(self.token_map);
         for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
@@ -1507,7 +1521,7 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
             try getLin(m, w, d, pfx ++ ".{d}.ffn.shared_experts.w3", .{li}),
             try getLin(m, w, inter, pfx ++ ".{d}.ffn.shared_experts.w2", .{li}),
         },
-        .experts = if (trunk_li != null and m.streamed_experts) .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none } } else try fuseExperts(m, w, try loadExperts(m, w, pfx, li, n_experts, inter)),
+        .experts = if (trunk_li != null and (m.streamed_experts or m.hybrid_experts)) .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none } } else try fuseExperts(m, w, try loadExperts(m, w, pfx, li, n_experts, inter)),
     };
     if (trunk_li == 0) for ([_]Bank{ ly.experts.gate, ly.experts.down }) |bank| if (gguf_kernels.infoOf(bank.w, bank.s)) |gi| if (gi.ty == .q3_k) {
         log.warn("[dsv41] Q3_K expert banks decode on the composed path, not the fused GGUF FFN (docs/known-issues.md)\n", .{});
@@ -1838,6 +1852,8 @@ pub const MOE_ACT_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_act.me
 /// rows (`inv` names them) summed in f32 plus the shared expert, rounded once to
 /// T; what unsort, the f32 sum over K and `addShared` did in five passes.
 pub const MOE_COMBINE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_combine.metal");
+pub const COLD_OUT_SOURCE = kernelSource("plugins/deepseek_v41/kernels/cold_out.metal");
+pub const COLD_STATS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/cold_stats.metal");
 
 pub const MOE_ACT_INS = [_][*:0]const u8{ "y", "wts", "lim" };
 pub const MOE_COMBINE_INS = [_][*:0]const u8{ "dn", "inv", "sh" };
@@ -2032,6 +2048,8 @@ pub const InitOpts = struct {
     head_8bit: bool = false,
     /// The routed experts stream from the pack's bank (`Dsv41Model.streamed`, bound after the load).
     streamed_experts: bool = false,
+    /// Hybrid pack manifest (`hybrid.json`): trunk routed experts load through `loadHybrid`.
+    hybrid: ?*const hybrid.Manifest = null,
     /// The pack's directory, where the Engram tables are read (a worker reads none).
     pack_dir: ?[]const u8 = null,
     /// The outside quant plugin that reads the weights the pack stores in its format (`outside.Format.open`).
@@ -2103,6 +2121,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.tp_sum = opts.tp_sum;
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;
+    m.hybrid_experts = opts.hybrid != null;
     m.quant = opts.quant;
     defer m.quant = null;
     if (device.naxAvailable()) m.attn_gather = try GatherAttn.init();
@@ -2182,6 +2201,16 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.rope_plain = try buildRope(m, cfg.rope_theta, 0, 1, 0, 0);
     m.rope_yarn = try buildRope(m, cfg.dsv4_compress_rope_theta, if (cfg.rope_yarn) cfg.yarn_orig_max_pos else 0, cfg.yarn_factor, cfg.yarn_beta_fast, cfg.yarn_beta_slow);
     for (0..n_layers) |li| m.layers[li] = if (!m.held(li)) std.mem.zeroes(Layer) else try loadLayer(m, w, "layers", li, li);
+    errdefer if (m.hybrid) |hy| {
+        hy.deinit(gpa);
+        gpa.destroy(hy);
+        m.hybrid = null;
+    };
+    if (opts.hybrid) |hp| {
+        if (opts.pair != null or opts.tp != null or opts.streamed_experts) return error.Dsv41HybridSplit;
+        const dir = opts.pack_dir orelse return error.MissingWeight;
+        try loadHybrid(m, w, hp, dir);
+    }
     m.ced_split = cedSplit(cfg);
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
@@ -2270,7 +2299,8 @@ fn passSettle(m: *Dsv41Model) void {
     if (why) |w| return log.info("deepseek_v41: MLX_SERVE_DSV41_PF_PASS_SIZE off: {s}\n", .{w});
     m.pass_plan = true;
     m.moe_rows = PASS_MOE_ROWS;
-    const held = m.engrams.len == 0;
+    var held = true;
+    for (m.engrams) |*e| held = held and e.table.isMapped();
     m.pass_no_lead = held;
     log.info("deepseek_v41: MLX_SERVE_DSV41_PF_PASS_SIZE: one MoE call a prompt pass, {s}\n", .{if (held) "no lead pass (every Engram table held)" else "the lead pass kept (Engram rows read from the drive)"});
 }
@@ -2418,7 +2448,7 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16); under the pass plan
     // (`passPlanned`) one call takes the chunk's every row.
     const moe_rows: u64 = if (passPlanned(config)) c else @min(c, MOE_ROWS);
-    const moe_bytes = moe_rows * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
+    const moe_bytes = moe_rows * config.num_experts_per_tok * ((3 * config.moe_intermediate_size + d) * 2 + if (hybridConfig(config)) hybridPairBytes(config.moe_intermediate_size, d) else 0);
     return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + idxPassBytes(config, c) + floor) * 5 / 4;
 }
 /// MLX_SERVE_DSV41_PF_IDX_PASS: an index layer's queries over the whole call (`wq_b`'s bf16 rows, the roped f32 queries
@@ -2446,6 +2476,312 @@ fn woaJoinBytes(config: anytype, rows: u64) u64 {
     // An outside plugin's grouped `wo_a`: each group's decoded f16 weight, held across the layer's runs.
     return @as(u64, config.num_attention_heads) * config.head_dim * config.dsv4_o_lora_rank * 2;
 }
+
+
+fn hybridConfig(config: anytype) bool {
+    return @hasField(@TypeOf(config.*), "dsv41_hybrid") and config.dsv41_hybrid;
+}
+
+/// What a hybrid pack's prompt call holds a pair beyond the resident's rows (`slotPrefill`): each bank's call writes
+/// its gate/up and down rows, and the concatenation copies them once more while they live (2 inter + d); a cold
+/// `kernel-f16` pair adds its f16 input row, its f16 gate/up and down outputs before their bf16 copies, and its f16
+/// activation (d + 2 inter + d + inter), billed for every pair (a layer can route all of a call's picks cold). bf16
+/// and f16 throughout: 2 bytes. The f32 tile path of the M4 (no matrix units) holds more; the M5's NAX gather this.
+pub fn hybridPairBytes(inter: u64, d: u64) u64 {
+    return ((2 * inter + d) + (2 * d + 3 * inter)) * 2;
+}
+
+/// The DSpark stages load when the pack ships them, unless `--no-mtp` or the model's `mtp` setting turn them off
+/// (`applyModelSettings` folds both into `mtp_override`); V4's `MLX_SERVE_DSV4_DSPARK` turns them on either way.
+
+const PackPick = union(enum) { dropped: struct { dspark: bool, vision: bool }, stage_experts };
+
+fn packBytes(gpa: std.mem.Allocator, dir_path: []const u8, what: PackPick) !u64 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // A `--mlx-gguf` set is its file: its loader keeps only what it serves.
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch |e| return if (e == error.NotDir) 0 else e;
+    defer dir.close(io);
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return 0;
+    const idx = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return 0;
+    const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return 0;
+    if (wm != .object) return 0;
+    var files: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (wm.object.values()) |v| if (v == .string) try files.put(a, v.string, {});
+    var total: u64 = 0;
+    for (files.keys()) |name| {
+        const f = dir.openFile(io, name, .{}) catch continue;
+        defer f.close(io);
+        var rb: [8192]u8 = undefined;
+        var rs = f.reader(io, &rb);
+        const len = rs.interface.takeInt(u64, .little) catch continue;
+        if (len > 64 << 20) continue;
+        const hdr = try a.alloc(u8, @intCast(len));
+        rs.interface.readSliceAll(hdr) catch continue;
+        const h = std.json.parseFromSliceLeaky(std.json.Value, a, hdr, .{}) catch continue;
+        if (h != .object) continue;
+        var it = h.object.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            const bare = if (std.mem.startsWith(u8, key, weights_load.dsv41_text_prefix)) key[weights_load.dsv41_text_prefix.len..] else key;
+            const owner = wm.object.get(key);
+            const foreign = owner != null and owner.? == .string and !std.mem.eql(u8, owner.?.string, name);
+            switch (what) {
+                .dropped => |d| if (!foreign and (d.vision or !weights_load.dsv41VisionKey(bare)) and (d.dspark or !std.mem.startsWith(u8, bare, "mtp."))) continue,
+                .stage_experts => if (foreign or !isStageExpertKey(bare)) continue,
+            }
+            const off = (if (e.value_ptr.* == .object) e.value_ptr.object.get("data_offsets") else null) orelse continue;
+            if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) continue;
+            total += @intCast(@max(off.array.items[1].integer - off.array.items[0].integer, 0));
+        }
+    }
+    return total;
+}
+
+/// A hybrid pack's bill (`hybrid.json` in `dir`): what `residentDiskBytes` bills less every trunk layer's routed expert
+
+/// tensors (the trunk never loads them), plus the banks the manifest holds resident. Null for any other pack.
+pub fn hybridDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !?u64 {
+    var plan = (try readHybridManifest(gpa, dir, cfg)) orelse return null;
+    defer plan.deinit();
+    const base = try residentDiskBytes(gpa, dir, cfg, mtp, shards);
+    const sz = plan.residentBytes();
+    const transient = if (sz.cold > 0) hybridPromptTransient(hybridColdDequant(env.span(.MLX_SERVE_HYBRID_COLD_PREFILL), device.naxAvailable())) else 0;
+    return (base -| try routedTrunkBytes(gpa, dir)) + sz.hot + sz.cold + transient;
+}
+
+// ── DSpark stage experts from their own file ────────────────────────────
+
+/// The pack option that loads the DSpark stages' routed experts (`mtp.<s>.ffn.experts.*`) from another safetensors
+/// file, e.g. a lower-bit copy: `{"file": "<absolute, or relative to the pack>", "bytes": <the file's size>}`. Absent:
+/// the pack's own. `MLX_SERVE_DSV41_DSPARK_STAGES` overrides it (a file, or `pack`). Only the routed experts change:
+/// the stages' attention, the main rows they keep and every snapshot stay as they are, so the drafts are the only
+/// thing that can differ, and the verify keeps every answer the trunk's.
+pub const stages_option = "dspark-stages.json";
+
+pub const StagesFile = struct {
+    path: [:0]u8,
+    /// Its tensors' bytes: what the stages' experts hold resident instead of the pack's.
+    data_bytes: u64,
+
+    pub fn deinit(f: *StagesFile, gpa: std.mem.Allocator) void {
+        gpa.free(f.path);
+    }
+};
+
+/// A tensor of the DSpark stages' routed experts: `mtp.<s>.ffn.experts.` and anything after it (the stacked banks and
+/// the per-expert layout alike).
+pub fn isStageExpertKey(bare: []const u8) bool {
+    if (!std.mem.startsWith(u8, bare, "mtp.")) return false;
+    const rest = bare["mtp.".len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+    _ = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
+    return std.mem.startsWith(u8, rest[dot..], ".ffn.experts.");
+}
+
+/// The stage file a load of the pack in `dir` uses, checked (`checkStagesFile`); null = the pack's own stages.
+pub fn dsparkStagesFile(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config) !?StagesFile {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rel: []const u8 = undefined;
+    var want_bytes: ?u64 = null;
+    if (env.span(.MLX_SERVE_DSV41_DSPARK_STAGES)) |v| {
+        if (v.len == 0 or std.mem.eql(u8, v, "pack")) return null;
+        rel = v;
+    } else {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var d = std.Io.Dir.cwd().openDir(io, dir, .{}) catch return null; // a `--mlx-gguf` set is a file: no option
+        defer d.close(io);
+        const raw = d.readFileAlloc(io, stages_option, a, .limited(1 << 16)) catch |e| return if (e == error.FileNotFound) null else e;
+        const Opt = struct { file: []const u8, bytes: ?u64 = null };
+        const o = std.json.parseFromSliceLeaky(Opt, a, raw, .{ .ignore_unknown_fields = true }) catch {
+            log.err("deepseek_v41: {s}/{s} is not {{\"file\": ..., \"bytes\": ...}}\n", .{ dir, stages_option });
+            return error.DsparkStagesOption;
+        };
+        if (o.file.len == 0) return error.DsparkStagesOption;
+        rel = o.file;
+        want_bytes = o.bytes;
+    }
+    const path = if (rel[0] == '/') try std.fmt.allocPrintSentinel(gpa, "{s}", .{rel}, 0) else try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, rel }, 0);
+    errdefer gpa.free(path);
+    const data = try checkStagesFile(gpa, path, cfg, want_bytes);
+    return .{ .path = path, .data_bytes = data };
+}
+
+/// A stage file before MLX reads it (MLX's reader aborts on a short file): its size (and the option's `bytes`), and a
+/// header of exactly the stages' routed experts, every stage's w1, w3 and w2 with a `weight` and `scales` (`biases`
+/// for affine), `[experts, out, *]`: MLX affine or mxfp4 (U32 codes), or ggml rows (U8 codes, a BOOL type sentinel
+/// `[type + 1]` as the `--mlx-gguf` loader makes, a type the kernels read unsplit). Returns the tensors' bytes.
+pub fn checkStagesFile(gpa: std.mem.Allocator, path: [:0]const u8, cfg: *const Config, want_bytes: ?u64) !u64 {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) {
+        log.err("deepseek_v41: DSpark stage file {s}: cannot open\n", .{path});
+        return error.DsparkStagesMissing;
+    }
+    defer _ = std.c.close(fd);
+    const sz = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (sz < 0) return error.DsparkStagesMissing;
+    const size: u64 = @intCast(sz);
+    if (want_bytes) |b| if (b != size) {
+        log.err("deepseek_v41: DSpark stage file {s} is {d} bytes, {s} says {d}\n", .{ path, size, stages_option, b });
+        return error.DsparkStagesSize;
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lenb: [8]u8 = undefined;
+    const total = if (preadAll(fd, &lenb, 0)) hybrid.headerLen(&lenb) catch null else null;
+    const prefix: []u8 = if (total) |t| (if (t <= size) try a.alloc(u8, @intCast(t)) else &.{}) else &.{};
+    const ts = if (prefix.len > 0 and preadAll(fd, prefix, 0)) hybrid.parseHeader(a, prefix, size) catch null else null;
+    const tensors = ts orelse {
+        log.err("deepseek_v41: DSpark stage file {s}: not a safetensors header\n", .{path});
+        return error.DsparkStagesFile;
+    };
+    const n_stages: usize = cfg.dsv4_n_compress_ratios -| cfg.num_hidden_layers;
+    const projs = [_][]const u8{ "w1", "w3", "w2" };
+    const outs = [_]u64{ cfg.moe_intermediate_size, cfg.moe_intermediate_size, cfg.hidden_size };
+    const ins = [_]u64{ cfg.hidden_size, cfg.hidden_size, cfg.moe_intermediate_size };
+    var seen: [8][3][3]?hybrid.StTensor = @splat(@splat(@splat(null)));
+    var data: u64 = 0;
+    var last: u64 = total.?;
+    for (tensors) |t| {
+        data += t.end - t.start;
+        last = @max(last, t.end);
+        const at: ?struct { s: usize, p: usize, k: usize } = blk: {
+            if (!isStageExpertKey(t.name)) break :blk null;
+            var it = std.mem.splitScalar(u8, t.name, '.');
+            _ = it.next(); // mtp
+            const si = std.fmt.parseInt(usize, it.next().?, 10) catch break :blk null;
+            _ = it.next(); // ffn
+            _ = it.next(); // experts
+            const pn = it.next() orelse break :blk null;
+            const part = it.next() orelse break :blk null;
+            if (it.next() != null or si >= n_stages or si >= seen.len) break :blk null;
+            const p = for (projs, 0..) |q, i| (if (std.mem.eql(u8, q, pn)) break i) else break :blk null;
+            const k: usize = if (std.mem.eql(u8, part, "weight")) 0 else if (std.mem.eql(u8, part, "scales")) 1 else if (std.mem.eql(u8, part, "biases")) 2 else break :blk null;
+            break :blk .{ .s = si, .p = p, .k = k };
+        };
+        const loc = at orelse {
+            log.err("deepseek_v41: DSpark stage file {s} holds {s}, not a stage's routed expert tensor\n", .{ path, t.name });
+            return error.DsparkStagesForeign;
+        };
+        seen[loc.s][loc.p][loc.k] = t;
+    }
+    if (last != size) {
+        log.err("deepseek_v41: DSpark stage file {s}: {d} bytes, its header ends its data at {d}\n", .{ path, size, last });
+        return error.DsparkStagesSize;
+    }
+    for (0..n_stages) |si| for (0..3) |p| {
+        const wt = seen[si][p][0] orelse return stagesRefused(path, si, projs[p], "has no weight");
+        const sc = seen[si][p][1] orelse return stagesRefused(path, si, projs[p], "has no scales");
+        if (wt.shape.len != 3 or wt.shape[0] != cfg.dsv41_dspark_experts or wt.shape[1] != outs[p]) return stagesRefused(path, si, projs[p], "is not [experts, out, *]");
+        if (std.mem.eql(u8, wt.dtype, "U8")) {
+            // ggml rows: the BOOL sentinel names the type (`gguf_kernels.infoOf`); no biases.
+            if (!std.mem.eql(u8, sc.dtype, "BOOL") or sc.shape.len != 1 or seen[si][p][2] != null) return stagesRefused(path, si, projs[p], "is U8 without a BOOL [type + 1] type sentinel");
+            const ty: gguf_kernels.GgmlType = @enumFromInt(@as(u32, @intCast(sc.shape[0] -| 1)));
+            if (!ty.supported() or !ty.isQuantized() or ty.blockElems() == 0 or ins[p] % ty.blockElems() != 0 or gguf_kernels.isSplit(ty, @intCast(ins[p]))) return stagesRefused(path, si, projs[p], "names a ggml type the stages cannot run");
+            if (wt.shape[2] != ins[p] / ty.blockElems() * ty.blockBytes()) return stagesRefused(path, si, projs[p], "rows are not the ggml type's size");
+        } else if (std.mem.eql(u8, wt.dtype, "U32")) {
+            // MLX affine (scales + biases) or mxfp4 (U8 scales): the bits follow from the columns (`getLin` checks
+            // the geometry again at load).
+            if (sc.shape.len != 3 or sc.shape[0] != wt.shape[0] or sc.shape[1] != wt.shape[1] or sc.shape[2] == 0 or ins[p] % sc.shape[2] != 0) return stagesRefused(path, si, projs[p], "scales are not [experts, out, in / group]");
+            if (seen[si][p][2]) |b| {
+                if (!std.mem.eql(u8, b.dtype, sc.dtype) or b.shape.len != 3 or b.shape[2] != sc.shape[2] or b.shape[1] != sc.shape[1] or b.shape[0] != sc.shape[0]) return stagesRefused(path, si, projs[p], "biases do not match its scales");
+            } else if (!std.mem.eql(u8, sc.dtype, "U8")) return stagesRefused(path, si, projs[p], "has float scales and no biases");
+            if ((wt.shape[2] * 32) % ins[p] != 0) return stagesRefused(path, si, projs[p], "codes are not a whole number of bits");
+        } else return stagesRefused(path, si, projs[p], "codes are neither U32 (MLX) nor U8 (ggml)");
+    };
+    return data;
+}
+
+fn stagesRefused(path: []const u8, si: usize, proj: []const u8, why: []const u8) error{DsparkStagesShape} {
+    log.err("deepseek_v41: DSpark stage file {s}: mtp.{d}.ffn.experts.{s} {s}\n", .{ path, si, proj, why });
+    return error.DsparkStagesShape;
+}
+
+/// The pack's DSpark stage experts out of `w` (never read: the map holds lazy reads until `init` evaluates them) and
+/// the stage file's in: `loadLayer` then builds the stages from them as from the pack's own.
+pub fn applyDsparkStages(gpa: std.mem.Allocator, w: *Weights, sf: *const StagesFile) !void {
+    var gone: usize = 0;
+    var found = true;
+    while (found) {
+        found = false;
+        var it = w.map.iterator();
+        while (it.next()) |e| if (isStageExpertKey(e.key_ptr.*)) {
+            w.remove(e.key_ptr.*);
+            gone += 1;
+            found = true;
+            break;
+        };
+    }
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const before = w.count();
+    try weights_load.loadSafetensorsFile(gpa, w, sf.path, s, .{ .dsv41 = true });
+    log.info("deepseek_v41: DSpark stage experts from {s} ({d} tensors, {d} MiB) instead of the pack's ({d} tensors)\n", .{ sf.path, w.count() - before, sf.data_bytes >> 20, gone });
+}
+
+/// `<dir>/hybrid.json` parsed against the model's geometry; null when the pack has none. A manifest that breaks a
+/// rule is refused by name (logged).
+pub fn readHybridManifest(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config) !?hybrid.Manifest {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = try std.fmt.allocPrint(gpa, "{s}/" ++ hybrid.manifest_name, .{dir});
+    defer gpa.free(path);
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(hybrid.max_manifest_bytes)) catch |e| {
+        // No manifest: a pack dir without one, or a `--mlx-gguf` model, which is a file and not a directory.
+        if (e == error.FileNotFound or e == error.NotDir) return null;
+        log.err("deepseek_v41: hybrid: {s} unreadable: {t}\n", .{ path, e });
+        return error.HybridManifestRead;
+    };
+    defer gpa.free(raw);
+    var why: []const u8 = "";
+    return hybrid.parseManifest(gpa, raw, .{ .n_layers = @intCast(cfg.num_hidden_layers), .n_experts = @intCast(cfg.num_experts), .hidden = @intCast(cfg.hidden_size), .inter = @intCast(cfg.moe_intermediate_size) }, &why) catch |e| {
+        log.err("deepseek_v41: hybrid: {s} refused ({t}): {s}\n", .{ path, e, why });
+        return e;
+    };
+}
+
+/// Bytes of the trunk layers' routed expert tensors (`layers.N.ffn.experts.*`) across the index's shards.
+fn routedTrunkBytes(gpa: std.mem.Allocator, dir_path: []const u8) !u64 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var files: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20))) |raw| {
+        const idx = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return error.HybridBaseIndex;
+        if (wm != .object) return error.HybridBaseIndex;
+        for (wm.object.values()) |v| if (v == .string) try files.put(a, v.string, {});
+    } else |_| try files.put(a, "model.safetensors", {});
+    var total: u64 = 0;
+    for (files.keys()) |name| {
+        const f = try dir.openFile(io, name, .{});
+        defer f.close(io);
+        var rb: [8192]u8 = undefined;
+        var rs = f.reader(io, &rb);
+        const len = try rs.interface.takeInt(u64, .little);
+        if (len > 64 << 20) return error.HybridBaseShard;
+        const hdr = try a.alloc(u8, @intCast(len));
+        try rs.interface.readSliceAll(hdr);
+        const h = try std.json.parseFromSliceLeaky(std.json.Value, a, hdr, .{});
+        if (h != .object) return error.HybridBaseShard;
+        var it = h.object.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            const bare = if (std.mem.startsWith(u8, key, weights_load.dsv41_text_prefix)) key[weights_load.dsv41_text_prefix.len..] else key;
+            if (!std.mem.startsWith(u8, bare, "layers.") or std.mem.indexOf(u8, bare, ".ffn.experts.") == null) continue;
+            const off = (if (e.value_ptr.* == .object) e.value_ptr.object.get("data_offsets") else null) orelse continue;
+            if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) continue;
+            total += @intCast(@max(off.array.items[1].integer - off.array.items[0].integer, 0));
+        }
+    }
+    return total;
 
 /// The DSpark stages load when the pack ships them, unless `--no-mtp` or the model's `mtp` setting turn them off
 /// (`applyModelSettings` folds both into `mtp_override`); V4's `MLX_SERVE_DSV4_DSPARK` turns them on either way.
@@ -4737,6 +5073,15 @@ pub const MOE_DN_INS = [_][*:0]const u8{ "x", "w", "scales", "biases", "sw", "ss
 /// with `sp`, the new stream `hcExpand` returns; null where they do not apply
 /// (rows, formats, an f32 stream).
 pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, x1: A, sp: *const Split) !?A {
+    if (m.hybrid) |hy| {
+        // Identify trunk layer index by pointer arithmetic when `ly` lives in `m.layers`.
+        const base_addr = @intFromPtr(m.layers.ptr);
+        const ly_addr = @intFromPtr(ly);
+        if (ly_addr >= base_addr and ly_addr < base_addr + m.n_layers * @sizeOf(Layer)) {
+            const li = (ly_addr - base_addr) / @sizeOf(Layer);
+            if (try hybridFused(sc, m, hy, li, h, idx, wts, x1, sp)) |y| return y;
+        }
+    }
     if (ly.experts.gate.qp.mode == .gguf) return ffnDecodeGguf(sc, m, ly, h, idx, wts, x1, sp);
     const gu = ly.experts.gu orelse return null;
     const sgu = ly.shared_gu orelse return null;
@@ -5187,6 +5532,1588 @@ pub fn flatKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, s
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
+pub const PrefillCall = struct { b: usize, pairs: []const u32, rows: []const u32, sorted: bool, uniq: []const u32 = &.{} };
+
+pub const PrefillPlan = struct {
+    calls: []PrefillCall,
+    /// Pair i's place in the calls' concatenated rows.
+    inv: []u32,
+    /// The `coldCalls` lists the dequantize-once calls borrow `uniq` from.
+    cold: [][]ColdCall,
+    /// Calls `hot_sorted_min_pairs` made sorted (unblocked hybrid MLX bank calls).
+    hot_sorted: u32 = 0,
+
+    pub fn deinit(p: *PrefillPlan, a: std.mem.Allocator) void {
+        for (p.calls) |c| if (c.uniq.len == 0) {
+            a.free(c.pairs);
+            a.free(c.rows);
+        };
+        for (p.cold) |cc| freeColdCalls(a, cc);
+        a.free(p.cold);
+        a.free(p.calls);
+        a.free(p.inv);
+    }
+};
+
+pub const PlanOpts = struct {
+    /// A hybrid pack's banks (else a streamed bank's fetched rows, which keep the resident's cut).
+    hybrid: bool = false,
+    /// Cold ggml banks as `coldCalls` cuts them.
+    cold_dequant: bool = false,
+    /// A hybrid MLX bank's pairs as v1 cut them (`MLX_SERVE_HYBRID_HOT_CALLS=padded`): calls of `q x E` pairs and up.
+    hot_padded: bool = false,
+    /// `MLX_SERVE_DSV41_HOT_SORTED` (`Hybrid.hot_sorted_min` rows times the picks a row): below `blocked`, a hybrid MLX
+    /// bank's pairs (16 or more) in a chunk of at least this many pairs run as one sorted call, unpadded, so they take
+    /// the sorted gate/up and down paths (`hotGateUp`, `sortedBank`) instead of the per-pair kernels. 0: off.
+    hot_sorted_min_pairs: usize = 0,
+    /// The range's top (`N:M`: `Hybrid.hot_sorted_max` rows times the picks a row): a chunk of more pairs keeps today's
+    /// unsorted call. 0: no cap (up to `blocked`).
+    hot_sorted_max_pairs: usize = 0,
+};
+
+/// How `slotPrefill` cuts the `kind.len` pairs (pair i in bank `kind[i]` at row `row[i]`) into calls, each in the kernel
+/// `moePrefill`'s takes. MLX chooses its kernel by the call's pairs per expert, `B / E` over a bank of `E` rows, and a
+/// row's sums are that kernel's whatever else the call holds: at `n / num_experts` = q >= 4 (`blocked`) an MLX bank's
+/// pairs run sorted by row in the row-block kernel (`gather_qmm_rhs`: `B >= 16` and `B / E >= 4`, its tiles fixed);
+/// below it unsorted (the per-pair vector kernel, as MLX runs a sorted call there).
+/// - A streamed bank's rows (not hybrid) run in calls of `B` pairs with `B / E` = q, the last padded with row 0's
+///   (pair 0, discarded), as the resident's call over all experts.
+/// - A hybrid MLX bank (the hot bank) runs its pairs in one sorted call, padded only up to `max(4 E, 16)` (MLX's
+///   row-block class; the NAX port (`sortedGatherMappedPrompt`) takes any 16 pairs, its sums fixed by its K step, the
+///   same 64 for every row count at these shapes), so a row's sums are the padded cut's. With `hot_padded` v1's cut,
+///   the streamed one: up to +40% pairs in a layer whose hot experts draw more than q pairs each.
+/// - Below `blocked` a hybrid MLX bank's one call is unsorted, unless `hot_sorted_min_pairs` marks it sorted (no pad:
+///   the NAX prompt gathers take any 16 pairs; without them MLX keeps its per-pair kernel under 4 pairs an expert).
+/// - A ggml bank (a hybrid cold bank) runs its pairs sorted in one call, unpadded (`gatherLinear` chooses by its own
+///   thresholds; padding it to `q x E` would multiply its work by the cold share of experts over the cold share of
+///   picks), or with `cold_dequant` as `coldCalls` cuts them.
+/// Caller frees (`PrefillPlan.deinit`).
+pub fn planPrefill(a: std.mem.Allocator, kind: []const u8, row: []const u32, banks: []const ?PlanBank, num_experts: usize, o: PlanOpts) !PrefillPlan {
+    const is_hybrid = o.hybrid;
+    const cold_dequant = o.cold_dequant;
+    const n = kind.len;
+    const q = n / num_experts;
+    const blocked = n >= 16 and q >= 4;
+    var calls: std.ArrayList(PrefillCall) = .empty;
+    var cold: std.ArrayList([]ColdCall) = .empty;
+    const inv = try a.alloc(u32, n);
+    var plan: PrefillPlan = .{ .calls = &.{}, .inv = inv, .cold = &.{} };
+    errdefer {
+        plan.calls = calls.toOwnedSlice(a) catch &.{};
+        plan.cold = cold.toOwnedSlice(a) catch &.{};
+        plan.deinit(a);
+    }
+    const order = try a.alloc(u32, n);
+    defer a.free(order);
+    var at: u32 = 0;
+    for (banks, 0..) |maybe, b| if (maybe) |bk| {
+        var cnt: usize = 0;
+        var counted = false;
+        if (planCountingEnabled() and bk.rows > 0 and bk.rows <= 65536) {
+            var in_range = true;
+            const counts = try a.alloc(u32, bk.rows);
+            defer a.free(counts);
+            @memset(counts, 0);
+            for (0..n) |i| if (kind[i] == b) {
+                const r = row[i];
+                if (r >= bk.rows) {
+                    in_range = false;
+                    break;
+                }
+                counts[r] += 1;
+                cnt += 1;
+            };
+            if (in_range) {
+                if (cnt == 0) continue;
+                var acc: u32 = 0;
+                for (counts) |*c| {
+                    const v = c.*;
+                    c.* = acc;
+                    acc += v;
+                }
+                for (0..n) |i| if (kind[i] == b) {
+                    const r = row[i];
+                    order[counts[r]] = @intCast(i);
+                    counts[r] += 1;
+                };
+                counted = true;
+            } else {
+                cnt = 0;
+            }
+        }
+        if (!counted) {
+            for (0..n) |i| if (kind[i] == b) {
+                order[cnt] = @intCast(i);
+                cnt += 1;
+            };
+            if (cnt == 0) continue;
+            const own_s = order[0..cnt];
+            std.sort.block(u32, own_s, row, struct {
+                fn lt(r: []const u32, p: u32, q_: u32) bool {
+                    return r[p] < r[q_];
+                }
+            }.lt);
+        }
+        const own = order[0..cnt];
+        if (bk.ggml and cold_dequant) {
+            const cc = try coldCalls(a, own, row, bk.rows_x_in);
+            cold.append(a, cc) catch |err| {
+                freeColdCalls(a, cc);
+                return err;
+            };
+            for (cc) |c| {
+                for (c.pairs, 0..) |i, j| inv[i] = at + @as(u32, @intCast(j));
+                // A per-pair call owns copies (the plan frees every call without `uniq`).
+                const pairs = if (c.uniq.len > 0) c.pairs else try a.dupe(u32, c.pairs);
+                const rows = if (c.uniq.len > 0) c.local else a.dupe(u32, c.local) catch |err| {
+                    a.free(pairs);
+                    return err;
+                };
+                try calls.append(a, .{ .b = b, .pairs = pairs, .rows = rows, .sorted = c.uniq.len == 0, .uniq = c.uniq });
+                at += @intCast(c.pairs.len);
+            }
+            continue;
+        }
+        const E = bk.rows;
+        const lo = @max(q * E, 16);
+        const top = (q + 1) * E - 1;
+        // A hybrid bank of a few rows cannot hold the padded sorted calls: its pairs run unsorted (the per-pair kernel).
+        if (!bk.ggml and blocked and top < lo and !is_hybrid) return error.StreamedBankTooFewRows;
+        const blk = !bk.ggml and blocked and top >= lo;
+        // a hybrid MLX bank: one call (`lo` only keeps MLX's row-block class)
+        const one = blk and is_hybrid and !o.hot_padded;
+        const hot_sorted = is_hybrid and !bk.ggml and !blocked and !o.hot_padded and o.hot_sorted_min_pairs > 0 and n >= o.hot_sorted_min_pairs and (o.hot_sorted_max_pairs == 0 or n <= o.hot_sorted_max_pairs) and cnt >= 16;
+        if (hot_sorted) plan.hot_sorted += 1;
+        const floor = if (one) @max(4 * E, 16) else lo;
+        const hi = if (one) cnt else if (blk) top else cnt;
+        var off: usize = 0;
+        while (off < cnt) {
+            const take_n = @min(hi, cnt - off);
+            const pad = if (blk and take_n < floor) floor - take_n else 0;
+            const B = pad + take_n;
+            const pairs = try a.alloc(u32, B);
+            const rows = a.alloc(u32, B) catch |err| {
+                a.free(pairs);
+                return err;
+            };
+            @memset(pairs, 0);
+            @memset(rows, 0);
+            for (own[off..][0..take_n], pad..) |i, j| {
+                pairs[j] = i;
+                rows[j] = row[i];
+                inv[i] = at + @as(u32, @intCast(j));
+            }
+            calls.append(a, .{ .b = b, .pairs = pairs, .rows = rows, .sorted = blk or bk.ggml or hot_sorted }) catch |err| {
+                a.free(pairs);
+                a.free(rows);
+                return err;
+            };
+            at += @intCast(B);
+            off += take_n;
+        }
+    };
+    plan.calls = try calls.toOwnedSlice(a);
+    plan.cold = try cold.toOwnedSlice(a);
+    return plan;
+}
+
+/// `moePrefill` over the slots, in the calls `planPrefill` cuts; the rows come back in the router's order for the
+/// activation and the combine.
+fn hybridSlotPrefill(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, li: usize, x: A, wts: A, sh: A) !A {
+    return hybridSlotPrefillGuarded(sc, m, sl, li, x, wts, sh, null);
+}
+
+/// A fast replay's routed call (`moeFrom`) against today's call over the whole tail: the call's rows from `sure_from`
+/// on are today's rows (their routes too); today's call also holds `unknown_rows` rows this one does not hold, or
+/// holds with other routes (fill).
+pub const ColdGuard = struct { sure_from: usize, unknown_rows: usize, served_pairs: ?c_int = null };
+
+/// Whether a cold ggml bank `e`'s gathers take one kernel at `lo`, `mid` and `hi` pairs (`gatherLinear`'s choice, as
+/// `hybridMm` calls it): `dt` the activations' dtype.
+fn coldClassHolds(e: *const Experts, d: usize, dt: mlx.mlx_dtype, sorted: bool, lo: usize, mid: usize, hi: usize) bool {
+    for ([_]*const Bank{ &e.gate, &e.up, &e.down }, [_]usize{ d, d, dim(e.gate.w, 1) }) |b, in| {
+        var info = gguf_kernels.infoOf(b.w, b.s) orelse return false;
+        info.whole_bank = false;
+        const cls = gguf_kernels.gatherClass(info, ci(dim(b.w, 0)), ci(dim(b.w, 1)), ci(in), ci(lo), true, sorted, dt);
+        for ([_]usize{ mid, hi }) |pairs| {
+            if (pairs > std.math.maxInt(c_int)) return false;
+            if (gguf_kernels.gatherClass(info, ci(dim(b.w, 0)), ci(dim(b.w, 1)), ci(in), ci(pairs), true, sorted, dt) != cls) return false;
+        }
+    }
+    return true;
+}
+
+/// Call `c`'s entry `j` as a place in the plan's concatenated rows (`PrefillPlan.inv`'s unit).
+fn at_of(calls: []const PrefillCall, c: PrefillCall, j: usize) u32 {
+    var at: usize = 0;
+    for (calls) |x| {
+        if (x.pairs.ptr == c.pairs.ptr) break;
+        at += x.pairs.len;
+    }
+    return @intCast(at + j);
+}
+
+/// `slotPrefill`; with `guard`, `error.Dsv41CedFastUnproven` when a cold ggml bank's call cannot be shown to take the
+/// kernel today's call takes (an MLX bank's call keeps its class by `planPrefill`'s padding; its paired matrix-unit
+/// gather is checked for its K step).
+fn hybridSlotPrefillGuarded(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, li: usize, x: A, wts: A, sh: A, guard: ?ColdGuard) !A {
+    const L = dim(x, 0);
+    const k = dim(wts, 1);
+    const d = dim(x, 1);
+    const n = L * k;
+    const dt = mlx.mlx_array_dtype(x);
+    const a = sc.a;
+    var pb: [3]?PlanBank = @splat(null);
+    for (sl.banks, &pb) |maybe, *o| if (maybe) |e| {
+        o.* = .{ .rows = @intCast(dim(e.gate.w, 0)), .ggml = e.gate.qp.mode == .gguf, .rows_x_in = @as(usize, @intCast(dim(e.gate.w, 1))) * @as(usize, @intCast(d)) };
+    };
+    const cold_dequant = if (m.hybrid) |hy| hy.cold_dequant else false;
+    const cold_f16 = if (m.hybrid) |hy| hy.cold_f16 and dt == .bfloat16 else false;
+    var plan = try planPrefill(a, sl.kind[0..n], sl.row[0..n], &pb, m.cfg.num_experts, .{
+        .hybrid = m.hybrid != null,
+        .cold_dequant = cold_dequant,
+        .hot_padded = if (m.hybrid) |hy| hy.hot_padded else false,
+        .hot_sorted_min_pairs = if (m.hybrid) |hy| hy.hot_sorted_min * k else 0,
+        .hot_sorted_max_pairs = if (m.hybrid) |hy| hy.hot_sorted_max * k else 0,
+    });
+    defer plan.deinit(a);
+    const served_pairs = if (guard) |g| g.served_pairs else null;
+    if (served_pairs != null) {
+        if (plan.calls.len != 1 or plan.calls[0].pairs.len != n) return error.Dsv41TrimGatherUnavailable;
+        // The full all-hot call is sorted. planPrefill always sorts the local
+        // expert rows, even when the smaller count alone would choose an unsorted kernel.
+        plan.calls[0].sorted = true;
+    }
+    if (guard) |g| for (plan.calls) |c| {
+        const e = &sl.banks[c.b].?;
+        const cold = e.gate.qp.mode == .gguf;
+        // An MLX bank's call keeps its class by the plan's padding; only the paired bf16-epilogue gather (`--gate-up
+        // fused`) picks its K step by the call's pairs an expert.
+        if (!cold and !(c.sorted and hotPaired(m))) continue;
+        // a dequantize-once call picks its kernel an expert at a time
+        if (c.uniq.len > 0) return error.Dsv41CedFastUnproven;
+        // pad entries (pair 0) count as fill: only the rows whose routes are today's are sure
+        var sure: usize = 0;
+        for (c.pairs, 0..) |pr, j| sure += @intFromBool(plan.inv[pr] == at_of(plan.calls, c, j) and pr / k >= g.sure_from);
+        // a call that holds fill rows only: nothing reads its results
+        if (sure == 0) continue;
+        const range = ced_fast.pairsRange(sure, g.unknown_rows, k);
+        if (cold) {
+            if (!coldClassHolds(e, d, if (cold_f16) .float16 else dt, c.sorted, range[0], c.pairs.len, range[1])) return error.Dsv41CedFastUnproven;
+        } else {
+            const counts = [_]usize{ range[0], c.pairs.len, range[1] };
+            if (!naxPlanHolds(&counts, dim(e.gate.w, 0), d, dim(e.gate.w, 1), true)) return error.Dsv41CedFastUnproven;
+        }
+    };
+    if (m.hybrid) |hy| {
+        hy.hot_sorted_calls += plan.hot_sorted;
+        for (plan.calls) |c| if (c.uniq.len > 0) {
+            hy.dequant_calls += 1;
+        };
+        // pad pairs: an MLX bank's calls' entries beyond its real pairs
+        var real: [3]usize = @splat(0);
+        for (sl.kind[0..n]) |b| real[b] += 1;
+        for (pb, 0..) |maybe, b| if (maybe) |bk| if (!bk.ggml) {
+            var cut: usize = 0;
+            for (plan.calls) |c| if (c.b == b) {
+                cut += c.pairs.len;
+            };
+            hy.pad_pairs += cut - real[b];
+            hy.mlx_pairs += real[b];
+        };
+        // the layer's statistics from its last prompt call (evaluated with it)
+        if (cold_f16) try hybridColdFold(hy, li);
+        if (li == 0) hybridPeakLog(hy, L, false);
+    }
+    // The calls' rows back to back ("call order"), padding included: the activation and the down calls run in that
+    // order (a call's rows are one slice), and the combine reads each pair's row through `inv`. No copy of the pair
+    // rows goes back to the router's order.
+    var total: usize = 0;
+    for (plan.calls) |c| total += c.pairs.len;
+    const order = try a.alloc(u32, total);
+    defer a.free(order);
+    const wscale = try a.alloc(f32, total);
+    defer a.free(wscale);
+    var any_f16 = false;
+    const Call = struct { b: usize, pairs: A, rows: A, sorted: bool, uniq: []const u32, off: usize, len: usize, half: bool };
+    const calls = try a.alloc(Call, plan.calls.len);
+    defer a.free(calls);
+    var at: usize = 0;
+    for (plan.calls, calls) |c, *o| {
+        const half = cold_f16 and c.uniq.len == 0 and pb[c.b].?.ggml;
+        any_f16 = any_f16 or half;
+        @memcpy(order[at..][0..c.pairs.len], c.pairs);
+        // a `kernel-f16` call's activation rows go in scaled down (the routing weight carries the power of two)
+        @memset(wscale[at..][0..c.pairs.len], if (half) 1.0 / @as(f32, 1 << cold_f16_shift) else 1.0);
+        o.* = .{
+            .b = c.b,
+            .pairs = try sc.keep(mlx.mlx_array_new_data(c.pairs.ptr, &[_]c_int{ci(c.pairs.len)}, 1, .uint32)),
+            .rows = try sc.keep(mlx.mlx_array_new_data(c.rows.ptr, &[_]c_int{ci(c.rows.len)}, 1, .uint32)),
+            .sorted = c.sorted,
+            .uniq = c.uniq,
+            .off = at,
+            .len = c.pairs.len,
+            .half = half,
+        };
+        at += c.pairs.len;
+    }
+    const inv_a = try sc.keep(mlx.mlx_array_new_data(plan.inv.ptr, &[_]c_int{ci(n)}, 1, .uint32));
+    const order_a = try sc.keep(mlx.mlx_array_new_data(order.ptr, &[_]c_int{ci(total)}, 1, .uint32));
+    const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
+    // `kernel-f16`: the layer's rows once in f16, scaled down (bf16 times a power of two is exact), shared by every cold
+    // call's gate and up
+    const x3h = if (any_f16) try sc.astype(try sc.mul(x3, try sc.astype(try sc.f(1.0 / @as(f32, 1 << cold_f16_shift)), dt)), .float16) else none;
+    var deps: std.ArrayList(A) = .empty;
+    defer deps.deinit(a);
+    const hy_or = m.hybrid;
+    const kk = try sc.u(@intCast(k));
+    const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
+    var w_c = try sc.take(try sc.reshape(wts, &.{ci(n)}), order_a, 0);
+    if (any_f16) w_c = try sc.astype(try sc.mul(w_c, try sc.keep(mlx.mlx_array_new_data(wscale.ptr, &[_]c_int{ci(total)}, 1, .float32))), mlx.mlx_array_dtype(wts));
+    const inter: usize = @intCast(dim(sl.banks[calls[0].b].?.gate.w, 1));
+    const fuse_hot = if (hy_or) |hy| hy.gate_up_fused else false;
+    // Each call's activation `[len, 1, inter]`, its routing weights applied. A fused hot call (`hotGateUp`) gives its own
+    // (`weightAct`). Every other call gives its gate and up products `[len, 1, 2 inter]`; each run of such calls in call
+    // order is concatenated and activated by one `moe_act`, as v1 did over all calls (the same bits; the same memory:
+    // a two-buffer activation per call measured up to +425 MiB on the mini's dequant path, MLX's scheduling).
+    const acts = try a.alloc(A, calls.len);
+    defer a.free(acts);
+    const gus = try a.alloc(A, calls.len);
+    defer a.free(gus);
+    for (calls, acts, gus) |c, *act, *gu| {
+        const e = &sl.banks[c.b].?;
+        const xr = try sc.op2(mlx.mlx_floor_divide, c.pairs, kk);
+        act.* = none;
+        gu.* = none;
+        if (c.uniq.len > 0) {
+            const xs = try sc.take(x3, xr, 0);
+            gu.* = try sc.concat(&.{ try coldDequantMm(sc, xs, &e.gate, c.uniq, c.rows), try coldDequantMm(sc, xs, &e.up, c.uniq, c.rows) }, -1);
+        } else if (c.sorted and e.gate.qp.mode != .gguf) {
+            if (served_pairs != null) return error.Dsv41TrimGatherUnavailable;
+            if (fuse_hot) if (try hotGateUp(sc, m, e, x3, xr, c.rows)) |g| {
+                hy_or.?.fused_calls += 1;
+                act.* = try weightAct(sc, m, g, try sc.slice(w_c, 0, c.off, c.off + c.len), c.len, inter, dt);
+                continue;
+            };
+            gu.* = try sc.concat(&.{ try sortedBank(sc, x3, xr, &e.gate, c.rows), try sortedBank(sc, x3, xr, &e.up, c.rows) }, -1);
+        } else if (c.half) {
+            const xs = try sc.take(x3h, xr, 0);
+            const g2 = try sc.concat(&.{ try hybridMm(sc, xs, &e.gate, none, c.rows, c.sorted), try hybridMm(sc, xs, &e.up, none, c.rows, c.sorted) }, -1);
+            gu.* = try coldOut(sc, hy_or.?, li, 0, g2, &deps);
+        } else {
+            const xs = try sc.take(x3, xr, 0);
+            gu.* = try sc.concat(&.{ try hybridMm(sc, xs, &e.gate, none, c.rows, c.sorted), try hybridMm(sc, xs, &e.up, none, c.rows, c.sorted) }, -1);
+        }
+    }
+    var ri: usize = 0;
+    while (ri < calls.len) {
+        if (gus[ri].ctx == null) {
+            ri += 1;
+            continue;
+        }
+        var rj = ri;
+        while (rj < calls.len and gus[rj].ctx != null) rj += 1;
+        const off0 = calls[ri].off;
+        const rows = calls[rj - 1].off + calls[rj - 1].len - off0;
+        const y = if (rj - ri == 1) gus[ri] else try sc.concat(gus[ri..rj], 0); // [rows, 1, 2 inter], call order
+        const w_run = try sc.slice(w_c, 0, off0, off0 + rows);
+        const act = try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(rows), ci(2 * inter) }), w_run, lim }, &.{ ci(rows), 1, ci(inter) }, dt, rows * inter, &.{.{ .name = "N", .v = ci(inter) }});
+        for (ri..rj) |kc| acts[kc] = if (rj - ri == 1) act else try sc.slice(act, 0, calls[kc].off - off0, calls[kc].off - off0 + calls[kc].len);
+        ri = rj;
+    }
+    const parts = try a.alloc(A, calls.len);
+    defer a.free(parts);
+    for (calls, acts, parts) |c, xs, *o| {
+        const e = &sl.banks[c.b].?;
+        o.* = if (served_pairs) |pairs| blk: {
+            const b = &e.down;
+            const dn = (try gather_nax.sortedGatherReplay(xs, b.w, b.s, b.b, c.rows, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), pairs, sc.s)) orelse return error.Dsv41TrimGatherUnavailable;
+            break :blk try sc.keep(dn);
+        } else if (c.uniq.len > 0)
+            try coldDequantMm(sc, xs, &e.down, c.uniq, c.rows)
+        else if (c.sorted and e.down.qp.mode != .gguf)
+            try sortedBank(sc, xs, null, &e.down, c.rows)
+        else if (c.half)
+            try coldOut(sc, hy_or.?, li, 1, try hybridMm(sc, try sc.astype(xs, .float16), &e.down, none, c.rows, c.sorted), &deps)
+        else
+            try hybridMm(sc, xs, &e.down, none, c.rows, c.sorted);
+    }
+    const out = if (downIntoCombineEnabled() and parts.len <= MOE_COMBINE_PARTS and partsShareDtype(parts)) blk: {
+        // The combine reads each down call's rows where the call wrote them: no `[total, 1, d]` concatenation.
+        var offs: [MOE_COMBINE_PARTS + 1]i32 = @splat(0);
+        var ins: [MOE_COMBINE_PARTS_INS.len]A = undefined;
+        for (0..MOE_COMBINE_PARTS) |j| ins[j] = if (j < parts.len) parts[j] else parts[0];
+        for (calls, 0..) |c, j| offs[j + 1] = ci(c.off + c.len);
+        for (calls.len + 1..offs.len) |j| offs[j] = offs[calls.len];
+        offs[0] = ci(calls[0].off);
+        ins[MOE_COMBINE_PARTS] = try sc.keep(mlx.mlx_array_new_data(&offs, &[_]c_int{ci(offs.len)}, 1, .int32));
+        ins[MOE_COMBINE_PARTS + 1] = inv_a;
+        ins[MOE_COMBINE_PARTS + 2] = try sc.astype(sh, dt);
+        down_into_combine_calls += 1;
+        break :blk try flatKernel(sc, m.moe_combine_parts_kernel, &ins, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) }, .{ .name = "NP", .v = ci(parts.len) } });
+    } else blk: {
+        const dn = try sc.concat(parts, 0); // [total, 1, d], call order
+        break :blk try flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(total), ci(d) }), inv_a, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
+    };
+    if (deps.items.len == 0) return out;
+    // the statistics evaluate with the layer's output
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{out}, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    const dv = mlx.mlx_vector_array_new_data(deps.items.ptr, deps.items.len);
+    defer _ = mlx.mlx_vector_array_free(dv);
+    var rv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(rv);
+    try mlx.check(mlx.mlx_depends(&rv, iv, dv));
+    var r = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&r, rv, 0), &r);
+}
+
+/// A fused gate/up's activation times its routing weights (`moePrefill`'s).
+fn weightAct(sc: *Scope, m: *const Dsv41Model, a: A, w: A, len: usize, inter: usize, dt: mlx.mlx_dtype) !A {
+    if (m.moe_wt_kernel) |kw| return flatKernel(sc, kw, &.{ a, w }, &.{ ci(len), 1, ci(inter) }, dt, len * inter, &.{.{ .name = "N", .v = ci(inter) }});
+    return sc.astype(try sc.mul(a, try sc.reshape(w, &.{ ci(len), 1, 1 })), dt);
+}
+
+/// A prompt call that routes to more experts than one fetch serves (`Routed.decode_ids`): its distinct experts go in
+/// groups of that width, each fetched and run as its own pairs through `slotPrefill`, one pair a row, and evaluated
+/// before the next fetch recycles the transient rows. The pairs' rows then sum per token in f32 with `sh`.
+pub const Hybrid = struct {
+    plan: *const hybrid.Manifest,
+    /// Per trunk layer, per bank: its arrays (null: no such bank, or an empty hot bank).
+    banks: [][hybrid.max_banks]?Experts,
+    /// Per trunk layer: u32 `[E]` each expert's bank, and per bank u32 `[E]` each expert's row (0 for another bank's).
+    bank_of: []A,
+    row_of: [][hybrid.max_banks]A,
+    /// Opt-in use counting (`MLX_SERVE_HYBRID_STATS`): host totals, and per layer the device counts since the last fold.
+    usage: ?hybrid.Usage = null,
+    usage_path: ?[:0]const u8 = null,
+    pending: []A,
+    pending_calls: []u32,
+    folds: u64 = 0,
+    /// The fused decode MoE (`dkern.hybrid_fused`; `MLX_SERVE_HYBRID_DECODE`), and what it binds: per trunk layer, per
+    /// bank, one-expert views of the gate, up and down banks; per layer u32 `[E]` each expert's row in its own bank.
+    fused: bool = false,
+    views: [][hybrid.max_banks]?[3]Bank,
+    /// Per-layer flag: true when bank 0 holds one zero-copy interleaved fused `[E, 2*inter, *]` gu bank.
+    hot_gu_fused: []bool,
+    /// True when every layer is all-hot identity with fused gu borrowed into `m.layers[li].experts`.
+    all_hot_resident: bool = false,
+    row_any: []A,
+    lim: A = none,
+    dummy_u8: A = none,
+    dummy_u32: A = none,
+    /// Cold ggml banks' prompt calls dequantize each well-used expert once (`coldCalls`; `MLX_SERVE_HYBRID_COLD_PREFILL`).
+    cold_dequant: bool = false,
+    /// Cold ggml banks' prompt gathers run on f16 activations (`hybridMm`), so the matrix-unit gather stages the
+    /// decoded weights in f16 rather than bf16 (`MLX_SERVE_HYBRID_COLD_PREFILL=kernel-f16`).
+    cold_f16: bool = false,
+    /// Prompt calls that dequantized cold experts once so far.
+    dequant_calls: u64 = 0,
+    /// v1's hot-bank prompt calls (`MLX_SERVE_HYBRID_HOT_CALLS=padded`): calls of `q` pairs an expert, the last padded.
+    hot_padded: bool = false,
+    /// `MLX_SERVE_DSV41_HOT_SORTED`: chunks of at least this many rows (and under `blocked`) run a hybrid MLX bank's
+    /// pairs as one sorted, unpadded call (`PlanOpts.hot_sorted_min_pairs`); 0 off. And the calls that did so far.
+    hot_sorted_min: usize = 0,
+    /// `N:M`: chunks of more than M rows keep today's unsorted call (0: no cap).
+    hot_sorted_max: usize = 0,
+    hot_sorted_calls: u64 = 0,
+    /// Pad pairs (row 0's, discarded) the MLX banks' prompt calls ran so far, and their real pairs.
+    pad_pairs: u64 = 0,
+    mlx_pairs: u64 = 0,
+    /// Hot prompt calls' gate/up as one gather with the SwiGLU in its epilogue (`hotGateUp`; `MLX_SERVE_HYBRID_GATE_UP`),
+    /// and the calls that ran it so far.
+    gate_up_fused: bool = false,
+    /// The fused gate/up with the f32 epilogue (`MLX_SERVE_HYBRID_GATE_UP=fused32`): the split path's arithmetic.
+    gate_up_f32: bool = false,
+    /// `fused32w`: `fused32` with the routing weight in the same epilogue (no f32 activation, no `weightAct` pass).
+    gate_up_w: bool = false,
+    /// Hot prompt calls whose routing weight the gate/up kernel applied (tests, the load line).
+    weighted_calls: u64 = 0,
+    fused_calls: u64 = 0,
+    /// Hot rows MLX copied instead of wrapping (logged once).
+    copied: u32 = 0,
+    /// `kernel-f16` output statistics (`coldOut`): per trunk layer and projection (0 gate/up, 1 down) the device
+    /// [largest |y| bits, non-finite count] since the last fold, and the host totals (|y| at its true scale).
+    out_kernel: mlx.mlx_fast_metal_kernel = .{},
+    stats_kernel: mlx.mlx_fast_metal_kernel = .{},
+    zero_stats: A = none,
+    cold_stats: []A = &.{},
+    cold_hi: []f32 = &.{},
+    cold_bad: []u64 = &.{},
+    cold_folds: u64 = 0,
+    /// MLX's peak active memory last logged (`slotPrefill`): a prompt that raises it by 256 MiB logs the new one.
+    peak_logged: usize = 0,
+
+    pub fn deinit(hy: *Hybrid, gpa: std.mem.Allocator) void {
+        if (hy.usage) |*u| {
+            hybridSave(hy);
+            u.deinit(gpa);
+        }
+        for (hy.pending) |p| if (p.ctx != null) {
+            _ = mlx.mlx_array_free(p);
+        };
+        gpa.free(hy.pending);
+        gpa.free(hy.pending_calls);
+        for (hy.cold_stats) |p| if (p.ctx != null) {
+            _ = mlx.mlx_array_free(p);
+        };
+        gpa.free(hy.cold_stats);
+        gpa.free(hy.cold_hi);
+        gpa.free(hy.cold_bad);
+        if (hy.out_kernel.ctx != null) _ = mlx.mlx_fast_metal_kernel_free(hy.out_kernel);
+        if (hy.stats_kernel.ctx != null) _ = mlx.mlx_fast_metal_kernel_free(hy.stats_kernel);
+        gpa.free(hy.banks);
+        gpa.free(hy.bank_of);
+        gpa.free(hy.row_of);
+        gpa.free(hy.views);
+        gpa.free(hy.hot_gu_fused);
+        gpa.free(hy.row_any);
+        if (hy.usage_path) |p| gpa.free(p);
+        gpa.destroy(hy);
+    }
+};
+
+/// Device calls folded into the host totals at once, and folds between two writes of the use file.
+const hybrid_fold_calls = 256;
+const hybrid_save_folds = 64;
+
+fn mxBank(w: A, s: A) Bank {
+    return .{ .w = w, .s = s, .qp = .{ .bits = 4, .group_size = 32, .mode = .mxfp4 } };
+}
+
+/// What MLX's deleter unmaps once the wrapped hot rows are released; `armed` only once the wrap proved no copy was made.
+const HotMap = struct { map: []align(std.heap.page_size_min) u8, armed: bool = false, fired: bool = false };
+
+fn hotMapRelease(payload: ?*anyopaque) callconv(.c) void {
+    const h: *HotMap = @ptrCast(@alignCast(payload.?));
+    if (!h.armed) {
+        h.fired = true;
+        return;
+    }
+    std.posix.munmap(h.map);
+    std.heap.page_allocator.destroy(h);
+}
+
+/// `dst.len` bytes of `fd` at `off`, past the page cache: macOS honours F_NOCACHE only for page-aligned reads (offset,
+/// length and destination; `nocache_reader.zig`) and safetensors offsets are not aligned, so whole pages are read into
+/// the page-aligned `stage` (a page multiple) and the wanted part copied out. Without this a hot bank's rows (up to
+/// 144 GiB) would sit in the file cache beside their wired copy.
+fn preadNoCache(fd: std.c.fd_t, dst: []u8, off: u64, stage: []u8) bool {
+    const page: u64 = std.heap.pageSize();
+    std.debug.assert(stage.len % page == 0 and @intFromPtr(stage.ptr) % page == 0);
+    var pos = off;
+    const end = off + dst.len;
+    var out: usize = 0;
+    while (pos < end) {
+        const a0 = pos - pos % page;
+        const want_end = @min(end, a0 + stage.len);
+        const need: usize = @intCast(want_end - a0);
+        const len = std.mem.alignForward(usize, need, @intCast(page));
+        // The last page may run past the end of the file: a read short of `len` but past `need` is whole.
+        var got: usize = 0;
+        while (got < need) {
+            const r = std.c.pread(fd, stage[got..].ptr, len - got, @intCast(a0 + got));
+            if (r < 0) {
+                if (std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            got += @intCast(r);
+        }
+        const s0: usize = @intCast(pos - a0);
+        @memcpy(dst[out..][0 .. need - s0], stage[s0..need]);
+        out += need - s0;
+        pos = want_end;
+    }
+    return true;
+}
+
+/// The hot rows' read stage: 8 MiB, page-aligned (the page allocator).
+const hot_stage_bytes: usize = 8 << 20;
+
+fn preadAll(fd: std.c.fd_t, buf: []u8, offset: u64) bool {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const r = std.c.pread(fd, buf[done..].ptr, buf.len - done, @intCast(offset + done));
+        if (r < 0) {
+            if (std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += @intCast(r);
+    }
+    return true;
+}
+
+/// The base pack's shards for the hot rows: the index's owner of each tensor (a pack without an index: its one
+/// `model.safetensors`), each shard opened once past the page cache, its header parsed once.
+const BaseShards = struct {
+    arena: std.heap.ArenaAllocator,
+    dir: []const u8,
+    owners: ?std.json.ObjectMap,
+    files: std.StringArrayHashMapUnmanaged(struct { fd: std.c.fd_t, tensors: []hybrid.StTensor }) = .empty,
+
+    fn open(gpa: std.mem.Allocator, dir: []const u8) !BaseShards {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const path = try std.fmt.allocPrint(a, "{s}/model.safetensors.index.json", .{dir});
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |e| {
+            if (e == error.FileNotFound) return .{ .arena = arena, .dir = dir, .owners = null };
+            return error.HybridBaseIndex;
+        };
+        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return error.HybridBaseIndex;
+        if (idx != .object) return error.HybridBaseIndex;
+        const wm = idx.object.get("weight_map") orelse return error.HybridBaseIndex;
+        if (wm != .object) return error.HybridBaseIndex;
+        return .{ .arena = arena, .dir = dir, .owners = wm.object };
+    }
+
+    fn close(b: *BaseShards) void {
+        for (b.files.values()) |f| _ = std.c.close(f.fd);
+        b.arena.deinit();
+    }
+
+    /// The shard fd and header entry of tensor `name` (the base pack's own name, `language_model.` included; a pack
+    /// that keeps its tensors bare is looked up without the prefix).
+    fn tensor(b: *BaseShards, name: []const u8) !struct { fd: std.c.fd_t, t: hybrid.StTensor } {
+        const a = b.arena.allocator();
+        const bare = if (std.mem.startsWith(u8, name, weights_load.dsv41_text_prefix)) name[weights_load.dsv41_text_prefix.len..] else name;
+        const shard: []const u8 = if (b.owners) |ow| blk: {
+            const owner = ow.get(name) orelse ow.get(bare) orelse {
+                log.err("deepseek_v41: hybrid: the base index names no shard for {s}\n", .{name});
+                return error.HybridBaseTensor;
+            };
+            if (owner != .string or std.mem.indexOfScalar(u8, owner.string, '/') != null) return error.HybridBaseTensor;
+            break :blk owner.string;
+        } else "model.safetensors";
+        if (b.files.get(shard) == null) {
+            const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ b.dir, shard }, 0);
+            const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (fd < 0) {
+                log.err("deepseek_v41: hybrid: cannot open {s}\n", .{path});
+                return error.HybridBaseShard;
+            }
+            errdefer _ = std.c.close(fd);
+            _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
+            _ = std.c.fcntl(fd, std.c.F.RDAHEAD, @as(c_int, 0));
+            const size = std.c.lseek(fd, 0, std.c.SEEK.END);
+            if (size < 8) return error.HybridBaseShard;
+            var lenb: [8]u8 = undefined;
+            if (!preadAll(fd, &lenb, 0)) return error.HybridBaseShard;
+            const total = try hybrid.headerLen(&lenb);
+            const prefix = try a.alloc(u8, @intCast(total));
+            if (!preadAll(fd, prefix, 0)) return error.HybridBaseShard;
+            const tensors = try hybrid.parseHeader(a, prefix, @intCast(size));
+            try b.files.put(a, shard, .{ .fd = fd, .tensors = tensors });
+        }
+        const f = b.files.get(shard).?;
+        const t = hybrid.findTensor(f.tensors, name) orelse hybrid.findTensor(f.tensors, bare) orelse return error.HybridBaseTensor;
+        return .{ .fd = f.fd, .t = t };
+    }
+};
+
+/// Rows `experts` of a stacked base MXFP4 tensor (`experts` null: a standalone pack's hot tensor, `n` rows read
+/// whole, in order), read into one page-aligned mapping and wrapped no-copy as `[n, out, cols]` (MLX owns the unmap);
+/// if MLX copies instead, the mapping is unmapped here.
+fn readHotRows(hy: *Hybrid, fd: std.c.fd_t, t: hybrid.StTensor, geo: hybrid.Geometry, p: usize, scales: bool, experts: ?[]const u16, n: usize, stage: []u8) !A {
+    const which: hybrid.HotPart = if (scales) .scales else .weight;
+    const src_rows: u64 = if (experts != null) geo.n_experts else n;
+    const one: usize = @intCast((try hybrid.hotRangeIn(t, geo, p, which, src_rows, 0)).len);
+    if (experts) |ex| std.debug.assert(ex.len == n);
+    const len = std.mem.alignForward(usize, one * n, std.heap.pageSize());
+    const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    var owned = true;
+    defer if (owned) std.posix.munmap(map);
+    if (experts) |ex| {
+        for (ex, 0..) |e, r| {
+            const rg = try hybrid.hotRange(t, geo, p, which, e);
+            if (!preadNoCache(fd, map[r * one ..][0..one], rg.offset, stage)) return error.HybridBaseRead;
+        }
+    } else if (!preadNoCache(fd, map[0 .. one * n], t.start, stage)) return error.HybridHotRead;
+    const shape = [_]c_int{ ci(n), @intCast(t.shape[1]), @intCast(t.shape[2]) };
+    const wr = try wrapMapping(map, &shape, if (scales) .uint8 else .uint32);
+    if (wr.copied) hy.copied += 1 else owned = false;
+    return wr.arr;
+}
+
+/// `map` (page-aligned, ours) as an MLX array of `shape`, no copy: MLX unmaps it when the array goes. When MLX copies
+/// instead, `copied` is set and the caller keeps (and unmaps) the mapping.
+fn wrapMapping(map: []align(std.heap.page_size_min) u8, shape: []const c_int, dt: mlx.mlx_dtype) !struct { arr: A, copied: bool } {
+    const h = try std.heap.page_allocator.create(HotMap);
+    h.* = .{ .map = map };
+    const arr = mlx.mlx_array_new_data_managed_payload(@ptrCast(map.ptr), shape.ptr, @intCast(shape.len), dt, h, hotMapRelease);
+    if (arr.ctx == null) {
+        std.heap.page_allocator.destroy(h);
+        return error.HybridWrapFailed;
+    }
+    if (h.fired) {
+        std.heap.page_allocator.destroy(h);
+        return .{ .arr = arr, .copied = true };
+    }
+    h.armed = true;
+    return .{ .arr = arr, .copied = false };
+}
+
+/// A ggml bank whose type the kernels read SPLIT (MXFP4, the Q4_0 family: `gguf_kernels.isSplit`): the file's GGUF
+/// rows re-laid out as the GGUF loader does at load (`packRows`: payloads, then heads, rows padded to 16 bytes), into
+/// a fresh mapping; the raw tensor is evaluated (CPU), packed and released from the weights map.
+fn splitRows(m: *Dsv41Model, w: *Weights, raw: A, ty: gguf_kernels.GgmlType, in: usize) !A {
+    try mlx.check(mlx.mlx_array_eval(raw));
+    const sh = mlx.getShape(raw);
+    const n_rows: usize = @as(usize, @intCast(sh[0])) * @as(usize, @intCast(sh[1]));
+    const row: usize = @intCast(sh[2]);
+    const src = (mlx.mlx_array_data_uint8(raw) orelse return error.NoData)[0 .. n_rows * row];
+    const drow = gguf_kernels.rowBytes(ty, in);
+    const len = std.mem.alignForward(usize, n_rows * drow, std.heap.pageSize());
+    const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    var owned = true;
+    defer if (owned) std.posix.munmap(map);
+    gguf_kernels.packRows(ty, in, map[0 .. n_rows * drow], src);
+    const shape = [_]c_int{ sh[0], sh[1], @intCast(drow) };
+    const wr = try wrapMapping(map, &shape, .uint8);
+    if (!wr.copied) owned = false;
+    release(m, w, raw);
+    return wr.arr;
+}
+
+/// A standalone pack's hot file of layer `li` (`hybrid/hot-LNN.safetensors`), opened past the page cache: its size is
+/// the manifest's (`files`) and its header holds exactly the hot bank's six tensors (`hybrid.checkHotHeader`), else
+/// the load is refused by name. The caller closes `fd`; `tensors` live in `a`.
+
+/// True when layer plan `lp` has all `n_experts` in bank 0 in identity order (0..E-1) and no cold banks.
+fn isAllHotIdentity(lp: *const hybrid.LayerPlan, n_experts: usize) bool {
+    const hb = lp.banks[0] orelse return false;
+    if (lp.banks[1] != null or lp.banks[2] != null) return false;
+    if (hb.experts.len != n_experts) return false;
+    for (hb.experts, 0..) |e, r| if (e != r) return false;
+    return true;
+}
+
+/// Reads gate (`p=0`, `t_gate`) and up (`p=1`, `t_up`) directly interleaved into one page-aligned anonymous
+/// mapping `[n, 2*inter, cols]` wrapped zero-copy into MLX: identical layout to `concat([gate, up], axis=1)`
+/// with zero duplicate RAM and zero GPU copy.
+fn readHotFusedGu(hy: *Hybrid, fd_g: std.c.fd_t, tg: hybrid.StTensor, fd_u: std.c.fd_t, tu: hybrid.StTensor, geo: hybrid.Geometry, scales: bool, experts: ?[]const u16, n: usize, stage: []u8) !A {
+    const which: hybrid.HotPart = if (scales) .scales else .weight;
+    const src_rows: u64 = if (experts != null) geo.n_experts else n;
+    const one_g: usize = @intCast((try hybrid.hotRangeIn(tg, geo, 0, which, src_rows, 0)).len);
+    const one_u: usize = @intCast((try hybrid.hotRangeIn(tu, geo, 1, which, src_rows, 0)).len);
+    if (one_g != one_u) return error.HybridBase;
+    const one = one_g;
+    const len = std.mem.alignForward(usize, 2 * one * n, std.heap.pageSize());
+    const map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    var owned = true;
+    defer if (owned) std.posix.munmap(map);
+    for (0..n) |r| {
+        const src_r: u64 = if (experts) |ex| ex[r] else r;
+        const rg = try hybrid.hotRangeIn(tg, geo, 0, which, src_rows, src_r);
+        const ru = try hybrid.hotRangeIn(tu, geo, 1, which, src_rows, src_r);
+        if (!preadNoCache(fd_g, map[(2 * r) * one ..][0..one], rg.offset, stage)) return error.HybridBaseRead;
+        if (!preadNoCache(fd_u, map[(2 * r + 1) * one ..][0..one], ru.offset, stage)) return error.HybridBaseRead;
+    }
+    const shape = [_]c_int{ ci(n), @intCast(tg.shape[1] * 2), @intCast(tg.shape[2]) };
+    const wr = try wrapMapping(map, &shape, if (scales) .uint8 else .uint32);
+    if (wr.copied) hy.copied += 1 else owned = false;
+    return wr.arr;
+}
+
+fn openHotFile(a: std.mem.Allocator, path: [:0]const u8, lp: *const hybrid.LayerPlan, geo: hybrid.Geometry, li: usize) !struct { fd: std.c.fd_t, tensors: []hybrid.StTensor } {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) {
+        log.err("deepseek_v41: hybrid: cannot open {s}\n", .{path});
+        return error.HybridHotMissing;
+    }
+    errdefer _ = std.c.close(fd);
+    _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
+    _ = std.c.fcntl(fd, std.c.F.RDAHEAD, @as(c_int, 0));
+    const size = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (size < 0 or @as(u64, @intCast(size)) != lp.hot_file_bytes) {
+        log.err("deepseek_v41: hybrid: {s} is {d} bytes, hybrid.json says {d}\n", .{ path, size, lp.hot_file_bytes });
+        return error.HybridHotSize;
+    }
+    var lenb: [8]u8 = undefined;
+    const total = if (preadAll(fd, &lenb, 0)) hybrid.headerLen(&lenb) catch null else null;
+    const prefix: []u8 = if (total) |tl| (if (tl <= @as(u64, @intCast(size))) try a.alloc(u8, @intCast(tl)) else &.{}) else &.{};
+    const ts = if (prefix.len > 0 and preadAll(fd, prefix, 0)) hybrid.parseHeader(a, prefix, @intCast(size)) catch null else null;
+    const tensors = ts orelse {
+        log.err("deepseek_v41: hybrid: {s}: not a safetensors header\n", .{path});
+        return error.HybridHotFile;
+    };
+    var why: []const u8 = "";
+    var nb: [128]u8 = undefined;
+    hybrid.checkHotHeader(tensors, lp, geo, li, @intCast(size), &why, &nb) catch |e| {
+        log.err("deepseek_v41: hybrid: {s} refused: {s}\n", .{ path, why });
+        return e;
+    };
+    return .{ .fd = fd, .tensors = tensors };
+}
+
+/// Layer `li`'s cold file before MLX reads it: its size is the manifest's (`files`), and its header holds exactly the
+/// tensors of the layer's cold banks with their dtypes and shapes (`hybrid.checkColdHeader`). Refused by name: a
+/// truncated or swapped file never reaches MLX's reader (which aborts on a short read), and a file cannot slip other
+/// weights into the map the DSpark stages and Engram read after it.
+fn checkColdFile(gpa: std.mem.Allocator, path: [:0]const u8, lp: *const hybrid.LayerPlan, geo: hybrid.Geometry, li: usize) !void {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) {
+        log.err("deepseek_v41: hybrid: cannot open {s}\n", .{path});
+        return error.HybridColdMissing;
+    }
+    defer _ = std.c.close(fd);
+    const size = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (size < 0 or @as(u64, @intCast(size)) != lp.cold_file_bytes) {
+        log.err("deepseek_v41: hybrid: {s} is {d} bytes, hybrid.json says {d}\n", .{ path, size, lp.cold_file_bytes });
+        return error.HybridColdSize;
+    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lenb: [8]u8 = undefined;
+    const total = if (preadAll(fd, &lenb, 0)) hybrid.headerLen(&lenb) catch null else null;
+    const prefix: []u8 = if (total) |t| try a.alloc(u8, @intCast(t)) else &.{};
+    const ts = if (total != null and preadAll(fd, prefix, 0)) hybrid.parseHeader(a, prefix, @intCast(size)) catch null else null;
+    const tensors = ts orelse {
+        log.err("deepseek_v41: hybrid: {s}: not a safetensors header\n", .{path});
+        return error.HybridColdFile;
+    };
+    var why: []const u8 = "";
+    var nb: [128]u8 = undefined;
+    hybrid.checkColdHeader(tensors, lp, geo, li, &why, &nb) catch |e| {
+        log.err("deepseek_v41: hybrid: {s} refused: {s}\n", .{ path, why });
+        return e;
+    };
+}
+
+/// Cold bank `b` of layer `li` from the layer's cold file (already in `w`), checked against the manifest.
+fn coldBank(m: *Dsv41Model, w: *Weights, li: usize, b: usize, plan: hybrid.BankPlan) !Experts {
+    const geo = m.hybrid.?.plan.geo;
+    var bk: [3]Bank = undefined;
+    for (&bk, 0..) |*o, p| {
+        const in_dim = hybrid.projShape(geo, p)[1];
+        var specs: [3]hybrid.TensorSpec = undefined;
+        const want = hybrid.tensorSpecs(plan.enc, geo, p, &specs)[0];
+        const pn = hybrid.proj_names[p];
+        switch (plan.enc) {
+            .ggml => |ty| {
+                var wt = try getW(w, "layers.{d}.ffn.cold{d}.{s}.weight", .{ li, b, pn });
+                const sh = mlx.getShape(wt);
+                if (mlx.mlx_array_dtype(wt) != .uint8 or sh.len != 3 or sh[0] != ci(plan.experts.len) or sh[1] != @as(c_int, @intCast(want.out)) or sh[2] != @as(c_int, @intCast(want.cols))) return error.HybridColdShape;
+                const gty: gguf_kernels.GgmlType = @enumFromInt(@intFromEnum(ty[p]));
+                // The file holds GGUF rows (FORMAT.md); the kernels read some types split, as the GGUF loader lays them.
+                if (gguf_kernels.isSplit(gty, @intCast(in_dim))) wt = try m.own(try splitRows(m, w, wt, gty, @intCast(in_dim)));
+                const sent = try m.own(try gguf_kernels.sentinel(.{ .ty = gty }, m.s));
+                o.* = .{ .w = wt, .s = sent, .qp = .{ .bits = 0, .group_size = 0, .mode = .gguf } };
+            },
+            .affine => |af| {
+                const l = try getLin(w, @intCast(in_dim), "layers.{d}.ffn.cold{d}.{s}", .{ li, b, pn });
+                const sh = mlx.getShape(l.w);
+                if (l.qp.mode != .affine or l.b.ctx == null or l.qp.bits != af.bits[p] or l.qp.group_size != af.group[p] or sh.len != 3 or sh[0] != ci(plan.experts.len) or
+                    sh[1] != @as(c_int, @intCast(want.out)) or sh[2] != @as(c_int, @intCast(want.cols)) or mlx.mlx_array_dtype(l.w) != .uint32 or
+                    mlx.mlx_array_dtype(l.s) != .bfloat16 or mlx.mlx_array_dtype(l.b) != .bfloat16) return error.HybridColdShape;
+                // The scales and biases: [rows, out, in / group] (`tensorSpecs`' second and third).
+                for ([_]A{ l.s, l.b }) |t| {
+                    const ts = mlx.getShape(t);
+                    if (ts.len != 3 or ts[0] != sh[0] or ts[1] != sh[1] or ts[2] != @as(c_int, @intCast(specs[1].cols))) return error.HybridColdShape;
+                }
+                o.* = bankOf(l);
+            },
+            .mxfp4 => return error.HybridColdShape,
+        }
+    }
+    return .{ .gate = bk[0], .up = bk[1], .down = bk[2] };
+}
+
+/// Builds `m.hybrid` from `plan` (the trunk loaded without routed experts): every layer's banks resident and wired,
+/// the device tables made; the use file opened when `MLX_SERVE_HYBRID_STATS` names one.
+fn loadHybrid(m: *Dsv41Model, w: *Weights, plan: *const hybrid.Manifest, dir: []const u8) !void {
+    const gpa = m.gpa;
+    const L = m.n_layers;
+    const E = m.cfg.num_experts;
+    if (plan.layers.len != L or plan.geo.n_experts != E) return error.HybridGeometry;
+    const hy = try gpa.create(Hybrid);
+    hy.* = .{
+        .plan = plan,
+        .banks = try gpa.alloc([hybrid.max_banks]?Experts, L),
+        .bank_of = try gpa.alloc(A, L),
+        .row_of = try gpa.alloc([hybrid.max_banks]A, L),
+        .pending = try gpa.alloc(A, L),
+        .pending_calls = try gpa.alloc(u32, L),
+        .views = try gpa.alloc([hybrid.max_banks]?[3]Bank, L),
+        .hot_gu_fused = try gpa.alloc(bool, L),
+        .row_any = try gpa.alloc(A, L),
+        .cold_stats = try gpa.alloc(A, 2 * L),
+        .cold_hi = try gpa.alloc(f32, 2 * L),
+        .cold_bad = try gpa.alloc(u64, 2 * L),
+    };
+    @memset(hy.cold_stats, none);
+    @memset(hy.cold_hi, 0);
+    @memset(hy.cold_bad, 0);
+    for (hy.views) |*v| v.* = @splat(null);
+    @memset(hy.hot_gu_fused, false);
+    @memset(hy.row_any, none);
+    for (hy.banks) |*b| b.* = @splat(null);
+    for (hy.row_of) |*r| r.* = @splat(none);
+    @memset(hy.bank_of, none);
+    @memset(hy.pending, none);
+    @memset(hy.pending_calls, 0);
+    m.hybrid = hy;
+    var base = try BaseShards.open(gpa, dir);
+    defer base.close();
+    const stage = try std.heap.page_allocator.alloc(u8, hot_stage_bytes);
+    defer std.heap.page_allocator.free(stage);
+    // The file cache before and after the hot rows: it must not grow with them (F_NOCACHE, `preadNoCache`).
+    const vm0 = system.vmSnapshot();
+    const bank_tbl = try gpa.alloc(u32, E);
+    defer gpa.free(bank_tbl);
+    const rows_any = try gpa.alloc(u32, E);
+    defer gpa.free(rows_any);
+    var rows_buf: [hybrid.max_banks][]u32 = undefined;
+    for (&rows_buf) |*r| r.* = try gpa.alloc(u32, E);
+    defer for (rows_buf) |r| gpa.free(r);
+    var nb: [256]u8 = undefined;
+    var xs: std.ArrayList(A) = .empty;
+    defer xs.deinit(gpa);
+    for (0..L) |li| {
+        const lp = &plan.layers[li];
+        const all_hot_id = isAllHotIdentity(lp, E);
+        if (lp.banks[0]) |hb| if (hb.experts.len > 0) {
+            if (all_hot_id) {
+                var gu_w: A = none;
+                var gu_s: A = none;
+                var dn_w: A = none;
+                var dn_s: A = none;
+                if (plan.standalone) {
+                    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/hybrid/hot-L{d:0>2}.safetensors", .{ dir, li }, 0);
+                    defer gpa.free(path);
+                    var ha = std.heap.ArenaAllocator.init(gpa);
+                    defer ha.deinit();
+                    const hf = try openHotFile(ha.allocator(), path, lp, plan.geo, li);
+                    defer _ = std.c.close(hf.fd);
+                    const tgw = hybrid.findTensor(hf.tensors, try hybrid.hotName(&nb, li, 0, false)) orelse return error.HybridHotFile;
+                    const tuw = hybrid.findTensor(hf.tensors, try hybrid.hotName(&nb, li, 1, false)) orelse return error.HybridHotFile;
+                    gu_w = try m.own(try readHotFusedGu(hy, hf.fd, tgw, hf.fd, tuw, plan.geo, false, null, hb.experts.len, stage));
+                    const tgs = hybrid.findTensor(hf.tensors, try hybrid.hotName(&nb, li, 0, true)) orelse return error.HybridHotFile;
+                    const tus = hybrid.findTensor(hf.tensors, try hybrid.hotName(&nb, li, 1, true)) orelse return error.HybridHotFile;
+                    gu_s = try m.own(try readHotFusedGu(hy, hf.fd, tgs, hf.fd, tus, plan.geo, true, null, hb.experts.len, stage));
+                    const tdw = hybrid.findTensor(hf.tensors, try hybrid.hotName(&nb, li, 2, false)) orelse return error.HybridHotFile;
+                    dn_w = try m.own(try readHotRows(hy, hf.fd, tdw, plan.geo, 2, false, null, hb.experts.len, stage));
+                    const tds = hybrid.findTensor(hf.tensors, try hybrid.hotName(&nb, li, 2, true)) orelse return error.HybridHotFile;
+                    dn_s = try m.own(try readHotRows(hy, hf.fd, tds, plan.geo, 2, true, null, hb.experts.len, stage));
+                } else {
+                    const bgw = try base.tensor(try hybrid.baseName(&nb, li, 0, false));
+                    const buw = try base.tensor(try hybrid.baseName(&nb, li, 1, false));
+                    gu_w = try m.own(try readHotFusedGu(hy, bgw.fd, bgw.t, buw.fd, buw.t, plan.geo, false, hb.experts, hb.experts.len, stage));
+                    const bgs = try base.tensor(try hybrid.baseName(&nb, li, 0, true));
+                    const bus = try base.tensor(try hybrid.baseName(&nb, li, 1, true));
+                    gu_s = try m.own(try readHotFusedGu(hy, bgs.fd, bgs.t, bus.fd, bus.t, plan.geo, true, hb.experts, hb.experts.len, stage));
+                    const bdw = try base.tensor(try hybrid.baseName(&nb, li, 2, false));
+                    dn_w = try m.own(try readHotRows(hy, bdw.fd, bdw.t, plan.geo, 2, false, hb.experts, hb.experts.len, stage));
+                    const bds = try base.tensor(try hybrid.baseName(&nb, li, 2, true));
+                    dn_s = try m.own(try readHotRows(hy, bds.fd, bds.t, plan.geo, 2, true, hb.experts, hb.experts.len, stage));
+                }
+                const gu_bank = mxBank(gu_w, gu_s);
+                const dn_bank = mxBank(dn_w, dn_s);
+                hy.banks[li][0] = .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = dn_bank, .gu = gu_bank };
+                hy.hot_gu_fused[li] = true;
+                // Borrow directly into `m.layers[li].experts` (zero copy, zero extra RAM) so the lossless resident prefill path runs natively.
+                m.layers[li].experts = .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = dn_bank, .gu = gu_bank };
+            } else {
+                var parts: [6]A = undefined;
+                if (plan.standalone) {
+                    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/hybrid/hot-L{d:0>2}.safetensors", .{ dir, li }, 0);
+                    defer gpa.free(path);
+                    var ha = std.heap.ArenaAllocator.init(gpa);
+                    defer ha.deinit();
+                    const hf = try openHotFile(ha.allocator(), path, lp, plan.geo, li);
+                    defer _ = std.c.close(hf.fd);
+                    for (0..3) |p| for (0..2) |k| {
+                        const ht = hybrid.findTensor(hf.tensors, try hybrid.hotName(&nb, li, p, k == 1)) orelse return error.HybridHotFile;
+                        parts[p * 2 + k] = try m.own(try readHotRows(hy, hf.fd, ht, plan.geo, p, k == 1, null, hb.experts.len, stage));
+                    };
+                } else for (0..3) |p| for (0..2) |k| {
+                    const bt = try base.tensor(try hybrid.baseName(&nb, li, p, k == 1));
+                    parts[p * 2 + k] = try m.own(try readHotRows(hy, bt.fd, bt.t, plan.geo, p, k == 1, hb.experts, hb.experts.len, stage));
+                };
+                hy.banks[li][0] = .{ .gate = mxBank(parts[0], parts[1]), .up = mxBank(parts[2], parts[3]), .down = mxBank(parts[4], parts[5]) };
+            }
+        };
+        if (lp.banks[1] != null) {
+            const path = try std.fmt.allocPrintSentinel(gpa, "{s}/hybrid/cold-L{d:0>2}.safetensors", .{ dir, li }, 0);
+            defer gpa.free(path);
+            try checkColdFile(gpa, path, lp, plan.geo, li);
+            // MLX's Load runs on the CPU stream only (as `loadPack`'s Engram residents): the arrays read lazily there.
+            const cpu = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(cpu);
+            try weights_load.loadSafetensorsFile(gpa, w, path, cpu, .{ .dsv41 = true });
+        }
+        for (1..hybrid.max_banks) |b| if (lp.banks[b]) |cb| {
+            hy.banks[li][b] = try coldBank(m, w, li, b, cb);
+        };
+        hybrid.deviceTables(lp, bank_tbl, &rows_buf);
+        hy.bank_of[li] = try m.own(mlx.mlx_array_new_data(bank_tbl.ptr, &[_]c_int{ci(E)}, 1, .uint32));
+        for (lp.slot, rows_any) |sl, *d| d.* = sl & 0xFFFFFF;
+        hy.row_any[li] = try m.own(mlx.mlx_array_new_data(rows_any.ptr, &[_]c_int{ci(E)}, 1, .uint32));
+        for (0..hybrid.max_banks) |b| if (hy.banks[li][b]) |e| {
+            if (b == 0 and hy.hot_gu_fused[li]) {
+                const guv = try bankView(m, e.gu.?);
+                hy.views[li][0] = .{ guv, guv, try bankView(m, e.down) };
+            } else {
+                hy.views[li][b] = .{ try bankView(m, e.gate), try bankView(m, e.up), try bankView(m, e.down) };
+            }
+        };
+        for (0..hybrid.max_banks) |b| if (hy.banks[li][b] != null) {
+            hy.row_of[li][b] = try m.own(mlx.mlx_array_new_data(rows_buf[b].ptr, &[_]c_int{ci(E)}, 1, .uint32));
+        };
+        xs.clearRetainingCapacity();
+        try collectArrays(gpa, &xs, hy.banks[li]);
+        try collectArrays(gpa, &xs, hy.row_of[li]);
+        try collectArrays(gpa, &xs, hy.views[li]);
+        try xs.append(gpa, hy.bank_of[li]);
+        try xs.append(gpa, hy.row_any[li]);
+        try evalAll(xs.items);
+        try wireLoaded(m);
+        if (vm0 != null and ((li + 1) % 8 == 0 or li + 1 == L)) if (system.vmSnapshot()) |v| {
+            log.info("deepseek_v41: hybrid: {d}/{d} layers resident; cached files {d} MiB (load start {d}), wired {d} MiB, compressed {d} MiB\n", .{ li + 1, L, v.file_backed >> 20, vm0.?.file_backed >> 20, v.wired >> 20, v.compressed >> 20 });
+        };
+    }
+    if (vm0) |v0| if (system.vmSnapshot()) |v1| {
+        const grew = v1.file_backed -| v0.file_backed;
+        if (grew > 8 << 30) log.warn("deepseek_v41: hybrid: the file cache grew {d} MiB while the banks loaded: their reads are not bypassing it\n", .{grew >> 20});
+    };
+    hy.lim = try m.own(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
+    hy.dummy_u8 = try m.own(mlx.mlx_array_new_data(&@as([16]u8, @splat(0)), &[_]c_int{16}, 1, .uint8));
+    hy.dummy_u32 = try m.own(mlx.mlx_array_new_data(&@as([16]u32, @splat(0)), &[_]c_int{16}, 1, .uint32));
+    hy.zero_stats = try m.own(mlx.mlx_array_new_data(&@as([2]u32, @splat(0)), &[_]c_int{2}, 1, .uint32));
+    try evalAll(&.{ hy.lim, hy.dummy_u8, hy.dummy_u32, hy.zero_stats });
+    hy.out_kernel = try buildKernel("dsv41_hybrid_cold_out", &.{"y"}, &.{ "out", "part" }, COLD_OUT_SOURCE, "");
+    hy.stats_kernel = try buildKernel("dsv41_hybrid_cold_stats", &.{ "part", "prev" }, &.{"out"}, COLD_STATS_SOURCE, "");
+    hy.fused = hybridDecodeFused(env.span(.MLX_SERVE_HYBRID_DECODE), device.naxAvailable());
+    const cp = hybridColdPrefill(env.span(.MLX_SERVE_HYBRID_COLD_PREFILL), device.naxAvailable());
+    hy.cold_dequant = cp == .dequant;
+    hy.cold_f16 = cp == .kernel_f16;
+    hy.hot_padded = hybridHotPadded(env.span(.MLX_SERVE_HYBRID_HOT_CALLS));
+    hy.gate_up_fused = hybridGateUpFused(env.span(.MLX_SERVE_HYBRID_GATE_UP));
+    hy.gate_up_f32 = if (env.span(.MLX_SERVE_HYBRID_GATE_UP)) |v| std.mem.eql(u8, v, "fused32") or std.mem.eql(u8, v, "fused32w") else false;
+    hy.gate_up_w = if (env.span(.MLX_SERVE_HYBRID_GATE_UP)) |v| std.mem.eql(u8, v, "fused32w") else false;
+    const hs = hybridHotSortedRange(env.span(.MLX_SERVE_DSV41_HOT_SORTED));
+    hy.hot_sorted_min = hs.min;
+    hy.hot_sorted_max = hs.max;
+    if (hy.hot_sorted_min > 0) {
+        if (hs.max > 0) log.info("deepseek_v41: hybrid: hot prompt calls sorted below the row-block class in {d}-{d}-row chunks (MLX_SERVE_DSV41_HOT_SORTED)\n", .{ hs.min, hs.max }) else log.info("deepseek_v41: hybrid: hot prompt calls sorted below the row-block class from {d}-row chunks (MLX_SERVE_DSV41_HOT_SORTED)\n", .{hy.hot_sorted_min});
+    }
+    if (hy.copied > 0) log.warn("deepseek_v41: hybrid: MLX copied {d} hot row arrays instead of wrapping them (load peak higher)\n", .{hy.copied});
+    if (env.span(.MLX_SERVE_HYBRID_STATS)) |p| if (p.len > 0) {
+        hy.usage = try hybrid.Usage.init(gpa, @intCast(L), @intCast(E));
+        hy.usage_path = try gpa.dupeSentinel(u8, p, 0);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(16 << 20))) |raw| {
+            defer gpa.free(raw);
+            if (!hy.usage.?.load(raw)) log.warn("deepseek_v41: hybrid: {s} is not a use file of this model; counting from zero\n", .{p});
+        } else |_| {}
+    };
+    const sz = plan.residentBytes();
+    var all_hot_res = L > 0;
+    for (hy.hot_gu_fused) |hf| all_hot_res = all_hot_res and hf;
+    hy.all_hot_resident = all_hot_res;
+    if (all_hot_res) log.info("deepseek_v41: hybrid: all-hot resident fused gu enabled ({d} layers; full resident prefill + fused hybrid decode)\n", .{L});
+    log.info("deepseek_v41: hybrid pack, {d} hot experts ({d} MiB) and {d} MiB of cold banks, up to {d} banks a layer, decode {s}, cold prefill {s}, hot prompt calls {s}, hot prompt gate/up {s}{s}\n", .{ plan.hotCount(), sz.hot >> 20, sz.cold >> 20, plan.maxBanks(), if (hy.fused) "fused" else "v1", @tagName(cp), if (hy.hot_padded) "padded" else "one", if (hy.gate_up_w) "fused32w" else if (hy.gate_up_f32) "fused32" else if (hy.gate_up_fused) "fused" else "split", if (hy.usage != null) ", use counted" else "" });
+}
+
+/// The decode MoE a hybrid pack runs: `MLX_SERVE_HYBRID_DECODE` = `fused` (the default, on every GPU: on the M5 a
+/// real pack decoded at 62-63 tok/s fused against 43-45 on the v1 chain, same pack, baseline) or `v1`.
+pub fn hybridDecodeFused(setting: ?[]const u8, nax: bool) bool {
+    _ = nax;
+    const v = setting orelse return true;
+    if (std.mem.eql(u8, v, "fused")) return true;
+    if (std.mem.eql(u8, v, "v1")) return false;
+    log.warn("deepseek_v41: MLX_SERVE_HYBRID_DECODE={s} is neither fused nor v1; using fused\n", .{v});
+    return true;
+}
+
+pub const ColdPrefill = enum { kernel, kernel_f16, dequant };
+
+/// The cold banks' prompt path, `MLX_SERVE_HYBRID_COLD_PREFILL`:
+/// - `kernel`: the ggml gathers on the activations as they are (bf16). On M5 the matrix-unit gather stages each decoded
+///   weight in the activation dtype: IQ values (an f16 block scale times small integers) are seldom exact in bf16
+///   (~1% are), which adds ~2e-3 relative error to every cold output on the prompt path only (decode decodes in f32);
+///   MXFP4 values are exact in bf16, so the hot bank does not see it.
+/// - `kernel-f16`: the same gathers on f16 activations (cast in, cast back): weights staged in f16, ~2e-4.
+/// - `dequant` (`coldCalls`): each well-used cold expert dequantized once a call, MLX's sorted gather_mm (M4: faster
+///   than the tile kernel; M5: slower than the matrix-unit gather).
+/// Unset: kernel-f16 with the matrix units, dequant without.
+pub fn hybridColdPrefill(setting: ?[]const u8, nax: bool) ColdPrefill {
+    const default: ColdPrefill = if (nax) .kernel_f16 else .dequant;
+    const v = setting orelse return default;
+    if (std.mem.eql(u8, v, "dequant")) return .dequant;
+    if (std.mem.eql(u8, v, "kernel")) return .kernel;
+    if (std.mem.eql(u8, v, "kernel-f16")) return .kernel_f16;
+    log.warn("deepseek_v41: MLX_SERVE_HYBRID_COLD_PREFILL={s} is not dequant, kernel or kernel-f16; using {t}\n", .{ v, default });
+    return default;
+}
+
+/// The hot (MLX) banks' prompt calls, `MLX_SERVE_HYBRID_HOT_CALLS`: `one` (the default; `planPrefill`) or `padded` (v1).
+pub fn hybridHotPadded(setting: ?[]const u8) bool {
+    const v = setting orelse return false;
+    if (std.mem.eql(u8, v, "one")) return false;
+    if (std.mem.eql(u8, v, "padded")) return true;
+    log.warn("deepseek_v41: MLX_SERVE_HYBRID_HOT_CALLS={s} is neither one nor padded; using one\n", .{v});
+    return false;
+}
+
+/// `MLX_SERVE_DSV41_HOT_SORTED`: unset, `off` or `0`: off (today's cut); `on` or `1`: from 32-row chunks; a number N:
+/// from N-row chunks (at least `region_rows + 1`, the prompt path's first width). Returns the minimum chunk rows, 0 off.
+pub fn hybridHotSortedMin(setting: ?[]const u8) usize {
+    return hybridHotSortedRange(setting).min;
+}
+
+pub const HotSortedRange = struct { min: usize = 0, max: usize = 0 };
+
+/// `MLX_SERVE_DSV41_HOT_SORTED` as a row range: `N` (from N rows up to the row-block class; `max` 0) or `N:M` (N to M
+/// rows; M below N, or not a number, refuses the setting: off). The minimum as `hybridHotSortedMinOne`.
+pub fn hybridHotSortedRange(setting: ?[]const u8) HotSortedRange {
+    const v = setting orelse return .{};
+    const colon = std.mem.indexOfScalar(u8, v, ':') orelse return .{ .min = hybridHotSortedMinOne(v) };
+    const lo = hybridHotSortedMinOne(v[0..colon]);
+    if (lo == 0) return .{};
+    const hi = std.fmt.parseInt(usize, v[colon + 1 ..], 10) catch {
+        log.warn("deepseek_v41: MLX_SERVE_DSV41_HOT_SORTED={s}: the top is not a row count; off\n", .{v});
+        return .{};
+    };
+    if (hi < lo) {
+        log.warn("deepseek_v41: MLX_SERVE_DSV41_HOT_SORTED={s}: the top is under the bottom; off\n", .{v});
+        return .{};
+    }
+    return .{ .min = lo, .max = hi };
+}
+
+fn hybridHotSortedMinOne(v: []const u8) usize {
+    if (v.len == 0 or std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "0")) return 0;
+    if (std.mem.eql(u8, v, "on") or std.mem.eql(u8, v, "1")) return 32;
+    const nmin = std.fmt.parseInt(usize, v, 10) catch {
+        log.warn("deepseek_v41: MLX_SERVE_DSV41_HOT_SORTED={s} is not off, on or a row count; off\n", .{v});
+        return 0;
+    };
+    return @max(nmin, region_rows + 1);
+}
+
+/// The hot banks' prompt gate/up, `MLX_SERVE_HYBRID_GATE_UP`: `fused` (the default; `hotGateUp`, the matrix units only,
+/// bf16 epilogue), `fused32` (the same gather with the f32 epilogue: the split path's arithmetic) or `split` (v1).
+pub fn hybridGateUpFused(setting: ?[]const u8) bool {
+    const v = setting orelse return true;
+    if (std.mem.eql(u8, v, "fused") or std.mem.eql(u8, v, "fused32") or std.mem.eql(u8, v, "fused32w")) return true;
+    if (std.mem.eql(u8, v, "split")) return false;
+    log.warn("deepseek_v41: MLX_SERVE_HYBRID_GATE_UP={s} is neither fused nor split; using fused\n", .{v});
+    return true;
+}
+
+pub fn hybridColdDequant(setting: ?[]const u8, nax: bool) bool {
+    return hybridColdPrefill(setting, nax) == .dequant;
+}
+
+/// `gatherMm` for the hybrid's banks: a ggml bank never takes `gatherLinear`'s whole-bank dequantization (a layer with
+/// 91 cold experts or fewer would materialize up to ~6 GiB of bf16 a prompt call, outside the memory bill); its prompt
+/// calls stay on the gathers or go through `coldCalls`.
+fn hybridMm(sc: *Scope, x: A, b: *const Bank, lhs: A, idx: A, sorted: bool) !A {
+    if (b.qp.mode != .gguf) return gatherMm(sc, x, b, lhs, idx, sorted);
+    var info = gguf_kernels.infoOf(b.w, b.s) orelse return error.HybridColdNotGgml;
+    info.whole_bank = false;
+    return sc.keep(try gguf_kernels.gatherLinear(info, x, b.w, lhs, idx, sorted, sc.s));
+}
+
+/// `kernel-f16` (`slotPrefill`): a cold ggml bank's prompt gathers run on f16 activations, so the matrix-unit gather
+/// stages the decoded weights in f16 (IQ values ~8x closer than bf16) and writes f16. Their inputs go in scaled down by
+/// 2^`cold_f16_shift` and `coldOut` scales the outputs back: an output saturates only past 65504 x 2^shift ~ 1.05e6
+/// (f16 alone: 65504), and never turns into an infinity the activation or the residual stream would carry on. The
+/// scaling is exact (powers of two) except for inputs under ~1e-3, which keep f16's subnormal steps.
+pub const cold_f16_shift = 4;
+
+/// One cold `kernel-f16` prompt output `y` (f16) back in bf16 at its true scale and saturated (`cold_out.metal`); its
+/// largest |y| and non-finite count are folded into layer `li`'s projection-`p` statistics on the device (no host
+/// sync). The statistics array goes into `deps`: the caller makes its result depend on it, so it is evaluated with the
+/// layer and holds nothing of `y` past that.
+pub fn coldOut(sc: *Scope, hy: *Hybrid, li: usize, p: usize, y: A, deps: *std.ArrayList(A)) !A {
+    const shape = mlx.getShape(y);
+    const n = mlx.mlx_array_size(y);
+    const flat = try sc.reshape(y, &.{ci(n)});
+    const g: usize = @min(1024, (n + 255) / 256);
+    const out, const part = blk: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(n)}, 1, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(g), 2 }, 2, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(g * 256), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SHIFT", cold_f16_shift));
+        const iv = mlx.mlx_vector_array_new_data(&[_]A{flat}, 1);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, hy.out_kernel, iv, cfg, sc.s));
+        var o0 = mlx.mlx_array_new();
+        const a0 = try sc.res(mlx.mlx_vector_array_get(&o0, ov, 0), &o0);
+        var o1 = mlx.mlx_array_new();
+        break :blk .{ a0, try sc.res(mlx.mlx_vector_array_get(&o1, ov, 1), &o1) };
+    };
+    const slot = 2 * li + p;
+    const prev = if (hy.cold_stats[slot].ctx != null) hy.cold_stats[slot] else hy.zero_stats;
+    const st = blk: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{2}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+        const iv = mlx.mlx_vector_array_new_data(&[_]A{ part, prev }, 2);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, hy.stats_kernel, iv, cfg, sc.s));
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&o, ov, 0));
+        break :blk o;
+    };
+    // The handle this replaces may already sit in `deps` (the layer's other cold bank, same projection, this call): the
+    // scope frees it once the caller's `mlx_depends` has copied it, never before (baseline: freeing it here was a
+    // use-after-free in every layer with two cold banks).
+    const old = hy.cold_stats[slot];
+    hy.cold_stats[slot] = st;
+    if (old.ctx != null) _ = try sc.keep(old);
+    try deps.append(sc.a, st);
+    return sc.reshape(out, shape);
+}
+
+/// Layer `li`'s `kernel-f16` statistics since the last fold into the host totals (the device arrays were evaluated
+/// with the layer's last prompt call, so this waits on nothing); a value that overflowed f16 is reported at once.
+pub fn hybridColdFold(hy: *Hybrid, li: usize) !void {
+    for (0..2) |p| {
+        const slot = 2 * li + p;
+        const st = hy.cold_stats[slot];
+        if (st.ctx == null) continue;
+        hy.cold_stats[slot] = none;
+        defer _ = mlx.mlx_array_free(st);
+        try mlx.check(mlx.mlx_array_eval(st));
+        const v = (mlx.mlx_array_data_uint32(st) orelse return error.NoData)[0..2];
+        const hi = @as(f32, @bitCast(v[0])) * @as(f32, 1 << cold_f16_shift);
+        hy.cold_hi[slot] = @max(hy.cold_hi[slot], hi);
+        if (v[1] > 0) log.warn("deepseek_v41: hybrid: layer {d}: {d} cold prompt {s} outputs overflowed f16 (saturated at +-{e} in bf16); compare the KL dumps\n", .{ li, v[1], if (p == 0) "gate/up" else "down", 65504.0 * @as(f32, 1 << cold_f16_shift) });
+        hy.cold_bad[slot] += v[1];
+    }
+    if (li == 0) {
+        hy.cold_folds += 1;
+        if (hy.cold_folds % 64 == 0) hybridColdSummary(hy, false);
+    }
+}
+
+/// MLX's memory after a hybrid prompt call (`slotPrefill` at layer 0, so the last chunk's peak): logged when the peak
+/// active memory rose 256 MiB past the last logged one (or `always`), with what is active and cached now, so a
+/// memory ramp reads the working set apart from the buffer cache.
+fn hybridPeakLog(hy: *Hybrid, rows: usize, always: bool) void {
+    var peak: usize = 0;
+    var active: usize = 0;
+    var cache: usize = 0;
+    _ = mlx.mlx_get_peak_memory(&peak);
+    _ = mlx.mlx_get_active_memory(&active);
+    _ = mlx.mlx_get_cache_memory(&cache);
+    if (!always and peak < hy.peak_logged + (256 << 20)) return;
+    hy.peak_logged = peak;
+    log.info("deepseek_v41: hybrid: MLX peak active {d} MiB so far; now {d} MiB active, {d} MiB buffer cache ({d}-row prompt call)\n", .{ peak >> 20, active >> 20, cache >> 20, rows });
+}
+
+/// The `kernel-f16` statistics so far, one line (nothing when no cold prompt call ran on f16); with `per_layer` (at
+/// unload) a second line with each layer's largest |down| and |gate/up|.
+fn hybridColdSummary(hy: *const Hybrid, per_layer: bool) void {
+    var best: [2]usize = .{ 0, 0 };
+    var bad: [2]u64 = .{ 0, 0 };
+    var any = false;
+    for (0..hy.cold_hi.len / 2) |li| for (0..2) |p| {
+        const slot = 2 * li + p;
+        if (hy.cold_hi[slot] > 0 or hy.cold_bad[slot] > 0) any = true;
+        if (hy.cold_hi[slot] > hy.cold_hi[2 * best[p] + p]) best[p] = li;
+        bad[p] += hy.cold_bad[slot];
+    };
+    if (!any) return;
+    log.info("deepseek_v41: hybrid: cold f16 prompt outputs: largest |gate/up| {e} (layer {d}), |down| {e} (layer {d}); saturation at {e}; overflowed: gate/up {d}, down {d}\n", .{ hy.cold_hi[2 * best[0]], best[0], hy.cold_hi[2 * best[1] + 1], best[1], 65504.0 * @as(f32, 1 << cold_f16_shift), bad[0], bad[1] });
+    if (!per_layer) return;
+    var buf: [4096]u8 = undefined;
+    var at: usize = 0;
+    for (0..hy.cold_hi.len / 2) |li| {
+        if (hy.cold_hi[2 * li] == 0 and hy.cold_hi[2 * li + 1] == 0) continue;
+        const piece = std.fmt.bufPrint(buf[at..], " {d}:{d:.0}/{d:.0}", .{ li, hy.cold_hi[2 * li + 1], hy.cold_hi[2 * li] }) catch break;
+        at += piece.len;
+    }
+    log.info("deepseek_v41: hybrid: cold f16 prompt outputs per layer, largest |down|/|gate/up|:{s}\n", .{buf[0..at]});
+}
+
+/// The `kernel-f16` statistics so far per projection (0 gate/up, 1 down): the largest |y| over the layers and the
+/// overflow count (tests).
+pub const ColdTotal = struct { hi: f32, bad: u64 };
+
+pub fn hybridColdTotals(m: *Dsv41Model) ![2]ColdTotal {
+    const hy = m.hybrid orelse return error.NotHybrid;
+    for (0..hy.cold_hi.len / 2) |li| try hybridColdFold(hy, li);
+    var t: [2]ColdTotal = .{ .{ .hi = 0, .bad = 0 }, .{ .hi = 0, .bad = 0 } };
+    for (0..hy.cold_hi.len / 2) |li| for (0..2) |p| {
+        t[p].hi = @max(t[p].hi, hy.cold_hi[2 * li + p]);
+        t[p].bad += hy.cold_bad[2 * li + p];
+    };
+    return t;
+}
+
+/// The transient a hybrid pack's prompt calls hold beyond `prefillBytes`: with `cold_dequant`, the dequantized gate
+/// and up experts of a layer's two cold banks' calls at once (then their down), at most `cold_dequant_bytes` each
+/// (measured on the M4 at 2,048 rows: 3 x 512 MiB fell 1 MiB short).
+pub fn hybridPromptTransient(cold_dequant: bool) u64 {
+    return if (cold_dequant) 4 * cold_dequant_bytes else 0;
+}
+
+/// One prompt call over a cold ggml bank (`coldCalls`): its pairs, and for a dequantize-once call (`uniq` not empty)
+/// its experts in row order with each pair's place among them (`local`); for the per-pair call `local` is the rows.
+pub const ColdCall = struct { pairs: []const u32, local: []const u32, uniq: []const u32 };
+
+/// Pairs an expert needs in a call to be dequantized once rather than run pair by pair: the per-pair kernel reads its
+/// rows once a pair; dequantizing writes and reads them back as bf16 (about 9x the bytes of IQ2_XXS) plus one decode,
+/// ~0.3 ms an expert's projection at 2304 x 5120 on an M4 Pro against ~24 us a pair (`hybrid_bench_test.zig`: 3.1x
+/// slower at 4 pairs an expert, 2.1x faster at 43): even at about 12.
+pub const cold_dequant_min_pairs = 16;
+/// bf16 bytes one dequantize-once call holds a projection (so at most two live: gate and up).
+pub const cold_dequant_bytes: usize = 512 << 20;
+
+/// A cold ggml bank's prompt pairs `own` (sorted by `row`) as calls: each run of at least `cold_dequant_min_pairs` on
+/// one expert joins a call of at most `cold_dequant_bytes / (2 rows_x_in)` experts (`rows_x_in` weights an expert's
+/// projection), dequantized once and multiplied on MLX's gather_mm; the shorter runs go in one call on the per-pair
+/// kernel. Caller frees (`freeColdCalls`).
+pub fn coldCalls(a: std.mem.Allocator, own: []const u32, row: []const u32, rows_x_in: usize) ![]ColdCall {
+    const g = @max(1, cold_dequant_bytes / (2 * rows_x_in));
+    var out: std.ArrayList(ColdCall) = .empty;
+    errdefer {
+        for (out.items) |c| freeColdCall(a, c);
+        out.deinit(a);
+    }
+    var small: std.ArrayList(u32) = .empty;
+    defer small.deinit(a);
+    var gp: std.ArrayList(u32) = .empty;
+    defer gp.deinit(a);
+    var gu: std.ArrayList(u32) = .empty;
+    defer gu.deinit(a);
+    var i: usize = 0;
+    while (i < own.len) {
+        const r = row[own[i]];
+        var j = i + 1;
+        while (j < own.len and row[own[j]] == r) j += 1;
+        if (j - i >= cold_dequant_min_pairs) {
+            if (gu.items.len == g) try coldGroup(a, &out, &gp, &gu, row);
+            try gu.append(a, r);
+            try gp.appendSlice(a, own[i..j]);
+        } else try small.appendSlice(a, own[i..j]);
+        i = j;
+    }
+    if (gu.items.len > 0) try coldGroup(a, &out, &gp, &gu, row);
+    if (small.items.len > 0) {
+        const pairs = try a.dupe(u32, small.items);
+        errdefer a.free(pairs);
+        const local = try a.alloc(u32, pairs.len);
+        errdefer a.free(local);
+        for (pairs, local) |pr, *l| l.* = row[pr];
+        try out.append(a, .{ .pairs = pairs, .local = local, .uniq = &.{} });
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn coldGroup(a: std.mem.Allocator, out: *std.ArrayList(ColdCall), gp: *std.ArrayList(u32), gu: *std.ArrayList(u32), row: []const u32) !void {
+    const pairs = try a.dupe(u32, gp.items);
+    errdefer a.free(pairs);
+    const uniq = try a.dupe(u32, gu.items);
+    errdefer a.free(uniq);
+    const local = try a.alloc(u32, pairs.len);
+    errdefer a.free(local);
+    var u: u32 = 0;
+    for (pairs, local) |pr, *l| {
+        while (uniq[u] != row[pr]) u += 1;
+        l.* = u;
+    }
+    try out.append(a, .{ .pairs = pairs, .local = local, .uniq = uniq });
+    gp.clearRetainingCapacity();
+    gu.clearRetainingCapacity();
+}
+
+fn freeColdCall(a: std.mem.Allocator, c: ColdCall) void {
+    a.free(c.pairs);
+    a.free(c.local);
+    a.free(c.uniq);
+}
+
+pub fn freeColdCalls(a: std.mem.Allocator, cc: []const ColdCall) void {
+    for (cc) |c| freeColdCall(a, c);
+    a.free(cc);
+}
+
+/// `x` `[B, 1, in]` (pairs sorted by expert) through the `uniq` experts of ggml bank `b`, each dequantized once to
+/// x's dtype, on MLX's sorted gather_mm (`local` `[B]` u32: each pair's place in `uniq`): `[B, 1, rows]`.
+pub fn coldDequantMm(sc: *Scope, x: A, b: *const Bank, uniq: []const u32, local: A) !A {
+    const info = gguf_kernels.infoOf(b.w, b.s) orelse return error.HybridColdNotGgml;
+    const rows = dim(b.w, 1);
+    const in = dim(x, -1);
+    const ids = try sc.keep(mlx.mlx_array_new_data(uniq.ptr, &[_]c_int{ci(uniq.len)}, 1, .uint32));
+    const flat = try sc.reshape(try sc.take(b.w, ids, 0), &.{ ci(uniq.len * rows), ci(dim(b.w, 2)) });
+    const wd = try sc.keep(try gguf_kernels.dequantize(info.ty, flat, mlx.mlx_array_dtype(x), sc.s));
+    const wt = try sc.transpose(try sc.reshape(wd, &.{ ci(uniq.len), ci(rows), ci(in) }), &.{ 0, 2, 1 });
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_gather_mm(&o, x, wt, none, local, true, sc.s), &o);
+}
+
+/// A bank as the decode kernels bind it: a one-expert view of its arrays (they address the experts from the buffer
+/// pointer; MLX bills a command buffer for each bound array's size). A ggml bank's scales are its type sentinel, kept.
+fn bankView(m: *Dsv41Model, b: Bank) !Bank {
+    var out = b;
+    inline for (.{ "w", "s", "b" }) |f| if (@field(b, f).ctx != null and mlx.mlx_array_ndim(@field(b, f)) == 3) {
+        const a = @field(b, f);
+        var v = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&v, a, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, ci(dim(a, 1)), ci(dim(a, 2)) }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+        @field(out, f) = try m.own(v);
+    };
+    return out;
+}
+
+/// The fused decode MoE of hybrid layer `li` (`dkern.hybrid_fused`): `hcExpand(x1, routed + shared, sp)`, or null where
+/// it does not serve the layer (an affine cold bank, the shapes) or is switched off.
+fn hybridFused(sc: *Scope, m: *const Dsv41Model, hy: *const Hybrid, li: usize, h: A, idx: A, wts: A, x1: A, sp: *const Split) !?A {
+    if (!hy.fused) return null;
+    const ly = &m.layers[li];
+    const sgu = ly.shared_gu orelse return null;
+    const b: dkern.hybrid_fused.Banks = .{ .hot = hy.views[li][0], .hot_gu_fused = hy.hot_gu_fused[li], .cold = hy.views[li][1], .cold2 = hy.views[li][2], .bank_of = hy.bank_of[li], .row_of = hy.row_any[li], .shared_gu = sgu, .shared_dn = ly.shared[2], .lim = hy.lim, .dummy_u8 = hy.dummy_u8, .dummy_u32 = hy.dummy_u32 };
+    return dkern.hybrid_fused.decodeMoe(sc, &b, h, idx, wts, x1, sp);
+}
+
+/// The use file written atomically (`<path>.tmp`, then renamed); a failure is logged and serving goes on.
+fn hybridSave(hy: *Hybrid) void {
+    const u = &(hy.usage orelse return);
+    const path = hy.usage_path orelse return;
+    const gpa = std.heap.page_allocator;
+    const buf = gpa.alloc(u8, u.fileBytes()) catch return;
+    defer gpa.free(buf);
+    u.encode(buf);
+    var tb: [4096]u8 = undefined;
+    const tmp = std.fmt.bufPrintSentinel(&tb, "{s}.tmp", .{path}, 0) catch return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = buf }) catch |e| return log.warn("deepseek_v41: hybrid: use file not written: {t}\n", .{e});
+    if (hybrid_rename(tmp.ptr, path.ptr) != 0) log.warn("deepseek_v41: hybrid: use file not renamed into place\n", .{});
+}
+
+extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
+const hybrid_rename = rename;
+
+/// Layer `li`'s device pick counts folded into the host totals.
+fn hybridFold(m: *const Dsv41Model, hy: *Hybrid, li: usize) !void {
+    const p = hy.pending[li];
+    if (p.ctx == null) return;
+    hy.pending[li] = none;
+    hy.pending_calls[li] = 0;
+    defer _ = mlx.mlx_array_free(p);
+    try mlx.check(mlx.mlx_array_eval(p));
+    const c = (mlx.mlx_array_data_uint32(p) orelse return error.NoData)[0..m.cfg.num_experts];
+    hy.usage.?.addCounts(&hy.plan.layers[li], @intCast(li), c);
+    hy.folds += 1;
+    if (hy.folds % hybrid_save_folds == 0) hybridSave(hy);
+}
+
+/// Counts layer `li`'s routes `idx` (device, `[L, k]`) when use counting is on: a one-hot sum added to the layer's
+/// pending device counter, folded every `hybrid_fold_calls` calls.
+fn hybridCount(sc: *Scope, m: *const Dsv41Model, hy: *Hybrid, li: usize, idx: A) !void {
+    if (hy.usage == null) return;
+    const E = m.cfg.num_experts;
+    const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ -1, 1 });
+    const ids = try sc.reshape(try sc.astype(try sc.arange(0, E), .uint32), &.{ 1, ci(E) });
+    const hits = try sc.sum(try sc.astype(try sc.op2(mlx.mlx_equal, flat, ids), .uint32), 0, false);
+    const acc = if (hy.pending[li].ctx != null) try sc.add(hy.pending[li], hits) else hits;
+    var held = mlx.mlx_array_new();
+    _ = mlx.mlx_array_set(&held, acc);
+    if (hy.pending[li].ctx != null) _ = mlx.mlx_array_free(hy.pending[li]);
+    hy.pending[li] = held;
+    hy.pending_calls[li] += 1;
+    if (hy.pending_calls[li] >= hybrid_fold_calls) try hybridFold(m, hy, li);
+}
+
+/// The slots of layer `li`'s routes `idx` (`[L, k]`, device) without a host barrier: per bank its arrays, the pairs
+/// it serves (`mask`) and their rows; a pair another bank serves reads the token's first row of this bank (no extra
+/// weight read), or row 0 when the bank serves none of the token's pairs. For `slotRows` (decode, verify, batches).
+fn hybridSlots(sc: *Scope, hy: *const Hybrid, li: usize, idx: A) !Slots {
+    var out: Slots = .{};
+    const uidx = try sc.astype(idx, .uint32);
+    const kind = try sc.take(hy.bank_of[li], uidx, 0);
+    for (hy.banks[li], 0..) |maybe, b| if (maybe) |e| {
+        const mask = try sc.op2(mlx.mlx_equal, kind, try sc.u(@intCast(b)));
+        const rows = try sc.take(hy.row_of[li][b], uidx, 0);
+        const first = try sc.expand(try sc.argmax(try sc.astype(mask, .uint8), 1), 1);
+        const fill = try sc.takeAlong(rows, first, 1);
+        out.banks[b] = e;
+        out.idx[b] = try sc.where(mask, rows, fill);
+        out.mask[b] = mask;
+    };
+    return out;
+}
+
+/// The slots of a prompt call's routes: the ids read to the host once, each pair's bank and row (`slotPrefill` sorts
+/// by them); `kind` and `row` are `sc.a`'s, freed with `freeHostSlots`.
+fn hybridHostSlots(sc: *Scope, m: *const Dsv41Model, hy: *Hybrid, li: usize, idx: A) !Slots {
+    return hybridHostSlotsEarly(sc, m, hy, li, idx, none);
+}
+
+/// `hybridHostSlots`; with `early` (`--route-early`), the routes are handed to the GPU first, then `early` (work that
+/// does not read them), and the host waits for the routes only: the GPU runs `early` while the host plans.
+fn hybridHostSlotsEarly(sc: *Scope, m: *const Dsv41Model, hy: *Hybrid, li: usize, idx: A, early: A) !Slots {
+    const n = dim(idx, 0) * dim(idx, 1);
+    var host = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(host);
+    try mlx.check(mlx.mlx_astype(&host, idx, .uint32, sc.s));
+    if (early.ctx != null) {
+        for ([_]A{ host, early }) |a| {
+            const vec = mlx.mlx_vector_array_new_data(&[_]A{a}, 1);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_async_eval(vec));
+        }
+    }
+    try mlx.check(mlx.mlx_array_eval(host));
+    const ids = (mlx.mlx_array_data_uint32(host) orelse return error.NoData)[0..n];
+    const kind = try sc.a.alloc(u8, n);
+    errdefer sc.a.free(kind);
+    const row = try sc.a.alloc(u32, n);
+    errdefer sc.a.free(row);
+    hybrid.splitHost(&hy.plan.layers[li], ids, kind, row) catch return error.HybridRoute;
+    if (hy.usage) |*u| u.note(&hy.plan.layers[li], @intCast(li), ids);
+    _ = m;
+    var out: Slots = .{ .kind = kind, .row = row };
+    out.banks = hy.banks[li];
+    return out;
+}
+
+fn freeHostSlots(sc: *Scope, sl: *const Slots) void {
+    sc.a.free(sl.kind);
+    sc.a.free(sl.row);
+}
+
+/// A hybrid layer's routed sum (f32 `[L, d]`) for decode-width rows: the device split, each bank's gathers, the rows
+/// summed over k in routed order. `act_li` runs the activation on the layer's compiled `ffn_act` (outside a region).
+fn hybridRouted(sc: *Scope, m: *const Dsv41Model, hy: *const Hybrid, li: usize, x: A, idx: A, wts: A, _: ?usize) !A {
+    const sl = try hybridSlots(sc, hy, li, idx);
+    return rowSum(sc, try slotRows(sc, m, &sl, x, wts, act_li));
+}
+
+/// The `.ffn` region (and every caller of it): with use counting on, the region also returns the routes, counted
+/// here; `out` gets the new stream and the FFN's mix.
+
+fn hotGateUp(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, row_map: A, idx: A) !?A {
+    const lim = m.cfg.dsv4_swiglu_limit;
+    const g = &e.gate;
+    const u = &e.up;
+    if (lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
+    if (g.s.ctx == null or u.s.ctx == null or g.qp.mode != u.qp.mode or g.qp.bits != u.qp.bits or g.qp.group_size != u.qp.group_size) return null;
+    if (g.qp.mode != .affine and !g.qp.mode.isFp4()) return null;
+    if (m.hybrid) |hy| if (hy.gate_up_f32) return null;
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
+    const y = (try gather_nax.sortedGateUp(x3, row_map, g.w, g.s, g.b, u.w, u.s, u.b, idx, sigtab, @intFromFloat(lim), g.qp.bits, g.qp.group_size, g.qp.mode.isFp4(), true, sc.s)) orelse return null;
+    return try sc.keep(y);
+}
+
 /// The routed experts over `L` rows at once plus the shared expert `sh`, as `[L, d]` in `x`'s dtype:
 /// the n = L k pairs sorted by expert so each bank streams once, gate+up and down as sorted gathers
 /// (`sortedBank`), the SwiGLU x weight and the unsort + k-sum + shared add one kernel each.
@@ -5383,6 +7310,19 @@ pub fn addShared(sc: *Scope, m: *const Dsv41Model, y: A, sy: A) !A {
 pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
     const ly = &m.layers[li];
     const r = try route(sc, m, ly, x, img);
+    // Mixed hot+cold hybrid layers route through slotPrefill / hybridRouted; all-hot identity layers
+    // borrow their fused gu + down directly in `ly.experts` and take the full resident prefill path.
+    if (li < m.n_layers) if (m.hybrid) |hy| if (!hy.all_hot_resident) {
+        if (dim(x, 0) > region_rows) {
+            if (hy.usage != null) try hybridCount(sc, m, hy, li, r.idx);
+            const sl = try hybridHostSlots(sc, m, hy, li, r.idx);
+            defer freeHostSlots(sc, &sl);
+            const sh = try shared(sc, m, ly, x);
+            return hybridSlotPrefill(sc, m, &sl, li, x, r.wts, sh);
+        }
+        if (hy.usage != null) try hybridCount(sc, m, hy, li, r.idx);
+        return addShared(sc, m, try hybridRouted(sc, m, hy, li, x, r.idx, r.wts, null), try shared(sc, m, ly, x));
+    };
     // The DSpark stages' experts stay resident.
     if (li < m.n_layers) if (m.streamed) |src| {
         // A wide call's routed sum and the shared expert in one combine (the same f32 words).
@@ -7035,7 +8975,8 @@ fn v2Tail(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, li: usize, x: A, y
     } else false;
     const next: ?hv2.Next = if (fold and sp.whole.len == 2 and li + 1 < m.n_layers and !engram_next) .{ .hc = &m.layers[li + 1].hc_attn, .norm_w = m.layers[li + 1].attn_norm } else null;
     const ly = &m.layers[li];
-    const y2: hv2.Moe = if (ly.experts.ext == null and mlx.mlx_array_dtype(h) == m.act) blk: {
+    const hy_mixed = if (m.hybrid) |hy| !hy.all_hot_resident else false;
+    const y2: hv2.Moe = if (!hy_mixed and ly.experts.ext == null and mlx.mlx_array_dtype(h) == m.act) blk: {
         const r = try route(sc, m, ly, h, img);
         break :blk .{ .parts = try moePrefillParts(sc, m, ly, h, r.idx, r.wts, try shared(sc, m, ly, h)) };
     } else .{ .rows = try moe(sc, m, li, h, img) };

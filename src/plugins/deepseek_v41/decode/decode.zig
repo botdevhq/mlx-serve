@@ -16,6 +16,7 @@ pub const wo_a = @import("wo_a.zig");
 pub const ffn_in = @import("ffn_in.zig");
 pub const moe_up = @import("moe_up.zig");
 pub const moe_fp4 = @import("moe_fp4.zig");
+pub const hybrid_fused = @import("hybrid_fused.zig");
 pub const moe_down = @import("moe_down.zig");
 
 const dsv41 = @import("../deepseek_v41.zig");
@@ -23,7 +24,11 @@ const dsv41 = @import("../deepseek_v41.zig");
 const A = mlx.mlx_array;
 
 /// The most rows a decode kernel serves in one launch: a plain step, or a DSpark verify block.
-pub const max_rows = 6;
+pub const max_rows = 8;
+pub const exact_batch_max: usize = 16;
+pub fn rowsCap() usize {
+    return @import("../../../env.zig").int(.MLX_SERVE_DSV41_DEC_ROWS, usize, 6);
+}
 
 /// What this machine streams from memory in practice (a plain reduction on the M5 Ultra), bytes a microsecond.
 pub const stream_bytes_per_us: f64 = 1.065e6;

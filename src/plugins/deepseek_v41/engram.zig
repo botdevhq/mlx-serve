@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const crt = @import("../../sdk/util/crt.zig");
+const log = @import("../../sdk/util/log.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Config = @import("config.zig").Config;
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -268,6 +269,93 @@ pub const Table = struct {
     cfd: c_int = -1,
     /// Set while the page cache has no room for the codes (`pastCache`): they are read through `cfd`.
     past_cache: std.atomic.Value(bool) = .init(false),
+    /// Optional shared mmap when `--engram-mmap` is enabled and table pages meet the residency threshold.
+    mapping: ?Mapping = null,
+
+    const Mapping = []align(std.heap.page_size_min) const u8;
+
+    pub fn isMapped(self: *const Table) bool {
+        return self.mapping != null;
+    }
+
+    fn mapOnce(self: *Table) ?Mapping {
+        if (comptime builtin.os.tag == .windows) return null;
+        if (self.mapping != null) return self.mapping;
+        const len = std.math.cast(usize, fileSize(self.fd)) orelse return null;
+        const threshold = @import("../../env.zig").int(.MLX_SERVE_DSV41_ENGRAM_MMAP_MIN_RESIDENT, u8, 90);
+        const mem = self.guardedMapping(len, threshold) catch |err| {
+            log.warn("[dsv41] Engram mmap fd={d} {s}, using pread\n", .{ self.fd, @errorName(err) });
+            return null;
+        };
+        self.mapping = mem;
+        return mem;
+    }
+
+    fn guardedMapping(self: *const Table, len: usize, threshold: u8) !?Mapping {
+        if (len == 0) return error.EmptyMapping;
+        const ptr = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, self.fd, 0);
+        if (ptr == std.c.MAP_FAILED) return error.MapFailed;
+        const mem = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(ptr)))[0..len];
+        errdefer std.posix.munmap(mem);
+        if (std.c.madvise(mem.ptr, len, std.c.MADV.RANDOM) != 0) return error.RandomAdviceFailed;
+        const pages = try self.residency(mem);
+        const use_map = pages.resident * 100 >= pages.total * threshold;
+        log.info("[dsv41] Engram mmap fd={d} {d}/{d} table pages resident, engram_mmap_resident_pct={d:.2} minimum={d}, using {s}\n", .{
+            self.fd, pages.resident, pages.total, 100 * @as(f64, @floatFromInt(pages.resident)) / @as(f64, @floatFromInt(pages.total)),
+            threshold, if (use_map) "mmap" else "pread",
+        });
+        if (use_map) return mem;
+        std.posix.munmap(mem);
+        return null;
+    }
+
+    const Pages = struct { resident: usize = 0, total: usize = 0 };
+
+    fn residency(self: *const Table, mem: Mapping) !Pages {
+        const page = std.heap.pageSize();
+        const Span = struct {
+            first: usize,
+            end: usize,
+            fn less(_: void, a: @This(), b: @This()) bool {
+                return a.first < b.first;
+            }
+        };
+        var spans: [3]Span = undefined;
+        var count: usize = 0;
+        if (self.rows == 0) return error.EngramTableSize;
+        for ([_]u64{ self.w_off, self.s_off, self.b_off }, [_]u64{ self.w_stride, self.s_stride, self.s_stride }, [_]usize{ self.wlen, self.slen, if (self.mode == .affine) self.slen else 0 }) |off, stride, width| {
+            if (width == 0) continue;
+            const last = try std.math.add(u64, off, try std.math.mul(u64, self.rows - 1, stride));
+            const end = try std.math.add(u64, last, width);
+            if (end > mem.len) return error.EngramTableSize;
+            spans[count] = .{ .first = @intCast(off / page), .end = @intCast((end - 1) / page + 1) };
+            count += 1;
+        }
+        if (count == 0) return error.EngramTableSize;
+        std.mem.sort(Span, spans[0..count], {}, Span.less);
+        var pages: Pages = .{};
+        var covered: usize = 0;
+        var vec: [4096]u8 = undefined;
+        for (spans[0..count]) |span| {
+            var i = @max(span.first, covered);
+            while (i < span.end) {
+                const n = @min(span.end - i, vec.len);
+                const start = i * page;
+                if (std.c.mincore(@ptrCast(@alignCast(@constCast(mem[start..].ptr))), @min(n * page, mem.len - start), &vec) != 0)
+                    return error.ResidencyProbeFailed;
+                for (vec[0..n]) |v| pages.resident += v & 1;
+                pages.total += n;
+                i += n;
+            }
+            covered = @max(covered, span.end);
+        }
+        return pages;
+    }
+
+    fn copyRange(mem: Mapping, off: u64, dst: []u8) !void {
+        if (off > mem.len or dst.len > mem.len - off) return error.EngramRead;
+        @memcpy(dst, mem[@intCast(off)..][0..dst.len]);
+    }
 
     /// A second descriptor for the codes of a resident pack's table, read past the page cache while `pastCache` says
     /// so; the scales stay on `fd`. A row's codes sit in a table far larger than memory and are seldom read twice,
@@ -301,6 +389,8 @@ pub const Table = struct {
     }
 
     pub fn close(self: *Table) void {
+        if (comptime builtin.os.tag != .windows) if (self.mapping) |mem| std.posix.munmap(mem);
+        self.mapping = null;
         // the LRU let go of (its early reads in flight waited for).
         edec.forget(self.fd);
         // The direct Engram reads: the descriptor's block registration dropped with it.
@@ -328,6 +418,13 @@ pub const Table = struct {
     /// Layer `layer`'s table in `dir`; `index` is its position among the
     /// config's Engram layers.
     pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
+        var table = try openFile(gpa, dir_path, index, layer, rows, head_dim);
+        if (mmapEnabled()) _ = table.mapOnce();
+        return table;
+    }
+
+    /// Open just the file and geometry for pack accounting, without creating a mapping.
+    pub fn openFile(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
         if (comptime @import("builtin").os.tag == .windows) return error.EngramUnsupportedOnWindows; // its tables open through std.c.open
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -521,7 +618,64 @@ pub const Table = struct {
         }
     };
 
+    fn readMapped(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, mem: Mapping) !Raw {
+        const n = ids.len;
+        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
+        errdefer gpa.free(w);
+        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
+        errdefer gpa.free(sc);
+        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
+        errdefer gpa.free(bi);
+        for (ids, 0..) |id, i| {
+            const r: u64 = id;
+            if (r >= self.rows) return error.EngramRead;
+            try copyRange(mem, self.w_off + r * self.w_stride, w[i * self.wlen ..][0..self.wlen]);
+            if (self.slen > 0) try copyRange(mem, self.s_off + r * self.s_stride, sc[i * self.slen ..][0..self.slen]);
+            if (self.mode == .affine) try copyRange(mem, self.b_off + r * self.s_stride, bi[i * self.slen ..][0..self.slen]);
+        }
+        return .{ .w = w, .s = sc, .b = bi };
+    }
+
+    fn readMappedDistinct(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, mem: Mapping) !?Raw {
+        const n = ids.len;
+        const order = try gpa.alloc(u64, n);
+        defer gpa.free(order);
+        for (order, ids, 0..) |*o, id, i| o.* = (@as(u64, id) << 32) | i;
+        std.mem.sort(u64, order, {}, std.sort.asc(u64));
+        const uniq = try gpa.alloc(u32, n);
+        defer gpa.free(uniq);
+        const slot = try gpa.alloc(u32, n);
+        defer gpa.free(slot);
+        var nu: usize = 0;
+        for (order) |o| {
+            const id: u32 = @intCast(o >> 32);
+            if (nu == 0 or uniq[nu - 1] != id) {
+                uniq[nu] = id;
+                nu += 1;
+            }
+            slot[@as(u32, @truncate(o))] = @intCast(nu - 1);
+        }
+        if (nu == n) return null;
+        const u = try self.readMapped(gpa, uniq[0..nu], mem);
+        defer u.deinit(gpa);
+        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
+        errdefer gpa.free(w);
+        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
+        errdefer gpa.free(sc);
+        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
+        for (slot, 0..) |k, i| {
+            @memcpy(w[i * self.wlen ..][0..self.wlen], u.w[k * self.wlen ..][0..self.wlen]);
+            @memcpy(sc[i * self.slen ..][0..self.slen], u.s[k * self.slen ..][0..self.slen]);
+            if (bi.len > 0) @memcpy(bi[i * self.slen ..][0..self.slen], u.b[k * self.slen ..][0..self.slen]);
+        }
+        return .{ .w = w, .s = sc, .b = bi };
+    }
+
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
+        if (self.mapping) |mem| if (mmapEnabled()) {
+            if (ids.len > GCD_ROWS) if (try self.readMappedDistinct(gpa, ids, mem)) |r| return r;
+            return self.readMapped(gpa, ids, mem);
+        };
         // A prompt's spans repeat rows (common n-grams): each distinct row is read once.
         if (ids.len > GCD_ROWS) if (try self.readDistinct(gpa, ids)) |r| return r;
         return self.readAll(gpa, ids);
@@ -682,8 +836,16 @@ pub const Table = struct {
     }
     /// The first `n` rows of `raw` dequantized: f32 `[n, head_dim]` (caller frees).
     pub fn dequant(self: *const Table, raw: Raw, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+        return self.dequantTo(raw, n, .float32, s);
+    }
+
+    /// `dequant` straight to `dt`.
+    pub fn dequantAs(self: *const Table, raw: Raw, n: usize, s: mlx.mlx_stream, dt: mlx.mlx_dtype) !mlx.mlx_array {
+        return self.dequantTo(raw, n, dt, s);
+    }
+
+    pub fn dequantTo(self: *const Table, raw: Raw, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
         if (self.mode == .gguf) {
-            // IQ4_NL blocks in the kernels' split row layout.
             const kernels = gguf_root.kernels;
             const rb = kernels.rowBytes(.iq4_nl, self.head_dim);
             const tmp = try std.heap.page_allocator.alloc(u8, n * rb);
@@ -691,7 +853,7 @@ pub const Table = struct {
             kernels.packRows(.iq4_nl, self.head_dim, tmp, raw.w[0 .. n * self.wlen]);
             const wa = mlx.mlx_array_new_data(tmp.ptr, &[_]c_int{ @intCast(n), @intCast(rb) }, 2, .uint8);
             defer _ = mlx.mlx_array_free(wa);
-            return kernels.dequantize(.iq4_nl, wa, .float32, s);
+            return kernels.dequantize(.iq4_nl, wa, dt, s);
         }
         const wcols: c_int = @intCast(self.wlen / 4);
         const scols: c_int = @intCast(if (self.mode == .affine) self.slen / 2 else self.slen);
@@ -707,7 +869,7 @@ pub const Table = struct {
         };
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_dequantize(&out, wa, sa, ba, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), self.mode.cstr(), .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
+        try mlx.check(mlx.mlx_dequantize(&out, wa, sa, ba, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), self.mode.cstr(), .{ .ctx = null }, .{ .value = dt, .has_value = true }, s));
         return out;
     }
 
@@ -1057,6 +1219,10 @@ fn openAt(a: std.mem.Allocator, dir_path: []const u8, name: []const u8) !c_int {
     // Rows are read at random: read-ahead would pull their neighbours in.
     if (comptime builtin.os.tag.isDarwin()) _ = std.c.fcntl(fd, std.c.F.RDAHEAD, @as(c_int, 0));
     return fd;
+}
+
+fn mmapEnabled() bool {
+    return @import("../../env.zig").on(.MLX_SERVE_DSV41_ENGRAM_MMAP);
 }
 
 const testing = std.testing;

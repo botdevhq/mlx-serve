@@ -4393,6 +4393,15 @@ pub fn modelFingerprintWithLayout(
         h.update(std.mem.asBytes(&mt));
     }
     if (model.getConfigOverrides()) |raw| h.update(raw);
+    // A hybrid pack (`hybrid.json`) re-packed at the same path holds other experts in its banks: its manifest joins the
+    // fingerprint, so a new membership never restores KV computed under the old one. Without one, unchanged.
+    const hy_path = try std.fmt.allocPrint(allocator, "{s}/hybrid.json", .{model_dir});
+    defer allocator.free(hy_path);
+    if (std.Io.Dir.cwd().readFileAlloc(io, hy_path, allocator, .limited(64 << 20))) |raw| {
+        defer allocator.free(raw);
+        h.update("\x00hybrid.json\x00");
+        h.update(raw);
+    } else |_| {}
     if (layout_namespace) |layout| {
         h.update("\x00mlx-serve-kv-layout\x00");
         h.update(layout);
@@ -4400,10 +4409,30 @@ pub fn modelFingerprintWithLayout(
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
 }
 
+/// Persistence root: `dir` (`--prefix-cache-disk-dir`, the launch settings) when given, checked by `privateDir`
+/// (absolute, this user's, mode 700, else persistence stays off), else `~/.mlx-serve/kv-cache`.
+pub fn baseDir(allocator: std.mem.Allocator, dir: ?[:0]const u8) ![]u8 {
+    if (dir) |d| {
+        try privateDir(d);
+        return allocator.dupe(u8, d);
+    }
+    return defaultBaseDir(allocator);
+}
+
 /// Default persistence root: `~/.mlx-serve/kv-cache`.
 pub fn defaultBaseDir(allocator: std.mem.Allocator) ![]u8 {
     const home = std.mem.span(env.get(.HOME) orelse return error.NoHome);
     return std.fmt.allocPrint(allocator, "{s}/.mlx-serve/kv-cache", .{home});
+}
+
+/// An absolute path to an existing directory owned by this process's effective user, with no group or other access.
+pub fn privateDir(path: [:0]const u8) !void {
+    if (!std.fs.path.isAbsolute(path)) return error.DiskDirNotAbsolute;
+    var st: std.c.Stat = undefined;
+    if (std.c.stat(path.ptr, &st) != 0) return error.DiskDirMissing;
+    if (st.mode & std.c.S.IFMT != std.c.S.IFDIR) return error.DiskDirNotADirectory;
+    if (st.uid != std.c.geteuid()) return error.DiskDirNotOwned;
+    if (st.mode & 0o077 != 0) return error.DiskDirNotPrivate;
 }
 
 // ── Small fs helpers ──

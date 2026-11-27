@@ -882,7 +882,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 break :attach;
             };
             defer sch.allocator.free(fp);
-            const base = kv_disk_cache.defaultBaseDir(sch.allocator) catch break :attach;
+            const base = kv_disk_cache.baseDir(sch.allocator, @import("../../host/http/server.zig").launch().prefix_cache_disk_dir) catch |err| {
+                log.err("[disk-cache] directory refused: {s} — persistence off for this model\n", .{@errorName(err)});
+                break :attach;
+            };
             defer sch.allocator.free(base);
             entry.prefix_cache.?.disk = initPrefixDisk(
                 sch.allocator,

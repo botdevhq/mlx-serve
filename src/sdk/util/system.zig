@@ -289,6 +289,21 @@ pub fn pressureOverrideLevel() ?u32 {
     return parsePressureOverride(buf[0..n]) orelse 0;
 }
 
+/// System-wide pages by kind (bytes): file-backed (cached files), wired, held in the compressor, free; null where the
+/// OS has no such reading (non-Darwin) or the call fails.
+pub const VmSnapshot = struct { file_backed: u64, wired: u64, compressed: u64, free: u64 };
+
+pub fn vmSnapshot() ?VmSnapshot {
+    if (comptime !builtin.os.tag.isDarwin()) return null;
+    var page: usize = 0;
+    if (host_page_size(mach_host_self(), &page) != 0) return null;
+    var vm = std.mem.zeroes(VmStats64);
+    var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
+    if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return null;
+    const pg: u64 = page;
+    return .{ .file_backed = @as(u64, vm.external_page_count) * pg, .wired = @as(u64, vm.wire_count) * pg, .compressed = @as(u64, vm.compressor_page_count) * pg, .free = @as(u64, vm.free_count) * pg };
+}
+
 /// The kernel's memory-pressure level: 1 normal, 2 warning, 4 critical; 0 where the OS has no such reading.
 pub fn memoryPressureLevel() u32 {
     if (comptime !builtin.os.tag.isDarwin()) return 0;

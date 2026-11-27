@@ -350,6 +350,9 @@ pub const ModelConfig = struct {
     /// The pack's directory: deepseek_v41's Engram tables sit beside the
     /// weights. Set by `parseConfig`.
     pack_dir: ?[]const u8 = null,
+    /// deepseek_v41: the pack is a mixed hot+cold hybrid (`hybrid.json` with cold banks): its prompt calls hold
+    /// extra pair rows beyond a resident pack (`prefillBytes`). Set by `parseConfig`.
+    dsv41_hybrid: bool = false,
 
     // Laguna: softplus per-head attention output gate. self_attn.g_proj →
     // softplus(fp32) → per-head scalar × attn output (reshaped [..,H,D]) before
@@ -1781,7 +1784,16 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         return plugin_config.adapted(b);
     };
     errdefer config.deinit(allocator);
-    if (config.isDsv41()) config.pack_dir = try allocator.dupe(u8, model_dir);
+    if (config.isDsv41()) {
+        config.pack_dir = try allocator.dupe(u8, model_dir);
+        const hpath = try std.fmt.allocPrint(allocator, "{s}/hybrid.json", .{model_dir});
+        defer allocator.free(hpath);
+        if (std.Io.Dir.cwd().readFileAlloc(io, hpath, allocator, .limited(64 << 20))) |hraw| {
+            defer allocator.free(hraw);
+            // All-hot identity packs run resident prefill without cold pair overhead; mixed packs add hybridPairBytes.
+            config.dsv41_hybrid = std.mem.indexOf(u8, hraw, "\"cold\"") != null or std.mem.indexOf(u8, hraw, "\"iq") != null;
+        } else |_| {}
+    }
     // Its outside plugin reads no vision tower.
     if (config.isGlm5() and declaresExpertStreaming(allocator, content)) {
         config.expert_bank = true;

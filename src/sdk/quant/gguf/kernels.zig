@@ -77,7 +77,14 @@ pub const TILE_MAX_ROWS = 384;
 /// kernel's whole source on every dispatch (~6 us for the 90 KB of every
 /// table and decoder together, measured), so a kernel carries only its own.
 pub fn headerFor(comptime ty: GgmlType) [:0]const u8 {
-    const parts: []const []const u8 = switch (ty) {
+    comptime var h: [:0]const u8 = @embedFile("metal/blocks/common.h");
+    inline for (partsOf(ty)) |p| h = h ++ @embedFile("metal/" ++ p ++ ".h");
+    return h;
+}
+
+/// The table and block files `ty`'s decoder needs after `common.h`.
+fn partsOf(comptime ty: GgmlType) []const []const u8 {
+    return switch (ty) {
         .q4_0, .q4_1, .q5_0, .q5_1 => &.{"blocks/q4_legacy"},
         .q8_0 => &.{"blocks/q8_0"},
         .mxfp4 => &.{"blocks/mxfp4"},
@@ -91,9 +98,6 @@ pub fn headerFor(comptime ty: GgmlType) [:0]const u8 {
         .iq1_s, .iq1_m => &.{ "tables/iq1s_grid_gpu", "blocks/iq1" },
         else => unreachable,
     };
-    comptime var h: [:0]const u8 = @embedFile("metal/blocks/common.h");
-    inline for (parts) |p| h = h ++ @embedFile("metal/" ++ p ++ ".h");
-    return h;
 }
 
 /// The matrix units' tensor ops, for `gather_nax`.
@@ -331,6 +335,90 @@ pub fn pluginKernel(comptime name: [:0]const u8, comptime ins: []const [*:0]cons
     return error.UnsupportedType;
 }
 
+/// The types `pluginKernel2` pairs (the hybrid packs' cold banks).
+pub const pair_types = [_]GgmlType{ .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s, .mxfp4 };
+
+/// `pluginKernel` over two ggml types at once: `ty`'s block constants and DEQ_AT as `pluginKernel` defines them, and
+/// `ty2`'s under their own names (BE2, BB2, UNIT2, UPB2, NB2, DEQ_AT2; its grid staged as `gg_grid2`; template consts
+/// ROWB2 and SPLIT2 from `layoutConsts2`), both over the template K. With ty2 == ty, DEQ_AT2 is DEQ_AT. A kernel
+/// whose rows come from two banks of different types (a hybrid layer's two cold banks) reads both.
+pub fn pluginKernel2(comptime name: [:0]const u8, comptime ins: []const [*:0]const u8, comptime body: [:0]const u8, comptime header: [:0]const u8, ty: GgmlType, ty2: GgmlType) Error!mlx.mlx_fast_metal_kernel {
+    inline for (pair_types) |t| if (t == ty) {
+        inline for (pair_types) |t2| if (t2 == ty2) return pluginKernel2For(name, ins, body, header, t, t2);
+    };
+    return error.UnsupportedType;
+}
+
+pub fn layoutConsts2(ty: GgmlType, row_bytes: c_int, in: c_int) [2]Const {
+    return .{ .{ "ROWB2", row_bytes }, .{ "SPLIT2", @intFromBool(isSplit(ty, @intCast(in))) } };
+}
+
+/// `ty2`'s constants, DEQ_AT2 and staged grid (`pluginKernel2`), as `prelude` and `stagedGrid` write `ty`'s.
+fn second(comptime ty: GgmlType, comptime ty2: GgmlType) []const u8 {
+    if (ty2 == ty) return "#define BE2 BE\n#define BB2 BB\n#define UNIT2 UNIT\n#define UPB2 UPB\n#define NB2 NB\n#define DEQ_AT2 DEQ_AT\n";
+    const sliced = ty2.unitElems() > 32;
+    const name = @tagName(ty2) ++ if (sliced) "_s" else "";
+    comptime var out: []const u8 = std.fmt.comptimePrint("const uint BE2 = {d};\nconst uint BB2 = {d};\nconst uint UNIT2 = {d};\nconst uint UPB2 = BE2 / UNIT2;\nconst uint NB2 = K / BE2;\n", .{ ty2.blockElems(), ty2.blockBytes(), if (sliced) 32 else ty2.unitElems() });
+    if (splitLayout(ty2)) |l| {
+        out = out ++ std.fmt.comptimePrint("#define DEQ_AT2(w, row, blk, u, o) {{ if constexpr (SPLIT2) deq_{s}_split((w) + size_t(row) * ROWB2 + NB2 * {d} + (blk) * {d}, (w) + size_t(row) * ROWB2 + (blk) * {d}, u, o); else deq_{s}((w) + (size_t(row) * NB2 + (blk)) * BB2, u, o); }}\n", .{ name, l.payload, l.head, l.payload, name });
+    } else out = out ++ std.fmt.comptimePrint("#define DEQ_AT2(w, row, blk, u, o) deq_{s}((w) + (size_t(row) * NB2 + (blk)) * BB2, u, o)\n", .{name});
+    if (gridOf(ty2)) |g| {
+        if (g.halves) {
+            out = out ++ std.fmt.comptimePrint(
+                \\threadgroup half4 gg_grid2[{d}];
+                \\for (uint i = simdgroup_index_in_threadgroup * threads_per_simdgroup + thread_index_in_simdgroup; i < {d}; i += simdgroups_per_threadgroup * threads_per_simdgroup) {{
+                \\    const uint64_t e = {s}[i];
+                \\    gg_grid2[2 * i] = half4(gg_grid4(uint32_t(e)));
+                \\    gg_grid2[2 * i + 1] = half4(gg_grid4(uint32_t(e >> 32)));
+                \\}}
+                \\threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\#undef DEQ_AT2
+                \\#define DEQ_AT2(w, row, blk, u, o) deq_{s}_h((w) + (size_t(row) * NB2 + (blk)) * BB2, u, o, gg_grid2)
+                \\
+            , .{ 2 * g.len, g.len, g.table, @tagName(ty2) });
+        } else out = out ++ std.fmt.comptimePrint(
+            \\threadgroup {s} gg_grid2[{d}];
+            \\for (uint i = simdgroup_index_in_threadgroup * threads_per_simdgroup + thread_index_in_simdgroup; i < {d}; i += simdgroups_per_threadgroup * threads_per_simdgroup) gg_grid2[i] = {s}[i];
+            \\threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\#undef DEQ_AT2
+            \\#define DEQ_AT2(w, row, blk, u, o) deq_{s}((w) + (size_t(row) * NB2 + (blk)) * BB2, u, o, gg_grid2)
+            \\
+        , .{ g.elem, g.len, g.len, g.table, @tagName(ty2) });
+    }
+    return out;
+}
+
+fn pluginKernel2For(comptime name: [:0]const u8, comptime ins: []const [*:0]const u8, comptime body: [:0]const u8, comptime header: [:0]const u8, comptime ty: GgmlType, comptime ty2: GgmlType) Error!mlx.mlx_fast_metal_kernel {
+    // The key makes the cache one per (name, ty, ty2), as `pluginKernelFor`'s.
+    const Cache = struct {
+        const key = .{ name, ty, ty2 };
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    _ = Cache.key;
+    if (Cache.kernel) |k| return k;
+    const src = comptime prelude(ty, true) ++ stagedGrid(ty) ++ second(ty, ty2) ++ body;
+    const hdr = comptime blk: {
+        var h: [:0]const u8 = headerFor(ty);
+        if (ty2 != ty) for (partsOf(ty2)) |p2| {
+            var dup = false;
+            for (partsOf(ty)) |p| if (std.mem.eql(u8, p, p2)) {
+                dup = true;
+            };
+            if (!dup) h = h ++ @embedFile("metal/" ++ p2 ++ ".h");
+        };
+        break :blk h ++ header;
+    };
+    const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const output_names = [_][*:0]const u8{"out"};
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const k = mlx.mlx_fast_metal_kernel_new(name ++ "_" ++ @tagName(ty) ++ "_" ++ @tagName(ty2), in_vec, out_vec, src, hdr, true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    Cache.kernel = k;
+    return k;
+}
+
 /// `pluginKernel`'s source and header for `ty`.
 pub fn pluginSource(comptime ty: GgmlType, comptime body: [:0]const u8) [:0]const u8 {
     return comptime prelude(ty, true) ++ stagedGrid(ty) ++ body;
@@ -476,9 +564,8 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
     // (expert, token tile); past ~16 pairs per expert the pass is cheaper
     // (bench: 3.6x at 1700 tokens x 8 experts of 256), as long as the bf16
     // bank stays under a GB. Past that cap the matrix units' gather.
-    const bank_bytes = @as(u64, @intCast(ws[0])) * @as(u64, @intCast(rows)) * @as(u64, @intCast(in)) * 2;
-    const dequant_bank = n_out >= DEQUANT_MOE_PAIRS_PER_EXPERT * ws[0] and bank_bytes <= DEQUANT_MOE_MAX_BYTES;
-    if (xdiv == 1 and dequant_bank) {
+    const class = gatherClass(info, ws[0], rows, in, n_out, xdiv == 1, sorted, mlx.mlx_array_dtype(x));
+    if (class == .dequant_bank) {
         var flat_w = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat_w);
         try mlx.check(mlx.mlx_reshape(&flat_w, w, &[_]c_int{ ws[0] * rows, ws[2] }, 2, s));
@@ -505,7 +592,7 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
         return y;
     }
 
-    if (sorted and xdiv == 1 and n_out >= @max(64, NAX_PAIRS_PER_EXPERT * ws[0]) and naxGathers(rows, in, mlx.mlx_array_dtype(x))) {
+    if (class == .nax) {
         const y2 = try gatherNax(ty, x_in, w, ids, rows, in, ws[2], s);
         defer _ = mlx.mlx_array_free(y2);
         var y = mlx.mlx_array_new();
@@ -517,7 +604,7 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
     // The tile kernel pays one weight decode per (expert, token tile) but runs
     // few threadgroups; it wins once an expert averages a whole 8-token group
     // per tile (256 experts: ~256 prompt tokens, measured, see bench).
-    if (xdiv == 1 and n_out >= 8 * ws[0] and @mod(rows, tileRows(ty)) == 0) {
+    if (class == .tile) {
         var x2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x2);
         try mlx.check(mlx.mlx_reshape(&x2, x_in, &[_]c_int{ n_out, in }, 2, s));
@@ -538,6 +625,20 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
 
 /// Pairs per expert from which `gatherNax` beats the per-pair matvec: it reads each expert once per 64-row tile.
 const NAX_PAIRS_PER_EXPERT = 4;
+
+/// The kernel `gatherLinear` runs a call's pairs on. A pair's sums are its kernel's, so two calls agree bit for bit on
+/// a pair they share only when they take the same class.
+pub const GatherClass = enum { dequant_bank, nax, tile, pair };
+
+/// `gatherLinear`'s choice for `pairs` outputs over a bank of `experts` experts of `rows` x `in` weights; `gathered`:
+/// one row of x a pair (`xdiv == 1`).
+pub fn gatherClass(info: Info, experts: c_int, rows: c_int, in: c_int, pairs: c_int, gathered: bool, sorted: bool, dt: mlx.mlx_dtype) GatherClass {
+    const bank_bytes = @as(u64, @intCast(experts)) * @as(u64, @intCast(rows)) * @as(u64, @intCast(in)) * 2;
+    if (gathered and info.whole_bank and pairs >= DEQUANT_MOE_PAIRS_PER_EXPERT * experts and bank_bytes <= DEQUANT_MOE_MAX_BYTES) return .dequant_bank;
+    if (sorted and gathered and pairs >= @max(64, NAX_PAIRS_PER_EXPERT * experts) and naxGathers(rows, in, dt)) return .nax;
+    if (gathered and pairs >= 8 * experts and @mod(rows, tileRows(info.ty)) == 0) return .tile;
+    return .pair;
+}
 
 /// Whether `gatherNax` serves `ty` at `rows` outputs per expert and `in` inputs of `dt`: a GPU with the matrix
 /// units, whole 128-output tiles, 64-weight K steps, 16-bit activations.
@@ -801,6 +902,9 @@ pub const Info = struct {
     /// Set when the weight's INPUT is laid out in llama.cpp's tiled value-head
     /// order (see arch/qwen35.zig): the activations get tiled before the matmul.
     tiled: ?struct { nk: c_int, r: c_int } = null,
+    /// `gatherLinear` may dequantize the whole bank to the activation dtype for a long prompt call (`DEQUANT_MOE_*`,
+    /// up to 2 GiB a call); false keeps it on the gathers, for callers that bill no such transient.
+    whole_bank: bool = true,
 };
 
 pub fn sentinel(info: Info, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -1314,6 +1418,83 @@ test "NAX gather (ragged sorted runs: one empty, one past a tile, gathered rows,
         };
     }
     }
+}
+
+test "hybrid cold prompt: the NAX gather on f16 activations (kernel-f16) at the expert shapes equals a CPU dot product, for the cold types" {
+    // The hybrid's default prompt path on the M5 (deepseek_v41 `kernel-f16`): f16 pairs through the matrix-unit gather,
+    // which stages the decoded weights in f16 and writes f16. 2304 x 5120 (gate, up) and 5120 x 2304 (down).
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(41);
+    const a = std.testing.allocator;
+    const n_exp = 4;
+    const runs = [n_exp]usize{ 20, 0, 30, 30 };
+    var m: usize = 0;
+    for (runs) |len| m += len;
+    const ids = try a.alloc(u32, m);
+    defer a.free(ids);
+    var at: usize = 0;
+    for (runs, 0..) |len, e| for (0..len) |_| {
+        ids[at] = @intCast(e);
+        at += 1;
+    };
+    const cold_types = [_]GgmlType{ .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s };
+    inline for (cold_types) |ty| for ([_][2]usize{ .{ 2304, 5120 }, .{ 5120, 2304 } }) |shape| {
+        const n_rows = shape[0];
+        const k = shape[1];
+        const be = ty.blockElems();
+        const bb = ty.blockBytes();
+        const nb = k / be;
+        const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
+        var ref: [4 * 256]f32 = undefined;
+        try quants.dequantize(ty, data[0 .. 4 * bb], ref[0 .. 4 * be]);
+        const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
+        defer a.free(raw);
+        for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
+        const rb = rowBytes(ty, k);
+        const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
+        defer a.free(packed_rows);
+        if (isSplit(ty, k)) packRows(ty, k, packed_rows, raw) else @memcpy(packed_rows, raw);
+        const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, @intCast(n_rows), @intCast(rb) }, 3, .uint8);
+        defer _ = mlx.mlx_array_free(bank);
+        // f16 activations, the values the reference multiplies too
+        const xv = try a.alloc(f32, m * k);
+        defer a.free(xv);
+        for (xv) |*v| v.* = @floatCast(@as(f16, @floatCast(prng.random().float(f32) - 0.5)));
+        const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, @intCast(k) }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, x32, .float16, s));
+        const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(idv);
+        const y = try gatherLinear(.{ .ty = ty, .whole_bank = false }, x, bank, .{ .ctx = null }, idv, true, s);
+        defer _ = mlx.mlx_array_free(y);
+        try std.testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(y));
+        try std.testing.expectEqualSlices(c_int, &.{ @intCast(m), 1, @intCast(n_rows) }, mlx.getShape(y));
+        const got = try testValues(y, s);
+        defer a.free(got);
+        var worst: f32 = 0;
+        for (ids, 0..) |e, t| for (0..n_rows) |r| {
+            var want: f32 = 0;
+            var scale: f32 = 0;
+            for (0..nb) |j| for (0..be) |i| {
+                const prod = xv[t * k + j * be + i] * ref[((r + e + j) % 4) * be + i];
+                want += prod;
+                scale += @abs(prod);
+            };
+            const g = got[t * n_rows + r];
+            if (!std.math.isFinite(g)) return error.TestUnexpectedResult;
+            worst = @max(worst, @abs(want - g) / @max(scale, 1e-30));
+            // f16 weights and output: ~5e-4 each, against bf16's 8e-3 bound in the test above
+            if (@abs(want - g) > 2e-3 * scale) {
+                std.debug.print("{s} {d}x{d}, pair {d} expert {d} row {d}: got {d} want {d}\n", .{ @tagName(ty), n_rows, k, t, e, r, g, want });
+                return error.TestUnexpectedResult;
+            }
+        };
+        std.debug.print("hybrid cold prompt NAX f16 gather {s} {d}x{d}: worst error {e} of the summed magnitudes\n", .{ @tagName(ty), n_rows, k, worst });
+    };
 }
 
 test "NAX gate+up (clipped SwiGLU times each pair's weight) equals the two gathers and the activation, for every type" {
