@@ -46,6 +46,7 @@ const wearly = @import("prompt/wide_early.zig");
 /// A wide layer's attention projections' large outputs kept past its teardown, for the next wide layer's to take their
 /// buffers back from MLX's cache.
 const tkeep = @import("prompt/transient_keep.zig");
+const keep_wide = @import("prompt/keep_wide.zig");
 /// A wide layer's heads left unroped, their roped last channels apart, read together by the gather's scores
 /// .
 const qtail = @import("prompt/q_tail.zig");
@@ -77,9 +78,28 @@ const acore = @import("prompt/attn_core.zig");
 /// a wide span's attention as one flash
 /// kernel (an online softmax; the scores and probabilities never leave a threadgroup), not exact.
 const fa = @import("prompt/flash_attn.zig");
+/// A prompt chunk's CED replay left to its first reader, dropped when the next chunk replays (exact).
+const ced_lazy = @import("prompt/ced_lazy.zig");
+/// A prompt pass's last wide layer committed, not waited for (exact).
+const pass_async = @import("prompt/pass_async.zig");
+/// the moe_pair.zig: a prompt call's fp4 gate and up with `moe_act` in one paired NAX launch.
+const mpair = @import("prompt/moe_pair.zig");
+/// hc_v2.zig: a resident wide layer's hc in three passes over the stream (`MLX_SERVE_DSV41_PF_HC_V2`).
+const hv2 = @import("prompt/hc_v2.zig");
+/// moe_tail.zig: a resident wide layer's MoE combine and hc expand in one launch (`MLX_SERVE_DSV41_MOE_TAIL`).
+const mtail = @import("prompt/moe_tail.zig");
+/// pf_route.zig: a prompt call's routed pairs sorted by a counting sort (`MLX_SERVE_DSV41_PF_MOE_EPI`).
+const pfroute = @import("prompt/pf_route.zig");
+/// idx_nax.zig: a wide span's indexer scores on the matrix units (`MLX_SERVE_DSV41_PF_IDX_NAX`).
+const idx_nax = @import("prompt/idx_nax.zig");
+/// fp4_gemm.zig: a prompt call's fp4 routed experts on the staged NAX gather (`MLX_SERVE_DSV41_PF_FP4_GEMM`).
+const fp4gemm = @import("prompt/fp4_gemm.zig");
+/// launch fusions, each behind its own default-off switch (`Dsv41Model.fuse`).
 /// Directional ablation (ablation.zig): every write to the residual stream loses the direction of the pass's state.
 const abl = @import("ablation.zig");
 const Shard = @import("../../sdk/weights/shard.zig").Shard;
+// Lossless prefill modules ported from David Tai (ddalcu/mlx-serve, commit 505081c6).
+const pf_opts = @import("prompt/prefill_opts.zig");
 const array_util = @import("../../mlx/array.zig");
 
 const A = mlx.mlx_array;
@@ -98,6 +118,9 @@ const HC_TG: usize = 1024;
 
 /// Rows one MoE call handles: a layer's expert banks stream once per call.
 const MOE_ROWS: usize = 8192;
+/// `MLX_SERVE_DSV41_PF_PASS_SIZE` (`passSettle`): one MoE call takes every row of a prompt pass, which the engine has
+/// already sized to the load's memory (`passRows`).
+const PASS_MOE_ROWS: usize = std.math.maxInt(u32);
 /// Window rows kept past the window, so a verify chunk can write its rows
 /// and still roll back to any prefix.
 const RING_SLACK: usize = 16;
@@ -321,10 +344,16 @@ pub const Lin = struct {
         if (self.ext) |*e| return sc.keep(try e.matmul(x, sc.s));
         if (self.s.ctx == null) return sc.matmul(x, try sc.t2(self.w));
         // Not f32: MLX runs f32 GEMMs on the matrix units as TF32.
-        if (mlx.mlx_array_dtype(x) != .float32 and mlx.mlx_array_size(x) / @as(usize, @intCast(dim(x, -1))) >= DENSE_ROWS)
+        if (mlx.mlx_array_dtype(x) != .float32 and self.denseAt(mlx.mlx_array_size(x) / @as(usize, @intCast(dim(x, -1)))))
             return sc.matmul(x, try sc.t2(try self.dense(sc, mlx.mlx_array_dtype(x))));
         var o = mlx.mlx_array_new();
         return sc.res(mlx.mlx_quantized_matmul(&o, x, self.w, self.s, self.b, true, mlx.mlx_optional_int.some(@intCast(self.qp.group_size)), mlx.mlx_optional_int.some(@intCast(self.qp.bits)), self.qp.mode.cstr(), sc.s), &o);
+    }
+
+    /// Whether a call over `n` rows dequantizes the weight for the dense GEMM (`DENSE_ROWS`); `fuse.mxfp8Qmm` keeps
+    /// an mxfp8 weight on MLX's quantized matmul.
+    pub fn denseAt(self: *const Lin, n: usize) bool {
+        return n >= DENSE_ROWS and !pf_opts.mxfp8Qmm(self.qp.mode);
     }
 
     /// The weight dequantized to `dt` (lossless for the packs' fp8 and affine codes in bf16).
@@ -401,7 +430,9 @@ pub const Bank = struct {
 /// a command buffer for each bound array's size, and a whole bank forced a
 /// commit at every kernel.
 /// `ext`: banks (w1, w3, w2) an outside quant plugin loaded and runs (the DSpark stages'); the MLX banks are then unset.
-pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null };
+/// `scale`: an NVFP4 bank's ModelOpt per-expert globals (`expertScales`), each `[E]` bf16: the gate's on the gate
+/// output before the SiLU, the up's on the up output before the clamp, the down's on the routing weight.
+pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null, scale: [3]?A = .{ null, null, null } };
 pub const Layer = struct {
     attn_norm: A,
     ffn_norm: A,
@@ -465,10 +496,16 @@ pub const Dsv41Model = struct {
     vocab: usize,
     n_mtp: usize = 0,
     ds_block: usize = 0,
+    /// `dsparkDraft` collects it.
+    /// queued draft keeps it: it belongs to a draft already collected).
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
     moe_rows: usize = MOE_ROWS,
+    /// `MLX_SERVE_DSV41_PF_PASS_SIZE` serves this load (`passSettle`): the MoE takes a pass's rows in one call; with
+    /// every Engram table held (`pass_no_lead`) a prompt chunk runs as one pass, no lead (`extendCold`).
+    pass_plan: bool = false,
+    pass_no_lead: bool = false,
     /// CED: the decoder's first layer (`cedSplit`), the fewest rows a replaying chunk skips, and how much has
     /// replayed.
     ced_split: ?usize = null,
@@ -1298,6 +1335,59 @@ fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
 }
 
 fn loadExperts(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize, n_experts: usize, inter: usize) !Experts {
+    var e = try loadBanks(m, w, pfx, li, n_experts, inter);
+    e.scale = try expertScales(m, w, pfx, li, &e);
+    return e;
+}
+
+const scale_names = [3][]const u8{ ".{d}.ffn.experts.gate_proj.expert_scale", ".{d}.ffn.experts.up_proj.expert_scale", ".{d}.ffn.experts.expert_scale" };
+
+/// ModelOpt's per-expert globals of an NVFP4 bank (`scripts/dsv41_nvfp4_pack.py --experts-nvfp4`): gate, up and down,
+/// each `[E]` bf16, finite and positive (`modelopt_pack.globalScale`'s rule). All three or none (the swiglu clamp keeps
+/// the up scale apart from the down's), on an MLX NVFP4 bank, neither streamed nor tensor-split; refused by name else.
+fn expertScales(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize, e: *const Experts) ![3]?A {
+    var out: [3]?A = .{ null, null, null };
+    var n: usize = 0;
+    inline for (scale_names, 0..) |nm, i| if (getOpt(w, pfx ++ nm, .{li})) |a| {
+        out[i] = a;
+        n += 1;
+    };
+    if (n == 0) return out;
+    var buf: NameBuf = undefined;
+    const name = std.fmt.bufPrint(&buf, pfx ++ ".{d}.ffn.experts", .{li}) catch return error.NameTooLong;
+    if (n != 3) {
+        log.err("deepseek_v41: {s} has {d} of ModelOpt's three per-expert scales (gate_proj, up_proj, down on the route)\n", .{ name, n });
+        return error.Dsv41ExpertScales;
+    }
+    if (e.ext != null or e.gate.qp.mode != .nvfp4 or e.down.qp.mode != .nvfp4) {
+        log.err("deepseek_v41: {s} carries per-expert scales beside banks that are not MLX nvfp4\n", .{name});
+        return error.Dsv41ExpertScales;
+    }
+    if (m.tp != null) {
+        log.err("deepseek_v41: {s}: per-expert scales under a tensor split are not served\n", .{name});
+        return error.Dsv41ExpertScales;
+    }
+    const experts = dim(e.gate.w, 0);
+    for (out, 0..) |a, i| {
+        const v = a.?;
+        if (mlx.getShape(v).len != 1 or dim(v, 0) != experts or mlx.mlx_array_dtype(v) != .bfloat16) {
+            log.err("deepseek_v41: {s}{s} is not [{d}] bf16\n", .{ name, scale_names[i][".{d}.ffn.experts".len..], experts });
+            return error.Dsv41ExpertScales;
+        }
+        var f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_astype(&f, v, .float32, m.s));
+        try mlx.check(mlx.mlx_array_eval(f));
+        const host = (mlx.mlx_array_data_float32(f) orelse return error.NoData)[0..experts];
+        for (host, 0..) |x, ex| if (!std.math.isFinite(x) or x <= 0) {
+            log.err("deepseek_v41: {s}{s}[{d}] = {d}: a global scale must be finite and positive\n", .{ name, scale_names[i][".{d}.ffn.experts".len..], ex, x });
+            return error.Dsv41ExpertScales;
+        };
+    }
+    return out;
+}
+
+fn loadBanks(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize, n_experts: usize, inter: usize) !Experts {
     const d = m.cfg.hidden_size;
     if (getOpt(w, pfx ++ ".{d}.ffn.experts.gate_proj.weight", .{li}) != null) return .{
         .gate = bankOf(try getLin(m, w, d, pfx ++ ".{d}.ffn.experts.gate_proj", .{li})),
@@ -1603,14 +1693,16 @@ pub const GatherAttn = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(pv);
         // MLX_SERVE_DSV41_FLASH_ATTN (flash_attn.zig): the flash kernel and its heads-region twin (a missed anchor
         // refuses the load by name).
-        const flash: ?mlx.mlx_fast_metal_kernel = if (fa.ps().mode == .on) try buildKernel("dsv41_attn_flash", &FLASH_INS, &.{"o"}, fa.source, dkern.attn.HEADER) else null;
+        // MLX_SERVE_DSV41_FLASH_TRIM / MLX_SERVE_DSV41_FLASH_PSUM: the same text under their defines (`fa.header`).
+        const fh = fa.header();
+        const flash: ?mlx.mlx_fast_metal_kernel = if (fa.ps().mode == .on) try buildKernel(fa.kernelName(false), &FLASH_INS, &.{"o"}, fa.source, fh) else null;
         errdefer if (flash) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
         };
         const flash_heads: ?mlx.mlx_fast_metal_kernel = if (fa.ps().mode == .on) blk: {
-            const t = try fa.regionTwin(std.heap.page_allocator, dkern.attn.HEADER);
+            const t = try fa.regionTwin(std.heap.page_allocator, std.mem.span(fh));
             defer std.heap.page_allocator.free(t);
-            break :blk try buildKernel("dsv41_attn_flash_heads", &(FLASH_INS ++ [_][*:0]const u8{ "dep", "soff", "o_dst", "dep2" }), &.{"carrier"}, t.ptr, dkern.attn.HEADER);
+            break :blk try buildKernel(fa.kernelName(true), &(FLASH_INS ++ [_][*:0]const u8{ "dep", "soff", "o_dst", "dep2" }), &.{"carrier"}, t.ptr, fh);
         } else null;
         errdefer if (flash_heads) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -1678,6 +1770,10 @@ pub const HC_MIX_SOURCE = kernelSource("plugins/deepseek_v41/kernels/hc_mix.meta
 /// `HC_MIX_SOURCE`'s tile: rows a threadgroup, and the mixes a threadgroup
 /// (the largest of these that divides the mix count).
 const hc_mix_rows = 4;
+// The pfkern switches' one-time engagement lines (first use a process; no per-call output).
+var ced_lazy_logged: std.atomic.Value(bool) = .init(false);
+var hc_expand_norm_logged: std.atomic.Value(bool) = .init(false);
+var woa_join_logged: std.atomic.Value(bool) = .init(false);
 const hc_mix_cols = [_]usize{ 6, 4, 3, 2, 1 };
 
 /// One hyper-connection stage as two kernels. The staggered collapse reads the PREVIOUS mix (`cpre`), so in
@@ -2151,9 +2247,90 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // The ring twins compiled now, not in a prompt's first wide layer (FLASH_ATTN on: the flash kernel and its heads
     // twin in their place).
     if (m.attn_gather != null) try warmRing(m);
+    try warmGateGemmBf16(m);
+    pf_opts.setResident(!opts.streamed_experts);
+    passSettle(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, DSpark {d} stages{s}{s}\n", .{ n_layers, m.engrams.len, n_stages, if (opts.quant != null) ", weights on " else "", if (opts.quant) |q| q.name() else "" });
     if (m.dec.moe_fp4 != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
+    if (m.layers.len > 0) {
+        const ex = &m.layers[0].experts;
+        const b = ex.gu orelse ex.gate;
+        if (b.w.ctx != null) log.info("deepseek_v41: routed experts {t} bits={d} group={d}, per-expert scales gate={} up={} down={}\n", .{ b.qp.mode, b.qp.bits, b.qp.group_size, ex.scale[0] != null, ex.scale[1] != null, ex.scale[2] != null });
+    }
     return m;
+}
+
+/// `MLX_SERVE_DSV41_PF_PASS_SIZE`, at load once the Engram tables are held or not (`holdEngram`). On a resident bank
+/// with no layer pair or tensor split, one MoE call takes every row of a prompt pass (`PASS_MOE_ROWS`; the engine sizes
+/// the passes, `passRows`); with every Engram table held, no drive read is left for a lead to hide, so a chunk runs as
+/// one pass (`extendCold`). One line names the choice.
+fn passSettle(m: *Dsv41Model) void {
+    if (!pf_opts.reorder()) return;
+    const why: ?[]const u8 = if (m.streamed_experts) "a streamed bank" else if (m.pair != null) "a layer pair" else if (m.tp != null) "a tensor split" else null;
+    if (why) |w| return log.info("deepseek_v41: MLX_SERVE_DSV41_PF_PASS_SIZE off: {s}\n", .{w});
+    m.pass_plan = true;
+    m.moe_rows = PASS_MOE_ROWS;
+    const held = m.engrams.len == 0;
+    m.pass_no_lead = held;
+    log.info("deepseek_v41: MLX_SERVE_DSV41_PF_PASS_SIZE: one MoE call a prompt pass, {s}\n", .{if (held) "no lead pass (every Engram table held)" else "the lead pass kept (Engram rows read from the drive)"});
+}
+
+/// The narrowest pinned pass the plan cuts near-equal (`ModelConfig.passPrefillChunk`): the old cap. Under it the
+/// engine's cut stands, its 512-row tail merge included.
+pub const PASS_MIN_ROWS: usize = MOE_ROWS;
+
+/// The engine's prompt chunk for `rows` prompt rows under `MLX_SERVE_DSV41_PF_PASS_SIZE`, no wider than `max` (the
+/// load's widest pass, `ModelConfig.dsv41_pass_rows`): the fewest passes that fit, `ceil(rows / max)`, cut near-equal,
+/// never full passes and a short tail. The cut is whole spans (`SPAN`) where that keeps the count and leaves the last
+/// pass at least half a pass; else the exact quotient. `rows` 0: `max`. Depends only on `rows` and `max`.
+pub fn passRows(rows: usize, max: usize) usize {
+    const w = @max(max, 1);
+    if (rows == 0) return w;
+    if (rows <= w) return rows;
+    const n = (rows + w - 1) / w;
+    const even = (rows + n - 1) / n;
+    const spans = (even + SPAN - 1) / SPAN * SPAN;
+    if (spans <= w and (n - 1) * spans < rows and rows - (n - 1) * spans >= spans / 2) return spans;
+    return even;
+}
+
+/// The widest prompt pass whose largest per-pass tensor (the query heads, `[rows, heads, head_dim]`; `wo_a`'s
+/// `[rows, groups, o_lora_in]` is as wide) keeps its element count under 2^31, whole spans: past it a 32-bit index wraps.
+pub fn passRowsLimit(config: anytype) u64 {
+    const per_row: u64 = @max(@as(u64, config.num_attention_heads) * config.head_dim, 1);
+    return ((@as(u64, 1) << 31) - 1) / per_row / SPAN * SPAN;
+}
+
+/// `MLX_SERVE_DSV41_PF_PASS_CEIL`'s cap on a memory-sized prompt pass's working set (its `prefillBytes` bill): past
+/// it fresh allocations miss the pass's reserve and prefill slows. Measured A B B A on an M5 Ultra 512 GiB at 1M prompt
+/// rows (the bill of its 39,680-row pass); the numbers are in the PF_PASS_CEIL section of the pull request adding it.
+pub const PASS_KNEE_BYTES: u64 = 21_729 << 20;
+
+/// `PASS_KNEE_BYTES` under `MLX_SERVE_DSV41_PF_PASS_CEIL` (default on); 0 (no cap, the memory-sized width) at `=0`.
+pub fn passKneeBytes() u64 {
+    return if (pf_opts.reorder()) PASS_KNEE_BYTES else 0;
+}
+
+/// Whether `MLX_SERVE_DSV41_PF_PASS_SIZE` serves a load, for its prompt bill (`prefillBytes`): `passSettle`'s
+/// conditions as the engine's `ModelConfig` sees them (a resident bank, no layer pair, span or shard), or the plugin's
+/// own `Config` (a resident bank), so the two bills stay one.
+pub fn passPlanned(config: anytype) bool {
+    const T = @TypeOf(config.*);
+    if (comptime !@hasField(T, "dsv41_pass_rows")) {
+        if (comptime !@hasField(T, "dsv41_streamed")) return false;
+        return pf_opts.reorder() and !config.dsv41_streamed;
+    }
+    if (config.dsv41_pass_rows > 0) return true;
+    if (!pf_opts.reorder() or !config.isDsv41()) return false;
+    if (config.dist_dsv41 != null or config.dist_span != null or config.dist_shard != null) return false;
+    return if (config.plugin) |b| !b.parsed.caps.streamed_weights else true;
+}
+
+/// Whether `bytes` of Engram fit beside what the box holds now outside the file cache: the weights are in, and the
+/// pack's file pages a load leaves behind are reclaimable, not in use. The tables are host pages: RAM bounds them
+/// here, while the GPU working set bounds the bill they joined (`residentDiskBytes`).
+fn engramRoom(bytes: u64) bool {
+    return engram.residentFits(system.getNonFileMemBytes(), bytes, system.getTotalMemBytes(), 0);
 }
 
 /// the gemv twin's served launches (gemv_twin.zig `served`) for the indexer's plain
@@ -2238,9 +2415,21 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     const attn = proj + span * config.num_attention_heads * (window + topk) * 6 +
         if (nax) 0 else span * topk * hd * 4 * 2 + span * config.num_attention_heads * ((window + topk) * 2 + hd * 4 * 2);
     const idx_bytes = span * seq * 4 * 3;
-    // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16).
-    const moe_bytes = @min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
-    return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
+    // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16); under the pass plan
+    // (`passPlanned`) one call takes the chunk's every row.
+    const moe_rows: u64 = if (passPlanned(config)) c else @min(c, MOE_ROWS);
+    const moe_bytes = moe_rows * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
+    return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + idxPassBytes(config, c) + floor) * 5 / 4;
+}
+/// MLX_SERVE_DSV41_PF_IDX_PASS: an index layer's queries over the whole call (`wq_b`'s bf16 rows, the roped f32 queries
+/// and their fp4 round trip's f32 copy) and its bf16 head weights, held through the layer's span loop; 0 off or for a
+/// call no wider than a span.
+fn idxPassBytes(config: anytype, rows: u64) u64 {
+    const T = @TypeOf(config.*);
+    if (comptime !@hasField(T, "dsv4_index_n_heads") or !@hasField(T, "dsv4_index_head_dim")) return 0;
+    if (rows <= SPAN or !pf_opts.reorder()) return 0;
+    const ih: u64 = config.dsv4_index_n_heads;
+    return rows * ih * (@as(u64, config.dsv4_index_head_dim) * (2 + 4 + 4) + 2);
 }
 /// a streamed bank's wide call of `rows` rows holds its early shared expert's evaluation through the MoE
 /// stage (`wide_early.bytes`); 0 with no streamed bank or a call no wider than a span (the decode phase's bill: only wide
@@ -2509,6 +2698,13 @@ pub const Ring = struct {
         for (lo..hi, 0..) |p, k| idx[k] = @intCast(p % self.cap);
         return sc.take(self.buf, try sc.ints(idx[0 .. hi - lo], &.{ci(hi - lo)}), 0);
     }
+
+    /// `read(hi - len, hi)` where `hi` is a GPU int32 scalar (at least `len`): the same slots, the same take.
+    fn readAt(self: *const Ring, sc: *Scope, hi: A, len: usize) !A {
+        std.debug.assert(len <= self.cap);
+        const pos = try sc.add(try sc.sub(hi, try sc.i(@intCast(len))), try sc.arange(0, len));
+        return sc.take(self.buf, try sc.op2(mlx.mlx_remainder, pos, try sc.i(@intCast(self.cap))), 0);
+    }
 };
 
 pub const LState = struct {
@@ -2556,6 +2752,14 @@ pub const State = struct {
     snap_at: ?usize = null,
     snap_ids: []u32 = &.{},
     snap_vision_key: u64 = 0,
+    /// prompt/ced_lazy.zig: the decoder layers' window rings and the DSpark rows hold the last chunk's replay, unevaluated.
+    ced_lazy: bool = false,
+    /// `MLX_SERVE_DSV41_ENGRAM_KV_CACHE`: this state's id as the cache's owner (0: none yet).
+    /// `MLX_SERVE_DSV41_DRAFT_VOCAB`: the draft vocabulary with this request's prompt ids added (`draftPromptVocab`).
+    draft_extra: ?DraftExtra = null,
+    /// A sampled request's drafts score every id, as without `MLX_SERVE_DSV41_DRAFT_VOCAB` (`draftPromptVocab`): its
+    /// proposal q is then the whole row's, and a sampled round's drafts and tokens are the whole vocabulary's.
+    draft_whole: bool = false,
     /// True after a `Want.encode` chunk: encoder layers `[0..ced_split)` and compressed caches are up to date at `n`,
     /// while decoder layers `[ced_split..n_layers)` window rings, `ds` and `mh` are stale until a `cedTail` pass runs.
     decoder_stale: bool = false,
@@ -2567,6 +2771,7 @@ pub const State = struct {
     variant: ?abl.Variant = .none,
 
     pub fn deinit(self: *State) void {
+        if (self.draft_extra) |*x| x.deinit();
         abl.stateDisarm(self);
         if (self.snap) |*sn| sn.deinit(self.gpa);
         self.gpa.free(self.snap_ids);
@@ -2688,6 +2893,7 @@ pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: 
     const L = dim(x, 0);
     const H = dim(x, 1);
     const rd: usize = @intCast(m.cfg.dsv4_rope_head_dim);
+    if (pf_opts.exact() and rd % 2 == 0 and rd > 0) return ropeTailPairs(sc, m, x, periods, offset, L, H, rd);
     const n = L * H * rd;
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{1.0}, &[_]c_int{1}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -2708,6 +2914,38 @@ pub fn ropeTailOnly(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: 
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
+/// `MLX_SERVE_DSV41_PF_ROPE_PAIRS`: `ropeTailOnly` a thread a (row, pair) over the row's heads
+/// (kernels/rope_tail_pairs.metal): each pair's angle, cosine and sine once a row, the stock kernel's words.
+fn ropeTailPairs(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, L: usize, H: usize, rd: usize) !A {
+    _ = m;
+    const n = L * rd / 2;
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{1.0}, &[_]c_int{1}, 1, .float32));
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const dt = mlx.mlx_array_dtype(x);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(H), ci(rd) }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(n), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(@min(n, 256)), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", ci(rd)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HH", ci(H)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", dt));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, periods, offset, scal }, 4);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    if (rope_pairs_k == null) rope_pairs_k = try buildKernel("dsv41_rope_tail_pairs", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_pairs_source, "");
+    _ = rope_pairs_calls.fetchAdd(1, .monotonic);
+    if (!rope_pairs_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_ROPE_PAIRS") ++ " (rows {d}, heads {d})\n", .{ L, H });
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, rope_pairs_k.?, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+var rope_pairs_k: ?mlx.mlx_fast_metal_kernel = null;
+var rope_pairs_logged = std.atomic.Value(bool).init(false);
+/// Pair launches taken (tests read it).
+pub var rope_pairs_calls = std.atomic.Value(usize).init(0);
+
 pub fn ropeFor(m: *const Dsv41Model, li: usize) *const Rope {
     return if (m.ratio(li) > 0) &m.rope_yarn else &m.rope_plain;
 }
@@ -2745,10 +2983,11 @@ pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) 
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(mix / cols * tg), ci((L + hc_mix_rows - 1) / hc_mix_rows), 1));
+        const rows = hc_mix_rows;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(mix / cols * tg), ci((L + rows - 1) / rows), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(hc_mix_rows)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(rows)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", ci(cols)));
         const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w, hc.scale, hc.base, eps }, 5);
         defer _ = mlx.mlx_vector_array_free(iv);
@@ -2884,6 +3123,7 @@ pub fn hcStage(sc: *Scope, m: *const Dsv41Model, x: A, ex: ?Expand, cpre: A, hc:
 /// block pays for that rebuild in every mix, so it expands once.
 pub fn hcExpandPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const Split, cpre: A, hc: *const Hc, norm_w: A) !Staged {
     const s: Staged = if (dim(x, 0) <= region_rows) try hcStage(sc, m, x, .{ .y = y, .sp = sp }, cpre, hc, norm_w) else blk: {
+        if (try hcExpandNormFresh(sc, m, x, y, sp, cpre, hc, norm_w)) |f| break :blk f;
         const x1 = try hcExpand(sc, x, y, sp);
         const r = try hcPreNormWide(sc, m, x1, cpre, hc, norm_w);
         break :blk .{ .x1 = x1, .sp = r.sp, .h = r.h };
@@ -3047,10 +3287,11 @@ pub fn hcMixNormFused(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *cons
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt));
     if (w2 != null) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((mix / cols + 1) * tg), ci((L + hc_mix_rows - 1) / hc_mix_rows), 1));
+    const rows = hc_mix_rows;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((mix / cols + 1) * tg), ci((L + rows - 1) / rows), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(hc_mix_rows)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(rows)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", ci(cols)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", ci(nh)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H2", @intFromBool(w2 != null)));
@@ -3109,7 +3350,7 @@ pub fn hcExpandNormLaunch(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *con
 }
 /// The attention side's hc of a wide layer (`hcPreNormWide`; with `w2` also RA_FUSED's read-ahead norm, `.hp`):
 /// one launch (`hcMixNormFused`, unless hc_fuse.zig's kernels were refused at load).
-fn attnHcWide(sc: *Scope, m: *const Dsv41Model, x: A, pres: A, ly: *const Layer, w2: ?A) !struct { pa: Normed, hp: A } {
+pub fn attnHcWide(sc: *Scope, m: *const Dsv41Model, x: A, pres: A, ly: *const Layer, w2: ?A) !struct { pa: Normed, hp: A } {
     const eps = try hcEps(sc, m);
     if (hcf_k != null) {
         const r = try hcMixNormFused(sc, m, x, pres, &ly.hc_attn, ly.attn_norm, w2, eps);
@@ -3131,6 +3372,17 @@ fn hcExpandNormScratch(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const 
     const z = try hcMixWide(sc, m, x1, hc, eps);
     // The layer's tail may write in place over the region (`moeExpand`'s `into`), as the stock path's.
     return .{ .x1 = x1, .sp = try hcSplitWide(sc, m, z, eps), .h = f.h, .in_region = true };
+}
+
+/// hc_fuse.zig: `hcExpandPreNorm`'s expand and norm as one launch into a fresh stream, then the mixes over it and the
+/// split from them, the stock launches' words (`MLX_SERVE_DSV41_HC_EXPAND_NORM`); null where that is off or the fused
+/// kernels were refused at load.
+pub fn hcExpandNormFresh(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const Split, cpre: A, hc: *const Hc, norm_w: A) !?Staged {
+    if (hcf_k == null or !pf_opts.reorder()) return null;
+    if (!hc_expand_norm_logged.swap(true, .monotonic)) log.info(pf_opts.line("HC_EXPAND_NORM") ++ " (rows {d})\n", .{dim(x, 0)});
+    const eps = try hcEps(sc, m);
+    const f = try hcExpandNormLaunch(sc, m, x, y, sp, cpre, norm_w, eps, null, none);
+    return .{ .x1 = f.x1, .sp = try hcSplitWide(sc, m, try hcMixWide(sc, m, f.x1, hc, eps), eps), .h = f.h };
 }
 
 /// Collapse the hc copies `[L, hc, D]` with `pre` `[L, hc]`, in f32.
@@ -3231,27 +3483,69 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
         return if (m.tp != null) tpSum(sc, m, y[0]) else y[0];
     }
     const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
-    const f16_core = m.attn_f16 and (m.act == .bfloat16 or m.act == .float16) and dim(keys_w, 0) + K <= ATTN_SOFTMAX_MAX_COLS and mlx.streamIsGpu(sc.s);
-    const want_grouped: ?Grouped = if (pre != null) .{ .periods = ropeFor(m, li).inv, .p0 = p0 } else null;
-    const gathered = try attnGather(sc, m, ly.sink, q, pj.qt, keys_w, wp, comp_rows, topk, scale, want_grouped);
-    // The heads unroped (`qt` set): a core other than the gather reads the whole roped heads.
-    if (gathered == null and pj.qt.ctx != null) q = try ropeTail(sc, m, q, ropeFor(m, li).fwd, pos, 1.0);
-    const o = if (gathered) |g| blk: {
-        sh.grouped = want_grouped != null;
-        break :blk g;
-    } else if (f16_core)
-        try attnWide(sc, m, ly.sink, q, keys_w, wp, comp_rows, topk, scale, m.act)
-    else
-        try attnWideF32(sc, ly.sink, q, keys_w, try windowBand(sc, wp, L, window), comp_rows, topk, scale, m.act);
+    const core = try attnCore(m, sc.s, q, keys_w, comp_rows, K);
+    _ = core_calls[@intFromEnum(core)].fetchAdd(1, .monotonic);
+    // The flash kernel stores its heads grouped and inverse-roped only, so a call outside a wide layer takes them so too
+    // and skips attnOut's rope; a wide layer's run region only where the wide layer opened one.
+    const grouped = core == .flash or (core == .gather and pre != null);
+    const gr: ?Grouped = if (grouped) .{ .periods = ropeFor(m, li).inv, .p0 = p0, .region = pre != null } else null;
+    // The heads unroped (`qt` set): a core other than the gather and flash reads the whole roped heads.
+    if ((core == .f16 or core == .f32) and pj.qt.ctx != null) q = try ropeTail(sc, m, q, ropeFor(m, li).fwd, pos, 1.0);
+    const o = switch (core) {
+        .gather, .flash => try attnGatherRun(sc, m, core, ly.sink, q, pj.qt, keys_w, wp, comp_rows, topk, scale, gr),
+        .f16 => try attnWide(sc, m, ly.sink, q, keys_w, wp, comp_rows, topk, scale, m.act),
+        .f32 => try attnWideF32(sc, ly.sink, q, keys_w, try windowBand(sc, wp, L, window), comp_rows, topk, scale, m.act),
+    };
     if (m.trace) |t| {
         try t.put("sa_q_{d}", .{li}, q);
         try t.put("sa_kv_{d}", .{li}, keys_w);
         try t.put("sa_o_{d}", .{li}, o);
     }
 
-    if (pre != null) return o;
-    const y = try attnOut(sc, m, ly, ropeFor(m, li).inv, o, pos);
+    if (pre != null) {
+        sh.grouped = grouped;
+        return o;
+    }
+    const y = if (grouped) try ly.wo_b.apply(sc, try attnOutA(sc, m, ly, o, null)) else try attnOut(sc, m, ly, ropeFor(m, li).inv, o, pos);
     return if (m.tp != null) tpSum(sc, m, y) else y;
+}
+
+/// A prompt-attention call's core (`attnCore`).
+pub const Core = enum { gather, flash, f16, f32 };
+
+/// Each core's prompt-attention calls served in this process (the served-route tests' meter).
+pub var core_calls: [4]std.atomic.Value(usize) = @splat(.init(0));
+/// The route tests' planted control: the old fall-through, without the flash kernel (which served only a wide layer):
+/// the gather at picks in tiles of 64, else the f16 core wherever it fits.
+pub var core_plant = false;
+
+/// MLX_SERVE_DSV41_ATTN_F16 at load: the f16 core may serve without NAX unless =0; on NAX only when named on.
+pub fn attnF16At(raw: ?[*:0]const u8, nax: bool) bool {
+    return if (raw == null) !nax else env.onValue(raw);
+}
+
+/// The one owner of a prompt-attention call's core (every call past `attnDecode`), from its shape, dtypes, device and
+/// the load's switches alone, never from its caller. On NAX: the flash kernel where it is on and takes the call (64
+/// heads, window plus picks within 1,024), else the gather (picks in tiles of 64), else the f32 chain; the f16 core
+/// only where ATTN_F16 is named on. Without NAX: the f16 core where the call fits its 1,024-column softmax, else (or
+/// under ATTN_F16=0) the f32 chain. FLASH_ATTN=1 refuses by name a call the flash kernel cannot take.
+pub fn attnCore(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys_w: A, comp_rows: A, K: usize) error{FlashAttnShape}!Core {
+    const H = dim(q, 1);
+    const D = dim(q, 2);
+    const W = m.cfg.sliding_window;
+    const gpu = mlx.streamIsGpu(s);
+    const f16_ok = (m.act == .bfloat16 or m.act == .float16) and dim(keys_w, 0) + K <= ATTN_SOFTMAX_MAX_COLS and gpu;
+    const g = m.attn_gather orelse return if (m.attn_f16 and f16_ok) .f16 else .f32;
+    const og = m.cfg.dsv4_o_groups;
+    const bf = mlx.mlx_array_dtype(q) == .bfloat16 and mlx.mlx_array_dtype(keys_w) == .bfloat16 and (K == 0 or mlx.mlx_array_dtype(comp_rows) == .bfloat16);
+    const shape = gpu and bf and gatherShape(W, H, D, K) and og > 0 and H % og == 0;
+    if (core_plant) return if (shape and K % 64 == 0) .gather else if (f16_ok) .f16 else .f32;
+    // A trace records the plain heads, which the flash kernel does not store.
+    const flash = shape and g.flash != null and m.trace == null and D == 512 and m.cfg.dsv4_rope_head_dim == 64 and H % (16 * @as(usize, @intCast(fa.hgn))) == 0;
+    if (fa.ps().explicit and g.flash != null and !flash) return error.FlashAttnShape;
+    if (flash) return .flash;
+    if (shape and K % 64 == 0) return .gather;
+    return if (m.attn_f16 and f16_ok) .f16 else .f32;
 }
 
 /// The compressed rows the rows at [p0, p0 + L) attend and the indexer's picks among them (none at ratio 0): the
@@ -3261,7 +3555,7 @@ fn compressed(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, qr: A, p0
     if (ly.ratio == 0) return .{ none, none };
     const clen = (p0 + dim(x, 0)) / ly.ratio;
     if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) try compress(sc, m, st, li, cw, x, p0);
-    if (ly.idx) |*iw| sh.topk = if (clen == 0) none else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
+    if (ly.idx) |*iw| sh.topk = if (clen == 0) none else if (sh.idx_q.ctx != null) try indexerQ(sc, m, st, li, sh.idx_w, sh.idx_q, p0, sh) else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
     if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
     return .{ try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)), sh.topk };
 }
@@ -3276,9 +3570,13 @@ fn attentionHeads(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: u
     return attnDecode(sc, m, &m.layers[li], pj.q, ls.win, comp_rows, topk, p0, scale, ropeFor(m, li).inv);
 }
 
-/// The shapes `attnGather`'s kernels take: `H` heads of `D`, a window of `W` and `K` compressed picks.
+/// The shapes `attnGather` takes: `H` heads of `D`, a window of `W` and `K` compressed picks; the flash kernel any `K`.
+fn gatherShape(W: usize, H: usize, D: usize, K: usize) bool {
+    return H == 64 and D % 128 == 0 and W % 64 == 0 and W + K <= 32 * 32;
+}
+/// `gatherShape` for the gather's own launches (qk, sm, pv), which take `K` in tiles of 64.
 fn gatherServes(W: usize, H: usize, D: usize, K: usize) bool {
-    return H == 64 and D % 128 == 0 and W % 64 == 0 and K % 64 == 0 and W + K <= 32 * 32;
+    return gatherShape(W, H, D, K) and K % 64 == 0;
 }
 
 /// The compressed picks a span ending at position `end` reads where its layer's index source compresses at `ratio`
@@ -3298,25 +3596,34 @@ fn runGathers(c: *const Config, ratio: usize, start: usize, span: usize, run: us
 }
 
 /// `attnGather`'s heads as `attnOut`'s grouped projection reads them: inverse-roped with `periods` at `p0` on, laid out
-/// [o_groups, L, H / o_groups * D].
-pub const Grouped = struct { periods: A, p0: usize };
+/// [o_groups, L, H / o_groups * D]; `region`: a wide layer's call, which may take its run region or ring slot.
+pub const Grouped = struct { periods: A, p0: usize, region: bool = false };
 
-/// The wide core on the matrix units, null where it does not serve (no NAX, not bf16, another head geometry): each row's
+/// One line the first time a wide prompt span runs on the flash kernel (`MLX_SERVE_DSV41_FLASH_ATTN`).
+var flash_logged = std.atomic.Value(bool).init(false);
+
+/// `attnGatherRun` where `attnCore` picks the gather or the flash kernel, else null (the f16 core or the f32 chain).
+pub fn attnGather(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: usize, comp_rows: A, topk: A, scale: f32, grouped: ?Grouped) !?A {
+    const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
+    const core = try attnCore(m, sc.s, q, keys_w, comp_rows, K);
+    if (core != .gather and core != .flash) return null;
+    if (core == .flash and grouped == null) return error.FlashNeedsGrouped;
+    return try attnGatherRun(sc, m, core, sink, q, qt, keys_w, wp, comp_rows, topk, scale, grouped);
+}
+
+/// The wide core on the matrix units `core` (`attnCore`'s gather or flash pick, which this runs as given): each row's
 /// scores against its own window and selected rows, read in place, never gathered.
-/// The heads `[L, H, D]`, or with `grouped` already inverse-roped and grouped.
+/// The heads `[L, H, D]`, or with `grouped` (the flash kernel always) already inverse-roped and grouped.
 /// `qt` (q_tail.zig): the heads' roped last 64 channels, `q` the unroped heads.
-fn attnGather(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: usize, comp_rows: A, topk: A, scale: f32, grouped: ?Grouped) !?A {
-    const g = m.attn_gather orelse return null;
+pub fn attnGatherRun(sc: *Scope, m: *const Dsv41Model, core: Core, sink: A, q: A, qt: A, keys_w: A, wp: usize, comp_rows: A, topk: A, scale: f32, grouped: ?Grouped) !A {
+    const g = m.attn_gather orelse return error.GatherAbsent;
     const L = dim(q, 0);
     const H = dim(q, 1);
     const D = dim(q, 2);
     const W = m.cfg.sliding_window;
     const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
     const NK = W + K;
-    if (!gatherServes(W, H, D, K) or !mlx.streamIsGpu(sc.s)) return null;
-    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(keys_w) != .bfloat16 or (K > 0 and mlx.mlx_array_dtype(comp_rows) != .bfloat16)) return null;
     const og = m.cfg.dsv4_o_groups;
-    if (grouped != null and (og == 0 or H % og != 0)) return null;
     const p0: usize = if (grouped) |gr| gr.p0 else 0;
     const meta = try sc.ints(&.{ @intCast(wp), @intCast(W), @intCast(dim(keys_w, 0)), @intCast(K), @intCast(H), @intCast(D), @intCast(p0), @intCast(L), @intCast(og) }, &.{9});
     const picks = if (K > 0) try sc.astype(topk, .int32) else meta;
@@ -3343,18 +3650,21 @@ fn attnGather(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, qt: A, keys_w: A,
         }
     }.one;
     // MLX_SERVE_DSV41_FLASH_ATTN (flash_attn.zig): the span as one flash kernel (keys in blocks of 128, an online
-    // softmax; the scores and probabilities never leave a threadgroup), its heads into the run region where the run
-    // takes one (no S or P, so no ring order: every span's carrier gates the run's publish), else grouped.
-    const fa_shape = grouped != null and D == 512 and m.cfg.dsv4_rope_head_dim == 64 and H % (16 * @as(usize, @intCast(fa.hgn))) == 0;
-    // On, the ring holds no regions: a wide span the kernel cannot take is refused under an explicit =1, and on by
-    // default served by the gather's fresh launches below (never the ring).
-    if (fa.ps().explicit and g.flash != null and grouped != null and !fa_shape) return error.FlashAttnShape;
-    if (g.flash) |fk| if (fa_shape) {
+    // softmax; the scores and probabilities never leave a threadgroup), its heads into the run region where a wide
+    // layer's run takes one (no S or P, so no ring order: every span's carrier gates the run's publish), else grouped.
+    if (core == .flash) {
+        const fk = g.flash orelse return error.FlashAbsent;
+        const fg = grouped orelse return error.FlashNeedsGrouped;
+        if (!flash_logged.swap(true, .monotonic)) {
+            log.info(pf_opts.line("FLASH_ATTN") ++ ": a wide prompt span on the flash kernel\n", .{});
+            if (fa.ps().trim) log.info(pf_opts.line("FLASH_TRIM") ++ "\n", .{});
+            if (fa.ps().psum) log.info(pf_opts.line("FLASH_PSUM") ++ "\n", .{});
+        }
         const f_qt = if (qt.ctx != null) qt else q;
         const f_scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-        const f_ins = [_]A{ q, keys_w, comp, picks, meta, f_qt, sink, f_scal, grouped.?.periods };
+        const f_ins = [_]A{ q, keys_w, comp, picks, meta, f_qt, sink, f_scal, fg.periods };
         const f_osh = [_]c_int{ ci(og), ci(L), ci(H / og * D) };
-        if (g.flash_heads) |fkh| if (sat.headsTarget()) |r_hb| {
+        if (fg.region) if (g.flash_heads) |fkh| if (sat.headsTarget()) |r_hb| {
             const f_hoff = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ 0, r_hb.row }, &[_]c_int{2}, 1, .uint32));
             var f_c: [1]A = .{none};
             try flashLaunch(sc, fkh, &(f_ins ++ [_]A{ sat.noDep(), f_hoff, r_hb.region, r_hb.dep2 }), &.{.{ .shape = &.{1}, .dt = .uint32 }}, L, H, qt.ctx != null, m.act, &f_c);
@@ -3364,11 +3674,12 @@ fn attnGather(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, qt: A, keys_w: A,
         var f_o: [1]A = .{none};
         try flashLaunch(sc, fk, &f_ins, &.{.{ .shape = &f_osh, .dt = m.act }}, L, H, qt.ctx != null, m.act, &f_o);
         return f_o[0];
-    };
+    }
+    if (K % 64 != 0) return error.GatherPicks;
     // scratch_attn.zig: a wide span's scores and probabilities in the ring's slot j, each launch its stock text's
     // twin (qk writes s into S's slot, sm reads it and writes p into P's, pv reads p; each binds the one before's
     // carrier, and qk the carrier of the slot's last pv).
-    const ring_slot: ?u1 = if (grouped != null) sat.take(L, H, NK) else null;
+    const ring_slot: ?u1 = if (grouped) |gr| (if (gr.region) sat.take(L, H, NK) else null) else null;
     if (ring_slot) |j| {
         var r_carrier: [2]A = .{ none, none };
         const r_k = &g.ring;
@@ -3455,6 +3766,39 @@ pub fn flashLaunch(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, out
         x.* = try sc.res(mlx.mlx_vector_array_get(&o, ov, i), &o);
     }
 }
+/// MLX_SERVE_DSV41_PF_COMP_BF16 / MLX_SERVE_DSV41_PF_ROUTER_BF16 on at load: their gate_gemm bf16 instantiations
+/// compiled now, not on a first prompt (each a fresh Metal compile of MLX's NAX GEMM headers, about a second): one
+/// launch over 64 and one over 65 rows of zeros (both row alignments), at the first compressor's and router's weights.
+fn warmGateGemmBf16(m: *Dsv41Model) !void {
+    const comp = pf_opts.reorder();
+    const router = pf_opts.exact();
+    if ((!comp and !router) or !device.naxAvailable() or !mlx.streamIsGpu(m.s)) return;
+    var sc = Scope.init(m.gpa, m.s);
+    defer sc.deinit();
+    var ys: [4]A = @splat(none);
+    var n: usize = 0;
+    const W = struct { w: A, sum: ggemm.Sum };
+    var ws: [2]?W = .{ null, null };
+    if (comp) for (m.layers[0..m.n_layers]) |*ly| if (ly.ratio > 1) if (ly.comp) |*cw| if (cw.wgate == null and cw.wkv.ext == null and cw.wkv.s.ctx == null and cw.wkv.w.ctx != null) {
+        ws[0] = .{ .w = cw.wkv.w, .sum = .blocked };
+        break;
+    };
+    if (router) for (m.layers[0..m.n_layers]) |*ly| if (ly.gate_w.ctx != null) {
+        ws[1] = .{ .w = ly.gate_w, .sum = .single };
+        break;
+    };
+    for (ws) |o| if (o) |wv| for ([_]c_int{ 64, 65 }) |rows| {
+        const x = try sc.zeros(&.{ rows, ci(dim(wv.w, 1)) }, .bfloat16);
+        if (try ggemm.bf16F32(sc.s, x, wv.w, true, wv.sum)) |y| {
+            ys[n] = try sc.keep(y);
+            n += 1;
+        }
+    };
+    if (n == 0) return;
+    try evalAll(ys[0..n]);
+    log.info("deepseek_v41: gate_gemm's bf16 launches (PF_COMP_BF16 {}, PF_ROUTER_BF16 {}) compiled at load\n", .{ comp, router });
+}
+
 /// scratch_attn.zig: each ring twin compiled at load by one launch over a one-row span of zeros (both qk
 /// twins: Q_TAIL's and the plain one), evaluated; the regions it made then let go.
 fn warmRing(m: *Dsv41Model) !void {
@@ -3474,7 +3818,7 @@ fn warmRing(m: *Dsv41Model) !void {
     const sink = try sc.zeros(&.{ 1, ci(H), 1 }, .float32);
     const periods = try sc.ones(&.{ci(c.dsv4_rope_head_dim / 2)}, .float32);
     var heads: [2]A = undefined;
-    for (&heads, 0..) |*h, i| h.* = (try attnGather(&sc, m, sink, q, if (i == 0) qt else none, kw, W - 1, none, none, 1.0, .{ .periods = periods, .p0 = 0 })) orelse return;
+    for (&heads, 0..) |*h, i| h.* = (try attnGather(&sc, m, sink, q, if (i == 0) qt else none, kw, W - 1, none, none, 1.0, .{ .periods = periods, .p0 = 0, .region = true })) orelse return;
     try evalAll(&heads);
     // MLX_SERVE_DSV41_FLASH_ATTN on: the flash kernel's heads-region twin compiled at load too, by the same spans into a
     // one-row run region (the served layers' full runs launch it; a first prompt compiles nothing).
@@ -3483,10 +3827,15 @@ fn warmRing(m: *Dsv41Model) !void {
         defer sat.headsLayerEnd();
         sat.headsSpan(true, true, 0);
         var carriers: [2]A = undefined;
-        for (&carriers, 0..) |*h, i| h.* = (try attnGather(&sc, m, sink, q, if (i == 0) qt else none, kw, W - 1, none, none, 1.0, .{ .periods = periods, .p0 = 0 })) orelse return;
+        for (&carriers, 0..) |*h, i| h.* = (try attnGather(&sc, m, sink, q, if (i == 0) qt else none, kw, W - 1, none, none, 1.0, .{ .periods = periods, .p0 = 0, .region = true })) orelse return;
         try evalAll(&carriers);
-        log.info("deepseek_v41: the flash kernel (MLX_SERVE_DSV41_FLASH_ATTN) and its heads-region twin compiled at load, both query-tail texts\n", .{});
-    } else if (fa.ps().mode == .on) log.info("deepseek_v41: the flash kernel (MLX_SERVE_DSV41_FLASH_ATTN) compiled at load, both query-tail texts; no heads regions\n", .{});
+        log.info("deepseek_v41: the flash kernel ({s}) and its heads-region twin compiled at load, both query-tail texts\n", .{flashName()});
+    } else if (fa.ps().mode == .on) log.info("deepseek_v41: the flash kernel ({s}) compiled at load, both query-tail texts; no heads regions\n", .{flashName()});
+}
+
+/// The flash kernel's switch as the log names it.
+fn flashName() []const u8 {
+    return if (fa.ps().trim and fa.ps().psum) "MLX_SERVE_DSV41_FLASH_TRIM + MLX_SERVE_DSV41_FLASH_PSUM" else if (fa.ps().trim) "MLX_SERVE_DSV41_FLASH_TRIM" else if (fa.ps().psum) "MLX_SERVE_DSV41_FLASH_PSUM" else "MLX_SERVE_DSV41_FLASH_ATTN";
 }
 
 /// `[L, wp + L]`: query i sees the window rows (wp + i - window, wp + i].
@@ -3499,7 +3848,7 @@ pub fn windowBand(sc: *Scope, wp: usize, L: usize, window: usize) !A {
 /// A span's scores, softmax and weighted rows as the f32 op chain: the window
 /// band `band` [L, Wk], then the selected compressed rows (`topk` < 0 = none);
 /// the per-head sink joins the softmax denominator only.
-fn attnWideF32(sc: *Scope, sink: A, q: A, keys_w: A, band: A, comp_rows: A, topk: A, scale: f32, out_dt: mlx.mlx_dtype) !A {
+pub fn attnWideF32(sc: *Scope, sink: A, q: A, keys_w: A, band: A, comp_rows: A, topk: A, scale: f32, out_dt: mlx.mlx_dtype) !A {
     const qf = try sc.astype(q, .float32);
     const kw = try sc.astype(keys_w, .float32);
     var logits = try sc.matmul(qf, try sc.t2(kw)); // [L, H, Wk]
@@ -3583,14 +3932,16 @@ pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool 
 /// The indexer's scores `[L, nb]` (`IDX_SCORE_SOURCE`): a decode block keeps the scalar kernel's bits,
 /// a wide block takes the multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
 pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
-    if (useIndexNax(m, sc.s, q, keys))
-        return indexScoresNax(sc, m, q, keys, weights, wscale, p0, ratio);
     const L = dim(q, 0);
     const nb = dim(keys, 0);
     const ih = dim(q, 1);
     const ihd = dim(q, 2);
-    if (L > region_rows and nb > 0 and ih % 8 == 0 and ih <= 128 and ihd % 8 == 0)
-        return indexScoresTiled(sc, m, q, keys, weights, wscale, p0, ratio);
+    const wide = L > region_rows and nb > 0 and ih % 8 == 0 and ih <= 128 and ihd % 8 == 0;
+    // `MLX_SERVE_DSV41_PF_IDX_NAX` (prompt/idx_nax.zig) first where it serves, then the matmul2d scorer, then idx_tile.
+    if (wide) if (try idx_nax.scores(sc, q, keys, weights, wscale, p0, ratio)) |v| return v;
+    if (useIndexNax(m, sc.s, q, keys))
+        return indexScoresNax(sc, m, q, keys, weights, wscale, p0, ratio);
+    if (wide) return indexScoresTiled(sc, m, q, keys, weights, wscale, p0, ratio);
     return indexScoresScalar(sc, m, q, keys, weights, wscale, p0, ratio);
 }
 
@@ -3801,14 +4152,108 @@ pub fn qkvRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
         const n = dim(y, -1);
         break :blk .{ try sc.slice(y, -1, 0, n - c.head_dim), try sc.slice(y, -1, n - c.head_dim, n) };
     } else .{ try ly.wq_a.apply(sc, x), try ly.wkv.apply(sc, x) };
-    const qr = try sc.rms(qa, ly.q_norm, c.rms_norm_eps);
+    const qr = (try rmsRows(sc, qa, ly.q_norm, c.rms_norm_eps)) orelse try sc.rms(qa, ly.q_norm, c.rms_norm_eps);
     const qb = try ly.wq_b.apply(sc, qr);
     return .{ .q = try sc.reshape(qb, &.{ ci(dim(x, 0)), -1, ci(c.head_dim) }), .kv = kv, .qr = qr };
 }
 
+/// `MLX_SERVE_DSV41_PF_RMS_ROWS`: MLX's rms of `x` [L, n] (kernels/rms_rows.metal: its single-row kernel, its sums
+/// and threadgroup) read where its rows lie, `x`'s row stride MLX's, so a slice of a wider projection is not copied
+/// first; the same words. Null where it declines (the switch off, decode widths, another dtype or rank, rows wider
+/// than MLX's single-row kernel takes).
+pub fn rmsRows(sc: *Scope, x: A, w: A, eps: f32) !?A {
+    if (!pf_opts.exact() or !mlx.streamIsGpu(sc.s)) return null;
+    const sh = mlx.getShape(x);
+    if (sh.len != 2 or sh[0] < 64 or sh[1] < 4 or sh[1] > 4096) return null;
+    const dt = mlx.mlx_array_dtype(x);
+    if (dt != mlx.mlx_array_dtype(w) or (dt != .bfloat16 and dt != .float16 and dt != .float32) or mlx.getShape(w).len != 1) return null;
+    const n: usize = @intCast(sh[1]);
+    const tg = ((n + 3) / 4 + 31) / 32 * 32;
+    if (rms_rows_k == null) {
+        const iv = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{ "x", "w", "eps" }, 3);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{"out"}, 1);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("dsv41_rms_rows", iv, ov, rms_rows_source, "", false, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        rms_rows_k = k;
+    }
+    const ev = try sc.keep(mlx.mlx_array_new_data(&[_]f32{eps}, &[_]c_int{1}, 1, .float32));
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1] }, 2, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(tg * @as(usize, @intCast(sh[0]))), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "AX", ci(n)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, w, ev }, 3);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, rms_rows_k.?, iv, cfg, sc.s));
+    _ = rms_rows_calls.fetchAdd(1, .monotonic);
+    if (!rms_rows_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_RMS_ROWS") ++ " (rows {d}, width {d})\n", .{ sh[0], n });
+    var o = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+pub const rms_rows_source = kernelSource("plugins/deepseek_v41/kernels/rms_rows.metal");
+var rms_rows_k: ?mlx.mlx_fast_metal_kernel = null;
+var rms_rows_logged = std.atomic.Value(bool).init(false);
+/// Strided rms launches taken (tests read it).
+pub var rms_rows_calls = std.atomic.Value(usize).init(0);
+
 /// `qkvRows`' rows at `pos` roped (the window row normed and fp8 round-tripped too).
 pub fn ropeProj(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, rows: Proj, pos: A) !Proj {
     return .{ .q = try ropeTail(sc, m, rows.q, periods, pos, 1.0), .kv = try kvRow(sc, m, ly, periods, rows.kv, pos), .qr = rows.qr };
+}
+
+/// `MLX_SERVE_DSV41_PF_KV_ROWS`: `kvRow` over a prompt's rows (more than `region_rows`) with one simdgroup a row
+/// (`kernels/kv_rows.metal`, the same words); built on first use.
+pub const KV_ROWS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/kv_rows.metal");
+pub const KV_ROWS_NSG = 8;
+var kv_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var kv_rows_logged = std.atomic.Value(bool).init(false);
+/// `kvRow`'s rows served by the kv_rows kernel (a test's proof the switch engaged).
+pub var kv_rows_calls = std.atomic.Value(usize).init(0);
+/// The kv_rows test's planted bug: each rope pair's halves swapped.
+pub var kv_rows_plant = false;
+
+fn kvRows(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, pos: A, eps: A) !?A {
+    const L = dim(kv, 0);
+    const D = dim(kv, 1);
+    const RD: usize = @intCast(m.cfg.dsv4_rope_head_dim);
+    if (L <= region_rows or D % 32 != 0 or D > 1024 or RD % 2 != 0 or RD > D or (D - RD) % 32 != 0 or !mlx.streamIsGpu(sc.s)) return null;
+    if (kv_rows_kernel == null) kv_rows_kernel = try buildKernel("dsv41_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROWS_SOURCE, FP8_HEADER);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, mlx.mlx_array_dtype(kv)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * KV_ROWS_NSG, ci((L + KV_ROWS_NSG - 1) / KV_ROWS_NSG), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * KV_ROWS_NSG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(D)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", ci(RD)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", KV_ROWS_NSG));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "QAT", !m.qat_off));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(kv)));
+    // The planted control: the rope's periods reversed, so each pair turns by another pair's angle.
+    const per = if (kv_rows_plant) try sc.keep(blk: {
+        var r = mlx.mlx_array_new();
+        const n = mlx.getShape(periods)[0];
+        var idx = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(idx);
+        try mlx.check(mlx.mlx_arange(&idx, @floatFromInt(n - 1), -1, -1, .int32, sc.s));
+        try mlx.check(mlx.mlx_take_axis(&r, periods, idx, 0, sc.s));
+        break :blk r;
+    }) else periods;
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ kv, ly.kv_norm, per, pos, eps }, 5);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kv_rows_kernel.?, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    const y = try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+    if (!kv_rows_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_KV_ROWS") ++ " (rows {d}, width {d})\n", .{ L, D });
+    _ = kv_rows_calls.fetchAdd(1, .monotonic);
+    return y;
 }
 
 /// The projected window row `kv` normed, roped and fp8 round-tripped.
@@ -3816,6 +4261,7 @@ pub fn kvRow(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, po
     const L = dim(kv, 0);
     const D = dim(kv, 1);
     const eps = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.rms_norm_eps}, &[_]c_int{1}, 1, .float32));
+    if (pf_opts.exact()) if (try kvRows(sc, m, ly, periods, kv, pos, eps)) |y| return y;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, mlx.mlx_array_dtype(kv)));
@@ -3849,17 +4295,23 @@ pub fn attnOutRoped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: A) !A {
 
 /// The grouped `wo_a` of heads already grouped and inverse-roped `[og, L, in]`: `[L, og * o_lora]` in `m.act`.
 pub fn attnOutA(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A) !A {
+    return sc.reshape(try attnOutAGroups(sc, m, ly, ob, dense_wo_a), &.{ ci(dim(ob, 1)), -1 });
+}
+
+/// `attnOutA` with each row's groups apart, `[L, og, o_lora]`: a view of the matmul's `[og, L, o_lora]`, so a wide
+/// layer's join of its spans copies it once (`MLX_SERVE_DSV41_WOA_JOIN`).
+pub fn attnOutAGroups(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A) !A {
     const L = dim(ob, 1);
     // An outside plugin's groups: its grouped linear reads `[L, og, in]`.
-    if (ly.wo_a.ext) |*e| return sc.astype(try sc.reshape(try sc.keep(try e.matmul(try sc.transpose(ob, &.{ 1, 0, 2 }), sc.s)), &.{ ci(L), -1 }), m.act);
-    const wd = dense_wo_a orelse if (ly.wo_a.s.ctx == null) ly.wo_a.w else if (L >= DENSE_ROWS) try ly.wo_a.dense(sc, mlx.mlx_array_dtype(ob)) else none;
+    if (ly.wo_a.ext) |*e| return sc.astype(try sc.keep(try e.matmul(try sc.transpose(ob, &.{ 1, 0, 2 }), sc.s)), m.act);
+    const wd = dense_wo_a orelse if (ly.wo_a.s.ctx == null) ly.wo_a.w else if (ly.wo_a.denseAt(L)) try ly.wo_a.dense(sc, mlx.mlx_array_dtype(ob)) else none;
     const oa = if (wd.ctx != null)
         try sc.matmul(ob, try sc.transpose(wd, &.{ 0, 2, 1 }))
     else blk: {
         var ro = mlx.mlx_array_new();
         break :blk try sc.res(mlx.mlx_quantized_matmul(&ro, ob, ly.wo_a.w, ly.wo_a.s, ly.wo_a.b, true, mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.group_size)), mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.bits)), ly.wo_a.qp.mode.cstr(), sc.s), &ro);
     };
-    return sc.astype(try sc.reshape(try sc.transpose(oa, &.{ 1, 0, 2 }), &.{ ci(L), -1 }), m.act);
+    return sc.astype(try sc.transpose(oa, &.{ 1, 0, 2 }), m.act);
 }
 
 /// `x` [L, K] f32 through the dense linear `l` in f32: decode rows read `l`
@@ -3890,13 +4342,58 @@ pub fn denseF32x(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
 /// from the latent before rope when this layer owns them, then ropes the
 /// latent at its group's first position and stores it fp4-simulated.
 pub fn compress(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, cw: *const Comp, x: A, p0: usize) !void {
-    // Pooling runs in f32, weights included (the reference promotes them).
-    const proj = if (m.layers[li].ratio == 1) try cw.wkv.apply(sc, x) else if (cw.wgate) |*g| blk: {
+    return compressFrom(sc, m, st, li, cw, try compProj(sc, m, li, cw, x), p0);
+}
+
+/// The compressor's projection of `x` (`compress`'s): pooling runs in f32, weights included (the reference promotes
+/// them).
+pub fn compProj(sc: *Scope, m: *Dsv41Model, li: usize, cw: *const Comp, x: A) !A {
+    return if (m.layers[li].ratio == 1) try cw.wkv.apply(sc, x) else if (cw.wgate) |*g| blk: {
         const xf = try sc.astype(x, .float32);
         break :blk try sc.concat(&.{ try cw.wkv.apply(sc, xf), try g.apply(sc, xf) }, -1);
     } else try denseF32x(sc, m, &cw.wkv, try sc.astype(x, .float32));
-    return compressFrom(sc, m, st, li, cw, proj, p0);
 }
+
+/// `MLX_SERVE_DSV41_PF_COMP_BF16`: a wide prompt layer's compressor projection (wkv and wgate, f32 out) over all of its
+/// rows `x` at once, each GEMM one launch with its MMA in bf16 (`gate_gemm.bf16F32`: x and the weights stored bf16, so
+/// each product is exact in its f32 accumulator as in the TF32 chain's; the sums reordered), not a TF32 GEMM a span;
+/// null where it declines (the switch off, ratio 1, a weight not dense bf16, x not bf16, no NAX). A resident pack's kv
+/// and gate rows are one fused weight (`poolLin`): one launch; an outside plugin's two apart: one each, joined.
+fn compProjBf16(sc: *Scope, m: *const Dsv41Model, li: usize, cw: *const Comp, x: A) !?A {
+    if (!pf_opts.reorder() or m.layers[li].ratio <= 1 or m.trace != null) return null;
+    const dense = struct {
+        fn bf16(l: *const Lin) bool {
+            return l.ext == null and l.s.ctx == null and mlx.mlx_array_dtype(l.w) == .bfloat16;
+        }
+    }.bf16;
+    const nax = device.naxAvailable();
+    const hd: usize = m.cfg.head_dim;
+    var kv = none;
+    var gt = none;
+    if (cw.wgate) |*g| {
+        if (!dense(&cw.wkv) or !dense(g)) return null;
+        kv = try sc.keep((try ggemm.bf16F32(sc.s, x, cw.wkv.w, nax, .blocked)) orelse return null);
+        gt = try sc.keep((try ggemm.bf16F32(sc.s, x, g.w, nax, .blocked)) orelse return null);
+    } else {
+        if (!dense(&cw.wkv) or dim(cw.wkv.w, 0) != 2 * hd) return null;
+        const y = try sc.keep((try ggemm.bf16F32(sc.s, x, cw.wkv.w, nax, .blocked)) orelse return null);
+        if (!comp_bf16_plant) {
+            kv = y;
+        } else {
+            kv = try sc.slice(y, -1, 0, hd);
+            gt = try sc.slice(y, -1, hd, 2 * hd);
+        }
+    }
+    if (!comp_bf16_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_COMP_BF16") ++ " (layer {d}, {d} rows)\n", .{ li, dim(x, 0) });
+    _ = comp_bf16_count.fetchAdd(1, .monotonic);
+    if (gt.ctx == null) return kv;
+    return try sc.concat(if (comp_bf16_plant) &.{ gt, kv } else &.{ kv, gt }, -1);
+}
+/// `MLX_SERVE_DSV41_PF_COMP_BF16`'s planted bug (its test): the gate's columns where the kv's go.
+pub var comp_bf16_plant = false;
+var comp_bf16_logged = std.atomic.Value(bool).init(false);
+/// `MLX_SERVE_DSV41_PF_COMP_BF16`'s layers served (the tests' engagement count).
+pub var comp_bf16_count = std.atomic.Value(usize).init(0);
 
 /// `compressFrom` on the fused pool step (`decode/idx_score.zig`); false (nothing moved) where it declines.
 fn compressFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, proj: A, p0: usize) !bool {
@@ -3973,6 +4470,111 @@ fn compressFrom(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, cw: *const Co
     const rot = try ropeQat(sc, m, latent, m.rope_yarn.fwd, try sc.i(ci(g0)), @floatFromInt(r), .fp4_e4m3, null);
     try ls.comp.?.append(rot, sc.s);
 }
+
+/// MLX_SERVE_DSV41_PF_COMP_PASS: `compressFrom` once over the whole pass's projection `proj` (`[L, 2 head_dim]`, or
+/// `[L, head_dim]` at ratio 1) for spans `sp`: every op but the index keys' linear works per element, group or row, so
+/// it gives the span-by-span calls' words over all rows at once; that linear runs on each span's own groups, as the
+/// span-by-span calls run it (MLX picks its kernel by row count).
+fn compressPass(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, cw: *const Comp, proj: A, sp: *const Spans) !void {
+    const c = &m.cfg;
+    const ly = &m.layers[li];
+    const ls = &st.layers[li];
+    const r: usize = ly.ratio;
+    const pend0: usize = if (ls.pend_kv.ctx != null) dim(ls.pend_kv, 0) else 0;
+    var latent = none;
+    if (r == 1) {
+        latent = try sc.rms(proj, cw.norm, c.rms_norm_eps);
+    } else {
+        const hd = c.head_dim;
+        var kv = try sc.slice(proj, -1, 0, hd);
+        var gate = try sc.slice(proj, -1, hd, 2 * hd);
+        if (ls.pend_kv.ctx != null) {
+            kv = try sc.concat(&.{ ls.pend_kv, kv }, 0);
+            gate = try sc.concat(&.{ ls.pend_gate, gate }, 0);
+        }
+        const total = dim(kv, 0);
+        const g = total / r;
+        const full = g * r;
+        const new_kv = if (full < total) sc.out(try sc.slice(kv, 0, full, total)) else none;
+        const new_gate = if (full < total) sc.out(try sc.slice(gate, 0, full, total)) else none;
+        if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+        if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+        ls.pend_kv = new_kv;
+        ls.pend_gate = new_gate;
+        if (g == 0) return;
+        const kg = try sc.reshape(try sc.slice(kv, 0, 0, full), &.{ ci(g), ci(r), ci(hd) });
+        const gg = try sc.reshape(try sc.slice(gate, 0, 0, full), &.{ ci(g), ci(r), ci(hd) });
+        const pooled = try sc.sum(try sc.mul(kg, try sc.softmax(gg, 1)), 1, false);
+        latent = try sc.rms(try sc.astype(pooled, m.act), cw.norm, c.rms_norm_eps);
+    }
+    const g0 = sp.p0 / r + @intFromBool(comp_pass_plant);
+    if (ly.idx) |*iw| if (iw.wk) |*wk| {
+        // span k's groups: those its rows complete, after the rows pending before it
+        const parts = try sc.a.alloc(A, sp.xs.len);
+        defer sc.a.free(parts);
+        var n: usize = 0;
+        for (0..sp.xs.len) |k| {
+            const lo, const hi = sp.bounds(k);
+            const a = (pend0 + lo) / r;
+            const b = (pend0 + hi) / r;
+            if (b > a) {
+                parts[n] = try rowLinear(sc, wk, try sc.slice(latent, 0, a, b));
+                n += 1;
+            }
+        }
+        if (n > 0) {
+            var k = try sc.rms(if (n == 1) parts[0] else try sc.concat(parts[0..n], 0), iw.k_norm, c.rms_norm_eps);
+            k = try ropeQat(sc, m, k, m.rope_yarn.fwd, try sc.i(ci(g0)), @floatFromInt(r), .fp4_ue8m0, null);
+            try ls.idx_k.?.append(k, sc.s);
+        }
+    };
+    const rot = try ropeQat(sc, m, latent, m.rope_yarn.fwd, try sc.i(ci(g0)), @floatFromInt(r), .fp4_e4m3, null);
+    try ls.comp.?.append(rot, sc.s);
+    _ = comp_pass_count.fetchAdd(1, .monotonic);
+    if (!comp_pass_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_COMP_PASS") ++ " (layer {d}, {d} rows)\n", .{ li, dim(proj, 0) });
+}
+var comp_pass_logged = std.atomic.Value(bool).init(false);
+/// `MLX_SERVE_DSV41_PF_COMP_PASS`'s layers served (its test's meter) and its planted bug (the groups' rope a row late).
+pub var comp_pass_count = std.atomic.Value(usize).init(0);
+pub var comp_pass_plant = false;
+
+/// MLX_SERVE_DSV41_PF_IDX_PASS: the indexer's head weights `x . l^T` over a whole pass on kernels/idx_wproj.metal
+/// (the model's 32 heads and 5,120 hidden compiled in), null where it does not serve (another shape or dtype, a
+/// quantized or outside linear, decode widths, no GPU or NAX).
+pub fn idxHeadWeights(sc: *Scope, l: *const Lin, x: A) !?A {
+    if (l.ext != null or l.s.ctx != null or !mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
+    if (mlx.mlx_array_dtype(l.w) != .bfloat16 or mlx.mlx_array_dtype(x) != .bfloat16) return null;
+    const ws = mlx.getShape(l.w);
+    const xs = mlx.getShape(x);
+    if (ws.len != 2 or ws[0] != idx_wproj_n or ws[1] != idx_wproj_k or xs.len != 2 or xs[1] != idx_wproj_k or xs[0] <= region_rows) return null;
+    if (idx_wproj_kernel == null) idx_wproj_kernel = try buildKernel("dsv41_idx_wproj", &.{ "x", "w" }, &.{"y"}, IDX_WPROJ_SOURCE, IDX_WPROJ_HEADER);
+    const L: usize = @intCast(xs[0]);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), idx_wproj_n }, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, ci((L + 15) / 16), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", .bfloat16));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, l.w }, 2);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, idx_wproj_kernel.?, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+pub const IDX_WPROJ_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_wproj.metal");
+pub const IDX_WPROJ_HEADER = @import("decode/attn.zig").HEADER;
+pub const idx_wproj_n: c_int = 32;
+pub const idx_wproj_k: c_int = 5120;
+var idx_wproj_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var idx_pass_logged = std.atomic.Value(bool).init(false);
+/// `MLX_SERVE_DSV41_PF_IDX_PASS`'s layers served (its test's meter) and its planted bug (the queries' rope a row late).
+pub var idx_pass_count = std.atomic.Value(usize).init(0);
+pub var idx_pass_plant = false;
+/// Its test's exact half: the queries over the pass, the head weights still MLX's GEMM per span.
+pub var idx_pass_mlx_w = false;
 
 /// The `k` largest scores of each row as int32 indices (ascending, ties to
 /// the lower index); `Scope.topk` off the GPU.
@@ -4102,10 +4704,29 @@ pub fn gatherMm(sc: *Scope, x: A, b: *const Bank, lhs: A, idx: A, sorted: bool) 
 }
 
 pub fn gateUp(sc: *Scope, e: *const Experts, x: A, lhs: A, idx: A, sorted: bool) ![2]A {
-    const gu = e.gu orelse return .{ try gatherMm(sc, x, &e.gate, lhs, idx, sorted), try gatherMm(sc, x, &e.up, lhs, idx, sorted) };
+    const gu = e.gu orelse return .{
+        try expertScaled(sc, try gatherMm(sc, x, &e.gate, lhs, idx, sorted), e.scale[0], idx),
+        try expertScaled(sc, try gatherMm(sc, x, &e.up, lhs, idx, sorted), e.scale[1], idx),
+    };
     const y = try gatherMm(sc, x, &gu, lhs, idx, sorted);
     const n = dim(y, -1) / 2;
-    return .{ try sc.slice(y, -1, 0, n), try sc.slice(y, -1, n, 2 * n) };
+    return .{ try expertScaled(sc, try sc.slice(y, -1, 0, n), e.scale[0], idx), try expertScaled(sc, try sc.slice(y, -1, n, 2 * n), e.scale[1], idx) };
+}
+
+/// `y` (a gather's rows for the experts `idx`, rounded to its dtype) times each row's expert scale, rounded again (the
+/// SDK block's `scaleExperts`); `y` itself without one.
+fn expertScaled(sc: *Scope, y: A, scale: ?A, idx: A) !A {
+    const v = scale orelse return y;
+    var s = try sc.take(v, idx, 0);
+    while (mlx.getShape(s).len < mlx.getShape(y).len) s = try sc.expand(s, -1);
+    return sc.mul(y, s);
+}
+
+/// Routing weights `wts` (f32) for the experts `idx` with the layer's down scales on them (f32), as the SDK block puts
+/// ModelOpt's down scale on the route; `wts` itself without them.
+fn routeScaled(sc: *Scope, ly: *const Layer, idx: A, wts: A) !A {
+    const v = ly.experts.scale[2] orelse return wts;
+    return sc.mul(wts, try sc.take(v, idx, 0));
 }
 
 pub const MOE_GU_INS = [_][*:0]const u8{ "x", "w", "scales", "biases", "sw", "sscales", "sbiases", "inds", "wts", "lim" };
@@ -4521,17 +5142,6 @@ fn slotWide(sc: *Scope, m: *const Dsv41Model, src: streamed.Routed, li: usize, x
     return sc.astype(try sc.add(try sc.sum(try sc.astype(rows_k, .float32), 1, false), try sc.astype(sh, .float32)), dt);
 }
 
-/// The fused gate/up bank's weighted products with clamped SwiGLU in one NAX kernel (`[n, 1, inter]`), or null
-/// where it does not serve (no fused bank, a limit that is not a whole number).
-fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
-    const gu = e.gu orelse return null;
-    const lim = m.cfg.dsv4_swiglu_limit;
-    if (gu.qp.mode != .affine or gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
-    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
-    const y = (try gather_nax.sortedGateUpFusedWeighted(x3, rows, gu.w, gu.s, gu.b, sidx, sigtab, w_sorted, @intFromFloat(lim), gu.qp.bits, gu.qp.group_size, false, true, sc.s)) orelse return null;
-    return try sc.keep(y);
-}
-
 /// A sorted gather of `b` for rows `idx` (one run per expert) on the NAX port where it serves the bank
 /// (affine 2..8-bit, bf16 rows), else MLX's; `row_map` reads `x`'s rows in place instead of a `take`.
 /// GGUF gate and up banks through one matrix-unit gather with the clipped SwiGLU and the routing weight fused:
@@ -4580,7 +5190,30 @@ pub fn flatKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, s
 /// The routed experts over `L` rows at once plus the shared expert `sh`, as `[L, d]` in `x`'s dtype:
 /// the n = L k pairs sorted by expert so each bank streams once, gate+up and down as sorted gathers
 /// (`sortedBank`), the SwiGLU x weight and the unsort + k-sum + shared add one kernel each.
-fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
+pub fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
+    const p = try moePrefillParts(sc, m, ly, x, idx, wts, sh);
+    const L = dim(x, 0);
+    const d = dim(x, 1);
+    return flatKernel(sc, if (p.tok) try moeCombineTok() else m.moe_combine_kernel, &.{ p.dn, p.inv, p.sh }, &.{ ci(L), ci(d) }, mlx.mlx_array_dtype(x), L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(dim(idx, 1)) } });
+}
+
+/// `moe_combine.metal` reading its down rows in pair order (`TOK`: `MoeParts.tok`), built on first use.
+var moe_combine_tok: ?mlx.mlx_fast_metal_kernel = null;
+pub fn moeCombineTok() !mlx.mlx_fast_metal_kernel {
+    if (moe_combine_tok) |k| return k;
+    const k = try buildKernel("dsv41_moe_combine_tok", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, "#define TOK 1\n");
+    moe_combine_tok = k;
+    return k;
+}
+
+/// What `moePrefill`'s combine reads: the down rows `[n, d]` in expert order, each pair's place in it `inv` `[n]`
+/// (pair `l * k + j` at row `inv[l * k + j]`) and the shared expert `sh` in `x`'s dtype.
+/// `tok` (`MLX_SERVE_DSV41_PF_DOWN_TOKORD`): `dn` is in pair order instead (pair `l * k + j` at row `l * k + j`), read
+/// in place; `inv` then goes unread.
+pub const MoeParts = struct { dn: A, inv: A, sh: A, tok: bool = false };
+
+/// `moePrefill` up to its combine.
+pub fn moePrefillParts(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !MoeParts {
     const L = dim(x, 0);
     const k = dim(idx, 1);
     const d = dim(x, 1);
@@ -4588,26 +5221,52 @@ fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, 
     const e = &ly.experts;
     const dt = mlx.mlx_array_dtype(x);
     const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(n)});
-    var oo = mlx.mlx_array_new();
-    const order = try sc.res(mlx.mlx_argsort_axis(&oo, flat, 0, sc.s), &oo);
-    var oi = mlx.mlx_array_new();
-    const inv = try sc.res(mlx.mlx_argsort_axis(&oi, order, 0, sc.s), &oi);
-    const rows = try sc.op2(mlx.mlx_floor_divide, order, try sc.u(@intCast(k)));
-    const sidx = try sc.take(flat, order, 0);
+    // The pack's expert count is the down bank's: every layout stacks its experts on axis 0 (a tensor rank holds half of
+    // every expert), and a caller that builds the banks alone leaves the router's `gate_w` unset.
+    const pack_on = pf_opts.exact() and e.down.w.ctx != null;
+    const fast = pack_on and pfroute.on();
+    const sp = (if (fast) try pfroute.packFast(sc, flat, try sc.reshape(wts, &.{ci(n)}), k, dim(e.down.w, 0), false) else null) orelse
+        (if (pack_on) try pfroute.pack(sc, flat, try sc.reshape(wts, &.{ci(n)}), k, dim(e.down.w, 0)) else null) orelse blk: {
+        var oo = mlx.mlx_array_new();
+        const order = try sc.res(mlx.mlx_argsort_axis(&oo, flat, 0, sc.s), &oo);
+        var oi = mlx.mlx_array_new();
+        break :blk pfroute.Sorted{
+            .inv = try sc.res(mlx.mlx_argsort_axis(&oi, order, 0, sc.s), &oi),
+            .rows = try sc.op2(mlx.mlx_floor_divide, order, try sc.u(@intCast(k))),
+            .sidx = try sc.take(flat, order, 0),
+            .w = try sc.take(try sc.reshape(wts, &.{ci(n)}), order, 0),
+        };
+    };
+    const inv = sp.inv;
+    const rows = sp.rows;
+    const sidx = sp.sidx;
     const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
-    const w_sorted = try sc.take(try sc.reshape(wts, &.{ci(n)}), order, 0);
-    const act = (try gateUpPaired(sc, m, e, x3, rows, sidx, w_sorted)) orelse blk: {
+    const w_sorted = sp.w;
+    // The paired gate/up (`mpair.act`, the one owner): the routing weight rides the paired kernel's epilogue.
+    const act = if (try mpair.act(sc, m, e, x3, rows, sidx, w_sorted)) |a| a else blk: {
         if (try ggufGateUp(sc, m, e, x3, rows, sidx, w_sorted)) |a| break :blk a;
-        const y = if (e.gu) |*gu| try sortedBank(sc, x3, rows, gu, sidx) else try sc.concat(&.{ try sortedBank(sc, x3, rows, &e.gate, sidx), try sortedBank(sc, x3, rows, &e.up, sidx) }, -1); // [n, 1, 2 inter]
+        var y = if (e.gu) |*gu| try sortedBank(sc, x3, rows, gu, sidx) else try sc.concat(&.{ try sortedBank(sc, x3, rows, &e.gate, sidx), try sortedBank(sc, x3, rows, &e.up, sidx) }, -1); // [n, 1, 2 inter]
         const inter = dim(y, -1) / 2;
+        if (e.scale[0] != null) y = try sc.concat(&.{ try expertScaled(sc, try sc.slice(y, -1, 0, inter), e.scale[0], sidx), try expertScaled(sc, try sc.slice(y, -1, inter, 2 * inter), e.scale[1], sidx) }, -1);
         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
         break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
     };
-    const dn = try sortedBank(sc, act, null, &e.down, sidx); // [n, 1, d]
-    return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(n), ci(d) }), inv, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
+    // MLX_SERVE_DSV41_PF_DOWN_TOKORD: the staged down writes each row to its pair's slot, so the combine reads in place.
+    if (fp4gemm.on() and pf_opts.exact()) if (try fp4gemm.downTok(sc, &e.down, act, sidx, rows, flat, k)) |tokdn| {
+        return .{ .dn = try sc.reshape(tokdn, &.{ ci(n), ci(d) }), .inv = inv, .sh = try sc.astype(sh, dt), .tok = true };
+    };
+    const dn = (if (fp4gemm.on()) try fp4gemm.down(sc, &e.down, act, sidx) else null) orelse try sortedBank(sc, act, null, &e.down, sidx); // [n, 1, d]
+    return .{ .dn = try sc.reshape(dn, &.{ ci(n), ci(d) }), .inv = inv, .sh = try sc.astype(sh, dt) };
 }
 
 pub const Routes = struct { idx: A, wts: A };
+/// `MLX_SERVE_DSV41_PF_ROUTER_BF16`'s sum at `rows` x `e` experts x `k`: only where today's chain runs MLX's regular
+/// kernel (`gate_gemm.router`, one running sum over K), the single sum: today's words. Where MLX splits K (fewer rows,
+/// the narrow calls) null: today's path (the single sum there is farther from float64 than MLX's split, the wide test's
+/// planted control).
+pub fn routerSum(rows: usize, e: usize, k: usize) ?ggemm.Sum {
+    if (ggemm.mlxRegular(@intCast(rows), @intCast(e), @intCast(k))) return .single;
+    return if (router_sum_plant) .single else null;
 
 /// sqrt-softplus scores; the bias picks the top-k, the unbiased scores
 /// (normalized, times the routed scale) weigh them.
@@ -4616,6 +5275,13 @@ pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
     if (L > region_rows) {
+        // MLX_SERVE_DSV41_PF_ROUTER_BF16: x and gate_w both bf16, the MMA in bf16 (exact products; `routerSum`).
+        if (pf_opts.exact()) if (routerSum(L, E, dim(x, 1))) |sum| if (try ggemm.bf16F32(sc.s, x, ly.gate_w, device.naxAvailable(), sum)) |y| {
+            if (!router_bf16_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_ROUTER_BF16") ++ " ({d} rows)\n", .{L});
+            _ = router_bf16_count.fetchAdd(1, .monotonic);
+            if (router_bf16_plant) return sc.mul(try sc.keep(y), try sc.f(-1));
+            return sc.keep(y);
+        };
         // the chain as one launch where MLX runs its regular NAX kernel (the same words).
         if (try ggemm.router(sc.s, x, ly.gate_w, device.naxAvailable())) |y| return sc.keep(y);
         const w = try sc.astype(ly.gate_w, .float32);
@@ -4648,6 +5314,13 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
     const K = ly.top_k;
     const bias = if (img.ctx != null and ly.gate_bias_vl != null) try sc.where(try sc.expand(img, -1), ly.gate_bias_vl.?, ly.gate_bias) else ly.gate_bias;
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    const norm = m.cfg.moe_route_norm and K > 1;
+    // MLX_SERVE_DSV41_PF_ROUTE_PACK: a prompt's top-6 on a simdgroup a row with `routeScaled`'s down scale
+    // (route.metal's words, then the same product).
+    if (pfroute.on()) if (try pfroute.routeRows(sc, logits, bias, scal, ly.experts.scale[2], K, norm, false)) |o| {
+        if (route_tap) |t| try t.ids.append(t.gpa, sc.out(o[0]));
+        return .{ .idx = o[0], .wts = o[1] };
+    };
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(K) }, 2, .uint32));
@@ -4656,7 +5329,7 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(tg), ci(L), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(K)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", m.cfg.moe_route_norm and K > 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", norm));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ logits, bias, scal }, 3);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -4664,8 +5337,15 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.route_kernel, iv, cfg, sc.s));
     var idx = mlx.mlx_array_new();
     var wts = mlx.mlx_array_new();
-    return .{ .idx = try sc.res(mlx.mlx_vector_array_get(&idx, ov, 0), &idx), .wts = try sc.res(mlx.mlx_vector_array_get(&wts, ov, 1), &wts) };
+    const r: Routes = .{ .idx = try sc.res(mlx.mlx_vector_array_get(&idx, ov, 0), &idx), .wts = try sc.res(mlx.mlx_vector_array_get(&wts, ov, 1), &wts) };
+    if (route_tap) |t| try t.ids.append(t.gpa, sc.out(r.idx));
+    return .{ .idx = r.idx, .wts = try routeScaled(sc, ly, r.idx, r.wts) };
 }
+
+/// A test's record of every route's expert ids `[L, k]` in call order (caller frees), so `prompt/wide_test.zig` can
+/// count the rows whose top-k a reordered sum flipped.
+pub const RouteTap = struct { gpa: std.mem.Allocator, ids: std.ArrayList(A) = .empty };
+pub var route_tap: ?*RouteTap = null;
 
 /// The routed sum `y` (f32) plus the shared expert.
 pub fn withShared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A) !A {
@@ -5570,6 +6250,12 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     // replay tail's spans when the chunk has one.
     const n_spans = (L + span - 1) / span;
     const tail = cedTail(m, st, L, want);
+    // ced_lazy.zig: the last chunk's replay, still unevaluated, is dropped where this call replays its own tail (a
+    // lead's rest does); any other call reads it.
+    if (st.ced_lazy) {
+        st.ced_lazy = false;
+        if (tail != null or want == .encode) try cedDrop(m, st);
+    }
     const n_tail = if (tail) |t| (t + span - 1) / span else 0;
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
     // (+ 4: `Spans.whole`'s two slots for the chunk's spans and two for the tail's)
@@ -5719,16 +6405,47 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = if (exact_head) try headRows(&sc, m, h) else try headLogits(&sc, m, h);
+    // A tensor rank's logits are its rows of the head gathered with every rank's, a rank without a head its stream.
+    const logits = try headLogits(&sc, m, h, want == .all and st.verify != null);
+    // ced_lazy.zig: a replay that another replaying chunk of the prompt follows is left to its first reader: the
+    // logits, the decoder layers' window rings and the DSpark rows stay unevaluated.
+    const lazy = tail != null and ced_lazy.on() and m.tp == null and m.streamed == null and ids == .host and
+        ced_lazy.defers(m.prompt, ids.host, p0, c.sliding_window, m.ced_min_skip, st.snap_at);
+    if (lazy and !ced_lazy_logged.swap(true, .monotonic)) log.info(pf_opts.line("CED_LAZY") ++ ": a prompt chunk's CED replay left to its first reader (chunk at {d})\n", .{p0});
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
-    try ev.append(gpa, logits);
-    for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
-    for (st.ds) |r| try ev.append(gpa, r.buf);
+    if (!lazy) try ev.append(gpa, logits);
+    for (st.layers, 0..) |*ls, li| if (lazy and li >= m.ced_split.?) try appendCaches(gpa, &ev, ls) else try appendLayerState(gpa, &ev, ls);
+    if (!lazy) for (st.ds) |r| try ev.append(gpa, r.buf);
+    st.ced_lazy = lazy;
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
     return sc.out(logits);
+}
+
+/// ced_lazy.zig: the last chunk's replay, never evaluated, dropped: the decoder layers' window rings and the DSpark
+/// stages' start again as zeros (the next replay writes every row a read reaches) and its main row goes.
+fn cedDrop(m: *const Dsv41Model, st: *State) !void {
+    for (st.layers[m.ced_split.?..]) |*ls| try freshRing(&ls.win, m.s);
+    for (st.ds) |*r| try freshRing(r, m.s);
+    if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
+    st.mh = none;
+    log.info("[dsv41] CED_LAZY: the replay before position {d} dropped: this chunk replays its own tail\n", .{st.n});
+}
+
+fn freshRing(r: *Ring, s: S) !void {
+    const fresh = try Ring.init(r.cap, r.width, mlx.mlx_array_dtype(r.buf), s);
+    r.deinit();
+    r.* = fresh;
+}
+
+/// `appendLayerState` without the window ring: what the encoder side writes into a decoder layer.
+fn appendCaches(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LState) !void {
+    if (ls.comp) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
+    if (ls.idx_k) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
+    if (ls.pend_kv.ctx != null) try ev.append(gpa, ls.pend_kv);
+    if (ls.pend_gate.ctx != null) try ev.append(gpa, ls.pend_gate);
 }
 
 fn monoUs() i64 {
@@ -5742,8 +6459,12 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     const n_spans = sp.xs.len;
     // Wide spans run a layer's row-wise stages over the whole chunk, attention's core per span.
     const wide = n_spans > 1 and sp.span > region_rows and m.trace == null;
+    // pass_async.zig: the pass's last wide layer is committed too.
+    const last_async = wide and m.streamed == null and m.pair == null and m.tp == null and pass_async.on(sp.L);
     // The kept projection outputs: a kept set no wide layer of this pass took is let go at its end.
     defer tkeep.drop();
+    defer hv2.drop();
+    defer if (wide) keep_wide.passEnd();
     for (lo..hi) |li| {
         // Calibration (`abl.StreamTap`): the stream entering the layer, and after the last layer the stream leaving it.
         if (m.stream_tap) |t| try t.record(m.s, li, sp.xs);
@@ -5772,7 +6493,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             try appendLayerState(gpa, &ev, &st.layers[li]);
             // a wide layer with a wide one after it is committed, not waited for: the next layer's start
             // (its graph, its read-ahead's first buffers) runs under this one's tail.
-            if (wide and li + 1 < hi) {
+            if (wide and (li + 1 < hi or last_async)) {
                 const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
@@ -6073,11 +6794,14 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     defer sat.layerEnd();
     const n_spans = sp.xs.len;
     const ly = &m.layers[li];
+    // Calibration (`abl.StreamTap`) records each wide layer's stream before its work.
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const parts = try gpa.alloc(A, n_spans);
     defer gpa.free(parts);
-    for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
+    if (!try engramPass(&sc, m, gpa, sp, li, parts)) {
+        for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
+    }
     // The last wide layer's whole stream and mix when every span still holds its rows of them (this layer writes no
     // Engram rows, and nothing replaced a span since): the same words, no copy.
     const whole = sp.whole.len == 2 and sp.whole[0].ctx != null and (for (parts, sp.xs) |p, sx| {
@@ -6101,7 +6825,10 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         hp = r.hp;
     }
     if (ra_own) if (m.streamed) |src| if (src.read_ahead_fn) |ra| try readAhead(&sc, m, ly, li, hp, sp.img, ra, src.ctx);
-    if (!fused) pa = (try attnHcWide(&sc, m, x, pres, ly, null)).pa;
+    // hc_v2.zig: the layer before's tail made this side for this stream, else one pass over it.
+    const v2 = !fused and hv2.serves(m) and m.ablation == null;
+    if (v2) pa = if (try hv2.take(&sc, li, x)) |r| r.n else (try hv2.attn(&sc, m, x, pres, &ly.hc_attn, ly.attn_norm)).n;
+    if (!fused and !v2) pa = (try attnHcWide(&sc, m, x, pres, ly, null)).pa;
     const pos = try sc.i(ci(sp.p0));
     // The heads unroped and their roped tail apart, where the gather reads them (a trace keeps the whole roped heads it
     // records).
@@ -6116,6 +6843,9 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
     // (`woaRun`); a run of one span is the span-by-span path.
     const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
+    // The span-by-span `wo_a` hands its rows' groups as views, joined once below (`attnOutAGroups`).
+    const woa_join = run == 1 and m.tp == null and pf_opts.exact();
+    if (woa_join and !woa_join_logged.swap(true, .monotonic)) log.info(pf_opts.line("WOA_JOIN") ++ " (layer {d}, spans {d})\n", .{ li, n_spans });
     const run_heads = try gpa.alloc(A, run);
     defer gpa.free(run_heads);
     var in_run: usize = 0;
@@ -6133,23 +6863,45 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // span kept alive by the spans' pending views, and each span's attention and indexer read their own causal prefix
     // (clen) of that one buffer: the same rows from the same compressor calls.
     const comp_first = ly.comp != null and sp.floor == null;
-    if (comp_first) for (0..n_spans) |k| {
+    // MLX_SERVE_DSV41_PF_COMP_BF16: the projection over every row first, each span's pooling on its rows of it.
+    const comp_all: ?A = if (comp_first) try compProjBf16(&sc, m, li, &ly.comp.?, pa.h) else null;
+    // MLX_SERVE_DSV41_PF_COMP_PASS: the spans' pooling in one pass of the same ops.
+    const comp_pass = comp_first and comp_all != null and pf_opts.exact();
+    if (comp_pass) try compressPass(&sc, m, st, li, &ly.comp.?, comp_all.?, sp);
+    if (comp_first and !comp_pass) for (0..n_spans) |k| {
         const lo, const hi = sp.bounds(k);
         var csc = Scope.init(gpa, m.s);
         defer csc.deinit();
-        try compress(&csc, m, st, li, &ly.comp.?, try csc.slice(pa.h, 0, lo, hi), sp.p0 + lo);
+        if (comp_all) |cpj|
+            try compressFrom(&csc, m, st, li, &ly.comp.?, try csc.slice(cpj, 0, lo, hi), sp.p0 + lo)
+        else
+            try compress(&csc, m, st, li, &ly.comp.?, try csc.slice(pa.h, 0, lo, hi), sp.p0 + lo);
     };
     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
     // the region: no join, no transpose (with an EXL3 `wo_a`).
     const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
     defer sat.headsLayerEnd();
     const src_ratio = if (m.ratio(li) == 0) 0 else m.ratio(m.latest(li, Dsv41Model.isIndexSource));
+    // MLX_SERVE_DSV41_PF_IDX_PASS: the indexer's queries and head weights over the pass, each span slicing its rows.
+    var idx_q = none;
+    var idx_w = none;
+    if (ly.idx) |*iw| if (ig_r > 0 and sp.floor == null and m.trace == null and pf_opts.reorder()) if (try idxHeadWeights(&sc, &iw.weights_proj, pa.h)) |w| {
+        const c = &m.cfg;
+        idx_w = w;
+        idx_q = try ropeQat(&sc, m, try sc.reshape(try iw.wq_b.apply(&sc, pj.qr), &.{ ci(sp.L), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }), m.rope_yarn.fwd, try sc.i(ci(sp.p0 + @intFromBool(idx_pass_plant))), 1.0, .fp4_ue8m0, .float32);
+        _ = idx_pass_count.fetchAdd(1, .monotonic);
+        if (!idx_pass_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_IDX_PASS") ++ " (layer {d}, {d} rows)\n", .{ li, sp.L });
+    };
     for (0..n_spans) |k| {
         const lo, const hi = sp.bounds(k);
         // A span's core intermediates are dropped once built, as in the per-span path.
         var ssc = Scope.init(gpa, m.s);
         defer ssc.deinit();
         var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first };
+        if (idx_q.ctx != null) {
+            sh.idx_q = try ssc.slice(idx_q, 0, lo, hi);
+            sh.idx_w = if (idx_pass_mlx_w) try rowLinear(&ssc, &ly.idx.?.weights_proj, try ssc.slice(pa.h, 0, lo, hi)) else try ssc.slice(idx_w, 0, lo, hi);
+        }
         var span_pj: Proj = .{ .q = try ssc.slice(pj.q, 0, lo, hi), .kv = try ssc.slice(pj.kv, 0, lo, hi), .qr = try ssc.slice(pj.qr, 0, lo, hi) };
         if (pj.qt.ctx != null) span_pj.qt = try ssc.slice(pj.qt, 0, lo, hi);
         // Whether this span's run takes a region (its `run` spans all of `sp.span` rows).
@@ -6183,8 +6935,9 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                 run_scope = null;
             }
         } else {
-            if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) woa_dense = try ly.wo_a.dense(&sc, m.act);
-            const oa = try attnOutA(&ssc, m, ly, o_k, if (woa_dense.ctx != null) woa_dense else null);
+            if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and ly.wo_a.denseAt(sp.L)) woa_dense = try ly.wo_a.dense(&sc, m.act);
+            const wd: ?A = if (woa_dense.ctx != null) woa_dense else null;
+            const oa = if (woa_join) try attnOutAGroups(&ssc, m, ly, o_k, wd) else try attnOutA(&ssc, m, ly, o_k, wd);
             // A tensor split sums each span's wo_b on the CPU stream while the GPU runs the next span's attention.
             heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, try ly.wo_b.apply(&ssc, oa)) else oa));
             n_heads += 1;
@@ -6202,12 +6955,17 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             ig_start = k + 1;
         }
     }
-    const y = try abl.ablate(&sc, m, if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(&sc, try sc.concat(heads[0..n_heads], 0)));
+    const joined = try sc.concat(heads[0..n_heads], 0);
+    const wo_in = if (woa_join) try sc.reshape(joined, &.{ ci(sp.L), -1 }) else joined;
+    const y = try abl.ablate(&sc, m, if (m.tp != null) joined else try ly.wo_b.apply(&sc, wo_in));
     // scratch_x1.zig: the streams after the attention into the prompt's x1 region (a streamed bank runs one MoE
     // group, so that group's output is the region's last reader's). Not under an ablation: the FFN's output is then
     // ablated against x1 after the call that would end the region's reads.
     const x1_scratch = m.streamed != null and sp.L >= scratch_rows and mlx.streamIsGpu(m.s) and m.ablation == null;
-    const pf = if (x1_scratch) try hcExpandPreNormScratch(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm) else try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    const pf: Staged = if (v2) blk: {
+        const r = try hv2.ffn(&sc, m, x, y, &pa.sp, &ly.hc_ffn, ly.ffn_norm);
+        break :blk .{ .x1 = none, .sp = r.n.sp, .h = r.n.h, .z = r.z };
+    } else if (x1_scratch) try hcExpandPreNormScratch(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm) else try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
     // A streamed bank reads each layer's experts once per call: one MoE over all of its rows.
     const group = if (m.streamed != null) n_spans else @max(1, m.moe_rows / sp.span);
     var k0: usize = 0;
@@ -6220,7 +6978,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         const hg = try gsc.slice(pf.h, 0, lo, hi);
         const img = try sp.imgSlice(&gsc, lo, hi);
         const sf: Split = .{ .pre = try gsc.slice(pf.sp.pre, 0, lo, hi), .post = try gsc.slice(pf.sp.post, 0, lo, hi), .comb = try gsc.slice(pf.sp.comb, 0, lo, hi) };
-        const x1g = try gsc.slice(pf.x1, 0, lo, hi);
+        const x1g = if (v2) none else try gsc.slice(pf.x1, 0, lo, hi);
         // Next-layer staging: the next wide layer's routes predicted from this layer's FFN rows, staged during this
         // layer's call (a prediction only: the reads, never the routes). The early commits: the prediction's ids kept
         // for the call's early commits.
@@ -6235,7 +6993,10 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         // the region. The call's last wide layer keeps the fresh buffer: its
         // streams are read after the call's last eval (the CED replay, the head, the next chunk).
         const into = pf.in_region and k0 == 0 and k1 == n_spans and next_wide and (m.n_mtp == 0 or m.dsparkTarget(li + 1) == null);
-        const xg = if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, try moe(&gsc, m, li, hg, img)), &sf);
+        // hc_v2.zig: x1 rebuilt from x and y, the new stream, and (one group, the next layer wide with this stream as
+        // its own) the next layer's attention side.
+        const v2t: ?hv2.Tail = if (v2) try v2Tail(&gsc, m, sp, li, x, y, &pa.sp, lo, hi, hg, img, &sf, next_wide and k0 == 0 and k1 == n_spans) else null;
+        const xg = if (v2t) |t| t.x2 else if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else if (try mtail.tail(&gsc, m, li, hg, img, x1g, &sf)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, try moe(&gsc, m, li, hg, img)), &sf);
         // scratch_x1.zig: the region's next writer waits for this, its last reader.
         if (x1_scratch and k1 == n_spans) try sx1.ps().x1.released(xg);
         for (k0..k1) |k| {
@@ -6248,6 +7009,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             const one = k0 == 0 and k1 == n_spans;
             hold(&sp.whole[0], if (one) xg else none);
             hold(&sp.whole[1], if (one) pf.sp.pre else none);
+            if (v2t) |t| if (t.next) |r| hv2.put(li + 1, sp.whole[0], r);
         }
         // The new streams (the call's tail kernel and its inputs' small ops) committed at the last group's end, before this group's and the layer's scopes are torn down: the GPU runs them during the
         // teardown and the layer's last eval (runLayers) finds them under way. The holds above have just freed the
@@ -6258,6 +7020,26 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // the teardown for the next wide layer of the pass: `wq_b`'s heads first, the attention norm's rows, the roped
     // tail.
     tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+}
+/// hc_v2.zig: rows `lo..hi`'s new stream from the layer's stream `x`, attention output `y`, attention split `sa`, the
+/// MoE over the normed rows `h` (its rows, image rows `img`) and FFN split `sf` (its rows); with `fold`, the next layer's
+/// attention side of it too, unless an Engram write changes that layer's stream first or the spans hold no whole
+/// stream. A trunk bank's MoE hands over its parts and the tail kernel combines them (moe_tail.zig's words, which it
+/// replaces); else the MoE's output rows.
+fn v2Tail(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, li: usize, x: A, y: A, sa: *const Split, lo: usize, hi: usize, h: A, img: A, sf: *const Split, fold: bool) !hv2.Tail {
+    const rs: Split = .{ .pre = none, .post = try sc.slice(sa.post, 0, lo, hi), .comb = try sc.slice(sa.comb, 0, lo, hi) };
+    const xr = try sc.slice(x, 0, lo, hi);
+    const yr = try sc.slice(y, 0, lo, hi);
+    const engram_next = for (m.engrams) |e| {
+        if (e.layer == li + 1) break true;
+    } else false;
+    const next: ?hv2.Next = if (fold and sp.whole.len == 2 and li + 1 < m.n_layers and !engram_next) .{ .hc = &m.layers[li + 1].hc_attn, .norm_w = m.layers[li + 1].attn_norm } else null;
+    const ly = &m.layers[li];
+    const y2: hv2.Moe = if (ly.experts.ext == null and mlx.mlx_array_dtype(h) == m.act) blk: {
+        const r = try route(sc, m, ly, h, img);
+        break :blk .{ .parts = try moePrefillParts(sc, m, ly, h, r.idx, r.wts, try shared(sc, m, ly, h)) };
+    } else .{ .rows = try moe(sc, m, li, h, img) };
+    return hv2.tail(sc, m, xr, yr, &rs, y2, sf, next);
 }
 /// A full run's `wo_a` over its region `x` (`[rows, og, in]`, published): the plugin's grouped linear reads that
 /// layout as it is (no join, no transpose), `[rows, og * o_lora]` in `m.act`, a new handle the caller frees.
@@ -6346,11 +7128,56 @@ fn cedCompress(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Sp
     const ly = &m.layers[li];
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
+    if (cedHcWhole(m, sp)) {
+        // `MLX_SERVE_DSV41_PF_CED_HC`: the hc pre-norm once over the pass's whole stream (a row's mixes and norm are
+        // its own words whatever rows share the launch); the compressor still a span at a time (its linear's kernel
+        // moves with M below `DENSE_ROWS`).
+        if (!ced_hc_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_CED_HC") ++ " (layer {d}, rows {d}, spans {d})\n", .{ li, sp.L, sp.xs.len });
+        _ = ced_hc_passes.fetchAdd(1, .monotonic);
+        const pa = try hcPreNormWide(&sc, m, sp.whole[0], sp.whole[1], &ly.hc_attn, ly.attn_norm);
+        const shift = ced_hc_plant.load(.monotonic);
+        // `MLX_SERVE_DSV41_PF_CED_COMP`: each span's projection as today (its kernel moves with M), then one
+        // `compressPass` over all of them: its rms, index keys a span's groups at a time and rope work per row.
+        if (pf_opts.exact() and shift == 0) {
+            const cw = &ly.comp.?;
+            const projs = try gpa.alloc(A, sp.xs.len);
+            defer gpa.free(projs);
+            for (0..sp.xs.len) |k| {
+                const lo, const hi = sp.bounds(k);
+                projs[k] = try compProj(&sc, m, li, cw, try sc.slice(pa.h, 0, lo, hi));
+            }
+            try compressPass(&sc, m, st, li, cw, try sc.concat(projs, 0), sp);
+            if (!ced_comp_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_CED_COMP") ++ " (layer {d}, rows {d}, spans {d})\n", .{ li, sp.L, sp.xs.len });
+            _ = ced_comp_passes.fetchAdd(1, .monotonic);
+            return;
+        }
+        for (0..sp.xs.len) |k| {
+            const lo, const hi = sp.bounds(k);
+            const a = @min(lo + shift, sp.L - (hi - lo));
+            try compress(&sc, m, st, li, &ly.comp.?, try sc.slice(pa.h, 0, a, a + hi - lo), sp.p0 + k * sp.span);
+        }
+        return;
+    }
     for (sp.xs, sp.pres, 0..) |x, pre, k| {
         const pa = try hcPreNormWide(&sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
         try compress(&sc, m, st, li, &ly.comp.?, pa.h, sp.p0 + k * sp.span);
     }
 }
+
+/// `cedCompress` takes the whole stream: the switch on, several spans whose one MoE group left the pass's stream and
+/// mix whole (`Spans.whole`), on the GPU.
+fn cedHcWhole(m: *const Dsv41Model, sp: *const Spans) bool {
+    if (!pf_opts.exact() or sp.xs.len < 2 or sp.whole.len != 2 or !mlx.streamIsGpu(m.s)) return false;
+    return sp.whole[0].ctx != null and sp.whole[1].ctx != null and dim(sp.whole[0], 0) == sp.L and dim(sp.whole[1], 0) == sp.L;
+}
+var ced_hc_logged: std.atomic.Value(bool) = .init(false);
+var ced_comp_logged: std.atomic.Value(bool) = .init(false);
+/// Passes whose CED compressor ran as one `compressPass` (`MLX_SERVE_DSV41_PF_CED_COMP`; a test's proof it engaged).
+pub var ced_comp_passes: std.atomic.Value(u32) = .init(0);
+/// Passes whose compressor took the whole stream (a test's proof the switch engaged).
+pub var ced_hc_passes: std.atomic.Value(u32) = .init(0);
+/// The planted control (tests only): each span's compressor reads the whole stream's rows this many rows late.
+pub var ced_hc_plant: std.atomic.Value(usize) = .init(0);
 
 /// CED: `cedCompress`, then `sp`'s last rows become `tsp`'s spans, the decoder's input; `sp`'s streams are released.
 /// The rows before the tail get no decoder window KV, which no tail query reaches: the tail's band stops at its first
@@ -6408,6 +7235,68 @@ pub fn spanInAt(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const S
     };
     return x;
 }
+
+/// Span rows [lo, hi)'s Engram rows of table `ek` gathered from the table (no prefetch).
+fn engramGathered(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, e: *const EngramLayer, ek: usize, lo: usize, hi: usize) !A {
+    const nc = sp.ncols;
+    const mine = try gpa.alloc(u32, (hi - lo) * nc);
+    defer gpa.free(mine);
+    for (lo..hi) |t| @memcpy(mine[(t - lo) * nc ..][0..nc], sp.eng_ids[(t * m.engrams.len + ek) * nc ..][0..nc]);
+    return sc.keep(try e.table.gather(gpa, mine, sc.s));
+}
+
+/// `MLX_SERVE_DSV41_PF_ENGRAM_PASS`: every span's stream entering Engram layer `li` (`spanIn`'s words but for the
+/// sums' order) into `parts`, the layer's `wkv` run once over each run of `woa.spansPer` spans' rows (M = the run's
+/// rows, not a span's 256) and the gate span by span on its slice; false (nothing taken) where it declines: the
+/// switch off, a batch, a trace, a DSpark target, a CPU stream, not one Engram table a layer.
+fn engramPass(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, parts: []A) !bool {
+    if (!pf_opts.exact() or !mlx.streamIsGpu(sc.s) or m.trace != null) return false;
+    if (sp.offs.len > 0 or (m.n_mtp > 0 and m.dsparkTarget(li) != null)) return false;
+    var found: ?usize = null;
+    for (m.engrams, 0..) |*e, ek| if (e.layer == li) {
+        if (found != null) return false;
+        found = ek;
+    };
+    const ek = found orelse return false;
+    const e = &m.engrams[ek];
+    if (!engram_pass_logged.swap(true, .monotonic)) log.info(pf_opts.line("PF_ENGRAM_PASS") ++ " (layer {d}, spans {d})\n", .{ li, sp.xs.len });
+    const per = woa.spansPer(sp.span);
+    var k0: usize = 0;
+    while (k0 < sp.xs.len) : (k0 += per) {
+        const k1 = @min(sp.xs.len, k0 + per);
+        const rows = try gpa.alloc(A, k1 - k0);
+        defer gpa.free(rows);
+        for (k0..k1, rows) |k, *r| {
+            const lo, const hi = sp.bounds(k);
+            const raw_rows = if (sp.prefetch) |pf| blk: {
+                const raw = try pf.take(sp.p0, ek, k);
+                defer raw.deinit(gpa);
+                break :blk try sc.keep(try e.table.dequantTo(raw, (hi - lo) * sp.ncols, .float32, sc.s));
+            } else try engramGathered(sc, m, gpa, sp, e, ek, lo, hi);
+            r.* = try sc.astype(try sc.reshape(raw_rows, &.{ ci(hi - lo), -1 }), m.act);
+        }
+        try engramRun(sc, m, e, sp.xs[k0..k1], rows, parts[k0..k1]);
+        // An image span's rows get no Engram write (the reference shuts their gate).
+        if (sp.img.ctx != null) for (k0..k1) |k| {
+            const lo, const hi = sp.bounds(k);
+            parts[k] = try sc.where(try sc.expand(try sc.expand(try sp.imgSlice(sc, lo, hi), -1), -1), sp.xs[k], parts[k]);
+        };
+    }
+    return true;
+}
+
+/// One run's Engram writes: the spans' rows `rows` (activation dtype) through one `wkv`, each span's stream `xs[k]`
+/// gated on its slice of it into `out[k]`.
+fn engramRun(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, xs: []const A, rows: []const A, out: []A) !void {
+    const kv = try engramWkv(sc, e, if (rows.len == 1) rows[0] else try sc.concat(rows, 0));
+    var at: usize = 0;
+    for (xs, rows, out) |x, r, *o| {
+        const n = dim(r, 0);
+        o.* = try engramGate(sc, m, e.qk, x, try sc.slice(kv, 0, at, at + n));
+        at += n;
+    }
+}
+var engram_pass_logged: std.atomic.Value(bool) = .init(false);
 
 // ── compiled decode stretches ────────────────────────────────────────────
 
@@ -7192,13 +8081,18 @@ pub fn leadRows(L: usize, read_ahead: bool) usize {
     return if (read_ahead or L < LEAD_MIN) 0 else L / 2 / SPAN * SPAN;
 }
 const LEAD_MIN: usize = 4096;
+/// `MLX_SERVE_DSV41_PF_PASS_SIZE`'s engaged line, once a process.
+var pass_logged = std.atomic.Value(bool).init(false);
 
 /// `extendIds` of a prompt chunk for `want` (`.last` or `.encode`), its lead (`leadRows`) run first without the
 /// decoder's replay, which the rest of the chunk makes at its own end when `want == .last`.
 fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, vision: ?VisionRows) !A {
     const whole = m.engrams.len == 0 or m.pair != null or m.tp != null or m.streamed != null or m.trace != null or
         m.ced_split == null or st.verify != null or !cedEnabled();
-    const lead = if (whole) 0 else leadRows(ids.len, if (m.ahead) |a| a.covers(st.n, ids.len) else false);
+    // `MLX_SERVE_DSV41_PF_PASS_SIZE` with every Engram table held: nothing to read ahead of, one pass.
+    const lead = if (whole) 0 else leadRows(ids.len, m.pass_no_lead or if (m.ahead) |a| a.covers(st.n, ids.len) else false);
+    if (m.pass_plan and ids.len >= LEAD_MIN and !pass_logged.swap(true, .monotonic))
+        log.info(pf_opts.line("PF_PASS_SIZE") ++ ": a {d}-row prompt chunk, {s}, one MoE call a pass\n", .{ ids.len, if (lead == 0) "one pass" else "a lead and its rest" });
     if (lead == 0) return extendIds(m, gpa, st, .{ .host = ids }, want, vision);
     defer m.next_rows = null;
     m.next_rows = ids.len - lead;

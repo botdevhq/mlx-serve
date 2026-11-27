@@ -570,6 +570,8 @@ pub const ModelConfig = struct {
     /// `generate.effectivePrefillChunk` all read THIS field, so the bill and the
     /// forward can never disagree. Explicit `--prefill-chunk` still wins.
     pinned_prefill_chunk: u32 = 0,
+    /// DeepSeek-V4.1 widest prompt pass under pass planning (credit: David Tai, commit 505081c6).
+    dsv41_pass_rows: u32 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -1027,10 +1029,19 @@ pub const ModelConfig = struct {
         return if (self.isDsv41()) 8192 else 0;
     }
 
-    /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included.
+    /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. DeepSeek-V4.1 pass
+    /// planning (`dsv41_pass_rows`) carries its own memory-pinned pass width.
     pub fn cappedPrefillChunk(self: *const ModelConfig, width: usize) usize {
+        if (self.dsv41_pass_rows > 0) return self.dsv41_pass_rows;
         const max = self.prefillChunkMax();
         return if (max == 0) width else @min(width, max);
+    }
+
+    /// DeepSeek-V4.1 near-equal pass cut for `rows` under pinned pass width `pinned` (credit: David Tai, commit 505081c6).
+    pub fn passPrefillChunk(self: *const ModelConfig, pinned: usize, rows: usize) ?usize {
+        const dsv41 = @import("../../plugins/deepseek_v41/deepseek_v41.zig");
+        if (pinned < dsv41.PASS_MIN_ROWS or !dsv41.passPlanned(self)) return null;
+        return dsv41.passRows(rows, pinned);
     }
 
     /// Rows a sliding layer keeps past its window on an arch that caches only the window

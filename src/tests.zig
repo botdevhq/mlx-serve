@@ -269,6 +269,12 @@ test {
     _ = @import("plugins/deepseek_v41/engram.zig");
     _ = @import("sdk/weights/nocache_reader.zig");
     _ = @import("plugins/deepseek_v41/deepseek_v41.zig");
+    _ = @import("sdk/quant/fp4.zig");
+    _ = @import("plugins/deepseek_v41/prompt/prefill_opts.zig");
+    _ = @import("plugins/deepseek_v41/prompt/hc_v2.zig");
+    _ = @import("plugins/deepseek_v41/prompt/idx_nax.zig");
+    _ = @import("plugins/deepseek_v41/prompt/keep_wide.zig");
+    _ = @import("plugins/deepseek_v41/prompt/pf_route.zig");
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig");
     _ = @import("plugins/qwen4_exp/ple_gpu.zig");
     _ = @import("plugins/kokoro/kokoro.zig");

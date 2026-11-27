@@ -24,6 +24,8 @@ const outside_model = @import("../../sdk/quant/outside_model.zig");
 const env = @import("../../env.zig");
 const engram_decode = @import("decode/engram_decode.zig");
 const flash_attn = @import("prompt/flash_attn.zig");
+const keep_wide = @import("prompt/keep_wide.zig");
+const pf_opts = @import("prompt/prefill_opts.zig");
 const scratch_attn = @import("prompt/scratch_attn.zig");
 const ablation = @import("ablation.zig");
 pub const config = @import("config.zig");
@@ -249,11 +251,15 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 /// The settings a load reads, each refused by name at a bad value. A plugin-streamed bank's own (flash attention by
 /// default) apply to it alone.
 fn configureLoad(c: *const config.Config) !void {
-    const exl3 = c.dsv41_exl3_bank;
+    _ = c;
     engram_decode.ps().lru_mb = try engram_decode.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     flash_attn.ps().mode = .off;
     flash_attn.ps().explicit = false;
-    if (exl3 or env.span(.MLX_SERVE_DSV41_FLASH_ATTN) != null) try flash_attn.configure(env.span(.MLX_SERVE_DSV41_FLASH_ATTN));
+    flash_attn.ps().trim = false;
+    flash_attn.ps().psum = false;
+    // Default-on flash attention with FA_TRIM (credit: David Tai, ddalcu/mlx-serve, commit 505081c6);
+    // MLX_SERVE_DSV41_PREFILL_EXACT=1 or MLX_SERVE_DSV41_FLASH_ATTN=0 selects the exact gather.
+    try flash_attn.configure(pf_opts.flashSetting(), .default, false);
     scratch_attn.ps().ring_regions = flash_attn.ps().mode != .on;
 }
 
@@ -350,6 +356,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer if (m.vision_dir) |d| gpa.free(d);
     m.tower = if (c.dsv41_vision and taken == null and !lazy_tower) try vision.Dsv41Vision.init(gpa, m.cfg, &m.weights) else null;
     if (lazy_tower) std.log.info("deepseek_v41: the vision tower is read from the pack for each image, not resident", .{});
+    // keep_wide.zig: reserve buffers sized at the pinned pass width (credit: David Tai, commit 505081c6).
+    keep_wide.prepare(&m.cfg);
     return m;
 }
 
@@ -448,6 +456,7 @@ fn ctxSetting(settings_json: []const u8) ?u64 {
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    keep_wide.disarm();
     closeBank(m);
     if (m.tower) |*t| t.deinit();
     if (m.vision_dir) |d| gpa.free(d);

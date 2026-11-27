@@ -987,6 +987,8 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             ane_media.share = v;
+        } else if (std.mem.eql(u8, args[i], "--prefill-exact")) {
+            env.set(.MLX_SERVE_DSV41_PREFILL_EXACT, "1");
         } else if (std.mem.eql(u8, args[i], "--dspark")) {
             // DSpark (DeepSeek-V4 draft stages) is OPT-IN: the stages cost
             // ~11 GB resident, so the default leaves them lazy and serves
