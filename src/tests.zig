@@ -5,7 +5,14 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const shared = @import("sdk/util/shared.zig");
 pub const env = @import("env.zig");
+pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
+pub const exl3 = @import("sdk/quant/exl3/format.zig");
+pub const dsa_nax = @import("plugins/glm5_next/dsa_nax.zig");
+pub const fp8_block128_gemv = @import("sdk/quant/fp8_block128_gemv.zig");
+pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
+pub const plugin_profile: bool = @import("build_options").plugin_profile;
 comptime {
     // The plugins' host surface: plugin_host.zig's list, every name re-exported here.
     @import("plugin_host_check.zig").reexports(@This());
@@ -379,5 +386,6 @@ test {
     _ = @import("mlx/ffi.zig");
     _ = @import("testing/fake_engine.zig"); // the engine contract suite against the fake engines
     _ = @import("kit_header.zig"); // the C names a released header had
+    if (@import("build_options").mlx_stream) _ = @import("engines/mlx/modules/stream_glue.zig");
     _ = @import("abi/exactness_test.zig"); // the exactness contracts (run on the fakes from fake_engine.zig)
 }

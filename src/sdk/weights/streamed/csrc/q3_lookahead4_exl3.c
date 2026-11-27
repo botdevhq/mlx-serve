@@ -443,6 +443,173 @@ static int wd_running = 0, wd_stop = 0;
 
 void q3ld_mtl_signal(void *event, uint64_t value);          /* q3_event_shim.mm */
 
+/* ---------------------------------------------------------------- extent files */
+#define XF_BASE 0x40000000    /* no real descriptor reaches it */
+#define MAX_XF 4
+typedef struct { int64_t virt, real, len; int32_t fd; } xf_ext_t;
+/* ext: sorted by virt, disjoint, inside [0, size); block: the files' block (a power of two); bounce: a thread's bounce
+ * buffer, whole blocks.  Written by open / close under xf_mu; a reader holds the descriptor, so its entry stays put. */
+typedef struct { int used; int64_t size, n, block, bounce; xf_ext_t *ext; } xf_t;
+static xf_t xfs[MAX_XF];
+static pthread_mutex_t xf_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { char *buf; int64_t cap; } xf_bounce_t;
+static pthread_key_t xf_key;
+static pthread_once_t xf_once = PTHREAD_ONCE_INIT;
+
+static void xf_bounce_free(void *p) {
+    xf_bounce_t *b = (xf_bounce_t *)p;
+    free(b->buf);
+    free(b);
+}
+
+static void xf_key_make(void) { pthread_key_create(&xf_key, xf_bounce_free); }
+
+/* the calling thread's page-aligned bounce buffer of at least cap bytes (freed when the thread ends), or 0 */
+static char *xf_bounce(int64_t cap) {
+    pthread_once(&xf_once, xf_key_make);
+    xf_bounce_t *b = (xf_bounce_t *)pthread_getspecific(xf_key);
+    if (!b) {
+        b = (xf_bounce_t *)calloc(1, sizeof(xf_bounce_t));
+        if (!b || pthread_setspecific(xf_key, b) != 0) { free(b); return 0; }
+    }
+    if (b->cap < cap) {
+        free(b->buf);
+        b->buf = 0; b->cap = 0;
+        void *p = 0;
+        if (posix_memalign(&p, (size_t)sysconf(_SC_PAGESIZE), (size_t)cap) != 0) return 0;
+        b->buf = (char *)p; b->cap = cap;
+    }
+    return b->buf;
+}
+
+/* want bytes of fd at ro into dst: whole blocks around them into the bounce buffer (in steps of at most the buffer),
+ * then the copy.  Returns the bytes landed (short where the file ends), or -1 with errno when none did. */
+static int64_t xf_piece(const xf_t *x, int fd, int64_t ro, char *dst, int64_t want) {
+    char *b = xf_bounce(x->bounce);
+    if (!b) { errno = ENOMEM; return -1; }
+    int64_t done = 0;
+    while (done < want) {
+        int64_t a0 = (ro + done) / x->block * x->block;
+        int64_t skip = ro + done - a0;
+        int64_t span = (skip + (want - done) + x->block - 1) / x->block * x->block;
+        if (span > x->bounce) span = x->bounce;
+        int64_t got = 0;
+        while (got < span) {
+            ssize_t r;
+            do { r = pread(fd, b + got, (size_t)(span - got), (off_t)(a0 + got)); } while (r < 0 && errno == EINTR);
+            if (r < 0) return done ? done : -1;
+            if (r == 0) break;
+            got += r;
+        }
+        int64_t pay = got - skip;
+        if (pay > want - done) pay = want - done;
+        if (pay <= 0) break;
+        memcpy(dst + done, b + skip, (size_t)pay);
+        done += pay;
+        if (got < span) break;
+    }
+    return done;
+}
+
+/* [off, off + n) of extent file x into dst.  Returns the bytes read (short at the file's end, or where a real file
+ * ended inside its extent), or -1 with errno when a real read failed before any byte. */
+static int64_t xf_pread(const xf_t *x, char *dst, int64_t n, int64_t off) {
+    if (off < 0) { errno = EINVAL; return -1; }
+    if (off >= x->size) return 0;
+    if (n > x->size - off) n = x->size - off;
+    int64_t lo = 0, hi = x->n;              /* the first extent ending past off */
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (x->ext[mid].virt + x->ext[mid].len <= off) lo = mid + 1; else hi = mid;
+    }
+    int64_t done = 0;
+    for (int64_t i = lo; done < n; i++) {
+        int64_t at = off + done;
+        int64_t next = i < x->n ? x->ext[i].virt : x->size;
+        if (at < next) {                    /* no extent holds these bytes */
+            int64_t hole = next - at < n - done ? next - at : n - done;
+            memset(dst + done, 0, (size_t)hole);
+            done += hole;
+            if (done == n) break;
+            at = next;
+        }
+        const xf_ext_t *e = &x->ext[i];
+        int64_t in = at - e->virt;
+        int64_t want = e->len - in < n - done ? e->len - in : n - done;
+        int64_t got = xf_piece(x, e->fd, e->real + in, dst + done, want);
+        if (got < 0) return done ? done : -1;
+        done += got;
+        if (got < want) break;
+    }
+    return done;
+}
+
+static ssize_t xf_preadv(int fd, const struct iovec *iov, int n, off_t off) {
+    if (fd - XF_BASE >= MAX_XF || !xfs[fd - XF_BASE].used) { errno = EBADF; return -1; }
+    const xf_t *x = &xfs[fd - XF_BASE];
+    int64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t r = xf_pread(x, (char *)iov[i].iov_base, (int64_t)iov[i].iov_len, (int64_t)off + total);
+        if (r < 0) return total ? (ssize_t)total : -1;
+        total += r;
+        if (r < (int64_t)iov[i].iov_len) break;
+    }
+    return (ssize_t)total;
+}
+
+/* Register an extent file of `size` bytes: extent i is len[i] bytes at virt[i], read from fds[i] (F_NOCACHE, open until
+ * q3ld_xf_close) at real[i]; sorted by virt, disjoint, inside the size.  block: the files' block size (a power of two
+ * of at least 512); bounce: each reading thread's bounce buffer (whole blocks, at least two).  Returns the descriptor;
+ * -1 bad arguments, -2 the table is full, -3 no memory. */
+int32_t q3ld_xf_open(int64_t size, int64_t n, const int64_t *virt, const int32_t *fds, const int64_t *real,
+                     const int64_t *len, int64_t block, int64_t bounce) {
+    if (size < 0 || n < 0 || block < 512 || (block & (block - 1)) || bounce < 2 * block || bounce % block) return -1;
+    int64_t end = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (virt[i] < end || len[i] <= 0 || len[i] > size - virt[i] || real[i] < 0 || fds[i] < 0 || fds[i] >= XF_BASE) return -1;
+        end = virt[i] + len[i];
+    }
+    xf_ext_t *ext = (xf_ext_t *)malloc((size_t)(n ? n : 1) * sizeof(xf_ext_t));
+    if (!ext) return -3;
+    for (int64_t i = 0; i < n; i++) { ext[i].virt = virt[i]; ext[i].real = real[i]; ext[i].len = len[i]; ext[i].fd = fds[i]; }
+    pthread_mutex_lock(&xf_mu);
+    int k = 0;
+    while (k < MAX_XF && xfs[k].used) k++;
+    if (k == MAX_XF) { pthread_mutex_unlock(&xf_mu); free(ext); return -2; }
+    xfs[k].size = size; xfs[k].n = n; xfs[k].block = block; xfs[k].bounce = bounce; xfs[k].ext = ext; xfs[k].used = 1;
+    pthread_mutex_unlock(&xf_mu);
+    return XF_BASE + k;
+}
+
+/* Forget an extent file no read is in flight on (its owner stopped the pool, or settled every submit).  0 or -1. */
+int q3ld_xf_close(int32_t fd) {
+    if (fd < XF_BASE || fd - XF_BASE >= MAX_XF) return -1;
+    pthread_mutex_lock(&xf_mu);
+    xf_t *x = &xfs[fd - XF_BASE];
+    if (!x->used) { pthread_mutex_unlock(&xf_mu); return -1; }
+    free(x->ext);
+    memset(x, 0, sizeof(xf_t));
+    pthread_mutex_unlock(&xf_mu);
+    return 0;
+}
+
+/* An extent file's block size, -1 for any other descriptor. */
+int64_t q3ld_xf_block(int32_t fd) {
+    if (fd < XF_BASE || fd - XF_BASE >= MAX_XF) return -1;
+    pthread_mutex_lock(&xf_mu);
+    int64_t b = xfs[fd - XF_BASE].used ? xfs[fd - XF_BASE].block : -1;
+    pthread_mutex_unlock(&xf_mu);
+    return b;
+}
+
+/* one preadv, EINTR retried; an extent file's descriptor reads through its map */
+static ssize_t fd_preadv(int fd, const struct iovec *iov, int n, off_t off) {
+    if (fd >= XF_BASE) return xf_preadv(fd, iov, n, off);
+    ssize_t r;
+    do { r = preadv(fd, iov, n, off); } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 #ifdef Q3LD_INJECT
 #define MAX_RULES 16
 static int64_t rule_off[MAX_RULES], rule_code[MAX_RULES], rule_arg[MAX_RULES], rule_used[MAX_RULES];
@@ -541,12 +708,10 @@ static ssize_t do_preadv(int fd, const struct iovec *iov, int n, off_t off) {
     if (code == 4) {
         struct iovec one = iov[0];
         if ((int64_t)one.iov_len > arg) one.iov_len = (size_t)arg;
-        return preadv(fd, &one, 1, off);
+        return fd_preadv(fd, &one, 1, off);
     }
     if (code == 5) sleep_ns(arg);
-    ssize_t r;
-    do { r = preadv(fd, iov, n, off); } while (r < 0 && errno == EINTR);   /* code 1: EINTR retried inside */
-    return r;
+    return fd_preadv(fd, iov, n, off);   /* code 1: EINTR retried inside */
 }
 #define RANGE_DELAY() range_delay()
 #define SPEC_DELAY() spec_delay()
@@ -556,9 +721,7 @@ static ssize_t do_preadv(int fd, const struct iovec *iov, int n, off_t off) {
 #define SPEC_STARTED() do { if (spec_hold > 0) spec_hold -= 1; } while (0)
 #else
 static ssize_t do_preadv(int fd, const struct iovec *iov, int n, off_t off) {
-    ssize_t r;
-    do { r = preadv(fd, iov, n, off); } while (r < 0 && errno == EINTR);
-    return r;
+    return fd_preadv(fd, iov, n, off);
 }
 #define RANGE_DELAY() ((void)0)
 #define SPEC_DELAY() ((void)0)

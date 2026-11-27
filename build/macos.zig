@@ -64,6 +64,8 @@ pub const Graph = struct {
         // option, NOT `ios` — `ios` keeps its own meaning (low-mem policy, sandboxing).
         build_options.addOption(bool, "ds4_engine", true);
         build_options.addOption(bool, "llama_engine", true);
+        build_options.addOption(bool, "mlx_stream", true);
+        build_options.addOption(bool, "plugin_profile", libs.pluginProfile(b));
         // The corpus replay and benchmark tests run tens of seconds in Debug (#639), so
         // `zig build test` skips them and `zig build test -Dslow-tests` runs them.
         build_options.addOption(bool, "slow_tests", b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false);
@@ -152,6 +154,7 @@ const Shared = struct {
         libs.addLlamaLib(b, mod);
         _ = libs.addExl3Module(b, mod, target, optimize);
         libs.addStreamSources(b, mod, std.mem.eql(u8, root, "src/tests.zig"));
+        libs.addMlxStreamModule(b, mod, target, optimize);
 
         // mlx + mlx-c: self-built from the pinned submodules (lib/mlx-src,
         // lib/mlxc-src) into lib/mlx by scripts/build-mlx.sh, with NAX kernels
@@ -245,10 +248,11 @@ fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, ro
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
     var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3")) m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3") and !std.mem.eql(u8, e.key_ptr.*, "mlx_stream")) m.addImport(e.key_ptr.*, e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
     _ = libs.addExl3Module(b, m, g.target, g.optimize);
+    m.addImport("mlx_stream", libs.mlxStreamPkg(b, m, "src/mlx_stream.zig", g.target, g.optimize, false, false));
     return m;
 }
 
@@ -334,6 +338,19 @@ pub fn addPluginTests(g: *const Graph, tests: Tests) void {
         tests.build.dependOn(&b.addInstallArtifact(t, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         // ~13 min and 14 GB: its own step, run at phase gates, outside `zig build test`.
         b.step("exl3-test", "Run the in-tree EXL3/STQ (sushi) tests").dependOn(&b.addRunArtifact(t).step);
+    }
+    {
+        const host = b.createModule(.{ .root_source_file = b.path("src/plugin_host.zig"), .target = g.target, .optimize = g.optimize, .link_libc = true, .link_libcpp = true });
+        libs.addMlxLib(b, host);
+        _ = libs.addExl3Module(b, host, g.target, g.optimize);
+        if (g.host.frameworks) |fw| host.addFrameworkPath(.{ .cwd_relative = fw });
+        for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| host.linkFramework(f, .{});
+        const m = libs.mlxStreamPkg(b, host, "src/mlx_stream_tests.zig", g.target, g.optimize, true, true);
+        const t = b.addTest(.{ .name = "mlx-stream-test", .root_module = m, .filters = if (tests.filter) |f| &.{f} else &.{} });
+        tests.build.dependOn(&b.addInstallArtifact(t, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        const run = b.addRunArtifact(t);
+        tests.step.dependOn(&run.step);
+        b.step("mlx-stream-test", "Run the mlx-stream (GLM-5.3) plugin's tests").dependOn(&run.step);
     }
 }
 

@@ -14,6 +14,7 @@ const Slot = @import("slot.zig").Slot;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plugin_settle = @import("plugin/settle.zig");
 const plugin_driver = @import("plugin/driver.zig");
+const mlx_stream = @import("modules/stream.zig");
 
 /// Both contexts name the same plugin slot. Clear them together before either can be destroyed.
 pub fn releasePluginSlot(slot: *Slot) void {
@@ -204,6 +205,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
+    if (slot.model.transformer) |x| if (x.mlx_stream_ext) |m| mlx_stream.end(m);
     commitSlotIfApplicable(sch, slot);
     releasePluginSlot(slot);
     publishHotCacheResidency(sch);

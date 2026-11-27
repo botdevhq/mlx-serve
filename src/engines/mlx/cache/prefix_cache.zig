@@ -1064,7 +1064,7 @@ pub const HotPrefixCache = struct {
     ) bool {
         // Module-owned request state (a served pack's caps: DeepSeek-V4.1's) is not in the
         // KVCache: a snapshot restore would advance cache.step without rebuilding it.
-        if (!config.caps().prefix_cache) return false;
+        if (!config.caps().prefix_cache or config.glm_stream) return false;
         // A pipeline worker holds the later layers' state at the live position only: a restore
         // here would rewind this rank and not the worker.
         if (config.dist_span != null) return false;

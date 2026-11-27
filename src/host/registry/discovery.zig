@@ -51,6 +51,7 @@ pub fn isMediaModelType(model_type: []const u8) bool {
 /// A registered plugin claims `model_type` by its type alone.
 fn isSupportedModelType(model_type: []const u8) bool {
     if (isMediaModelType(model_type)) return true;
+    if (std.mem.eql(u8, model_type, "glm_moe_dsa")) return true;
     for (registry.entries) |e| if (e.model) |t| if (t.claims(.of(model_type), .{}, &pack_dir.none) != .no) return true;
     return false;
 }
@@ -1943,8 +1944,7 @@ test "isSupportedModelType accepts every served arch spelling (glm5_next)" {
     try testing.expect(isSupportedModelType("glm5_next"));
     try testing.expect(isSupportedModelType("glm5_next_text"));
     try testing.expect(isSupportedModelType("deepseek_v41"));
-    // GLM-5.3 left the tree with its streamed pack: an outside plugin can claim it.
-    try testing.expect(!isSupportedModelType("glm_moe_dsa"));
+    try testing.expect(isSupportedModelType("glm_moe_dsa"));
 }
 
 test "isSupportedModelType accepts gemma3_text (text-only Gemma3ForCausalLM)" {

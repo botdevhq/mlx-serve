@@ -257,3 +257,35 @@ pub fn addStreamSources(b: *std.Build, m: *std.Build.Module, inject: bool) void 
     m.addRPath(.{ .cwd_relative = "@executable_path/../Frameworks" });
     m.addRPath(.{ .cwd_relative = "@executable_path/lib" });
 }
+
+/// In-tree Full GLM-5.3 (`glm_moe_dsa`) streaming module rooted at `src/mlx_stream.zig`.
+/// C sources (`addStreamSources`) are compiled onto the host/engine module once; this package imports `mlx_host` and its
+/// isolated `sdk` (`src/plugins/glm_moe_dsa/rt/streamed/sdk/root.zig`).
+pub fn addMlxStreamModule(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    host.addImport("mlx_stream", mlxStreamPkg(b, host, "src/mlx_stream.zig", target, optimize, false, false));
+}
+
+pub fn mlxStreamPkg(b: *std.Build, host: *std.Build.Module, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, inject: bool, c_sources: bool) *std.Build.Module {
+    const sdk = b.createModule(.{
+        .root_source_file = b.path("src/plugins/glm_moe_dsa/rt/streamed/sdk/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "mlx_host", .module = host }},
+    });
+    const m = b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "mlx_host", .module = host }, .{ .name = "sdk", .module = sdk } },
+    });
+    if (c_sources) addStreamSources(b, m, inject);
+    return m;
+}
+
+var plugin_profile_opt: ?bool = null;
+pub fn pluginProfile(b: *std.Build) bool {
+    if (plugin_profile_opt == null) plugin_profile_opt = b.option(bool, "plugin-profile", "Compile the mlx-stream plugin's profile probes in (profile builds only)") orelse false;
+    return plugin_profile_opt.?;
+}

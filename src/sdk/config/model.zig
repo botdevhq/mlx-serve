@@ -486,6 +486,8 @@ pub const ModelConfig = struct {
     dsv41_engram_compressed_vocab: u32 = 0,
     dsv41_dspark_experts: u32 = 0,
     dsv41_dspark_top_k: u32 = 0,
+    /// A GLM-5.3 pack (`glm_moe_dsa`, routed experts in `experts.bin` or a snapshot bank): mlx-stream serves it.
+    glm_stream: bool = false,
 
     // BERT encoder-only
     is_encoder_only: bool = false,
@@ -1267,6 +1269,11 @@ pub const ModelConfig = struct {
         return std.mem.eql(u8, self.model_type, "mimo_v2");
     }
 
+    /// The pack is mlx-stream's (`modules/mlx_stream.zig`): a GLM-5.3 pack.
+    pub fn mlxStream(self: *const ModelConfig) bool {
+        return self.glm_stream;
+    }
+
     pub fn isMoe(self: *const ModelConfig) bool {
         return self.caps().moe or self.num_experts > 0;
     }
@@ -1709,6 +1716,16 @@ fn declaresExpertStreaming(allocator: std.mem.Allocator, content: []const u8) bo
     return v == .object;
 }
 
+/// An mlx-stream expert bank beside the trunk in `model_dir`: an `experts.bin`, or GLM-5.3's affine manifest alone.
+pub fn expertBankBeside(io: std.Io, model_dir: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "experts.bin", "expert-manifest-affine-v1.json" }) |name| {
+        const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ model_dir, name }) catch return false;
+        if (std.Io.Dir.accessAbsolute(io, path, .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ModelConfig {
     return parseConfigWith(io, allocator, model_dir, true);
 }
@@ -1758,6 +1775,14 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     if (config.isGlm5() and declaresExpertStreaming(allocator, content)) {
         config.expert_bank = true;
         config.has_vision = false;
+    }
+    if (std.mem.eql(u8, config.model_type, "glm_moe_dsa")) {
+        if (!expertBankBeside(io, model_dir)) {
+            log.err("glm_moe_dsa: {s} has no experts.bin and no snapshot bank manifest; GLM-5.3 runs only from an mlx-stream pack\n", .{model_dir});
+            return error.GlmMoeDsaNeedsExpertBank;
+        }
+        config.pack_dir = try allocator.dupe(u8, model_dir);
+        config.glm_stream = true;
     }
     // A GGUF's table is inside the file (the qwen4_exp plugin finds it there).
     if (config.isQwen4() and !std.mem.endsWith(u8, model_dir, ".gguf")) {
@@ -4160,6 +4185,13 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             }
             try parseDsv41Fields(cfg_obj, &config);
         }
+    } else if (std.mem.eql(u8, model_type, "glm_moe_dsa")) {
+        config.model_type = "glm_moe_dsa";
+        config.legacy.thinking = .on;
+        config.has_sliding_window = false;
+        if (jsonField(cfg_obj, "n_routed_experts")) |v| {
+            if (v == .integer) config.num_experts = try jsonU32(v);
+        }
     } else if (std.mem.eql(u8, model_type, "qwen3_next")) {
         config.model_type = "qwen3_next";
         config.weight_prefix = "model";
@@ -5082,6 +5114,7 @@ test "shardExperts cuts DeepSeek-V4.1's experts (gate/up rows, down columns) and
 
 /// The text model's weights for `config`.
 pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, load_vision: bool) !Weights {
+    if (config.mlxStream()) return Weights.init(allocator);
     try admitExl3Backend(config, mlx.metalKernelsAvailable());
     var gguf_weights = Weights.init(allocator);
     errdefer gguf_weights.deinit();

@@ -7,10 +7,16 @@ const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
 const crt = @import("sdk/util/crt.zig");
 const build_options = @import("build_options");
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
+// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) and mlx-stream reach these through their host root.
 pub const mlx = @import("mlx/ffi.zig");
-const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
+pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
+pub const shared = @import("sdk/util/shared.zig");
+pub const exl3 = @import("sdk/quant/exl3/format.zig");
+pub const dsa_nax = @import("plugins/glm5_next/dsa_nax.zig");
+pub const fp8_block128_gemv = @import("sdk/quant/fp8_block128_gemv.zig");
+pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
+pub const plugin_profile: bool = build_options.plugin_profile;
 const mlx_gguf = @import("sdk/quant/gguf/claim.zig");
 const model_mod = @import("sdk/config/model.zig");
 const tokenizer_mod = @import("sdk/tokenizer/tokenizer.zig");

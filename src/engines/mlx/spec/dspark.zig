@@ -5,6 +5,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const transformer_mod = @import("../transformer.zig");
 const dsv4_mod = @import("../../../plugins/deepseek_v4/deepseek_v4.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
+const mlx_stream = @import("../modules/stream.zig");
 const tokenizer_mod = @import("../../../sdk/tokenizer/tokenizer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
@@ -119,6 +120,11 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         };
     }
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
+    if (self.xfm.mlx_stream_ext) |m| {
+        const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
+        const r = try mlx_stream.round(m, allocator, self.next_token_id, cap);
+        return self.commitDsparkRound(allocator, .{ .tokens = r.tokens, .accepted = r.accepted, .next_token = r.next_token }, mlx_stream.position(m));
+    }
     if (plugin_driver.nativeDrafter(self.xfm) != null) return nativeRound(self, allocator);
     return modules.call("dspark_round", .{ self, allocator });
 }

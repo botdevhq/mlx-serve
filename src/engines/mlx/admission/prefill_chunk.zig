@@ -221,7 +221,7 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         // primary or on-demand load) — a narrowed prefill otherwise reads as an
         // unexplained slowdown.
         if (config.pinned_prefill_chunk < generate_mod.prefillCli().override and
-            !generate_mod.prefillCli().explicit)
+            !generate_mod.prefillCli().explicit and !config.glm_stream)
         {
             log.info("Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk overrides)\n", .{ config.pinned_prefill_chunk, generate_mod.prefillCli().override });
         }
@@ -254,6 +254,7 @@ pub fn prefillNeededAtChunk(
     const hidden: u64 = config.hidden_size;
     const ffn: u64 = prefillFfnWidth(config);
     if (is_dsv4) return dsv4PrefillMemoryNeeded(seq, layers, kv_heads * hdim, hidden, ffn, dsv4_mod.prefillSub(), config.prefillAttnKeys(seq));
+    if (config.mlxStream()) return 0; // billed at construction (`mlx_stream.loadBytes`)
     // A streamed bank's slot rows are filled at the load beside the prompt working set it reserves (DeepSeek-V4.1's
     // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;

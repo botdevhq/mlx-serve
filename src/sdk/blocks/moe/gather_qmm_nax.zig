@@ -623,6 +623,34 @@ fn sortedGateUpFusedWithWt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_
     return out;
 }
 
+pub fn naxAvailable() bool {
+    return @import("../../../mlx/device.zig").naxAvailable();
+}
+
+pub fn sigmoidTable(s: mlx.mlx_stream) !mlx.mlx_array {
+    return @import("../mlp/fused_activations.zig").sigmoidTableFor(s, .bfloat16);
+}
+
+/// Pre-arm the 4-bit affine-64 NAX sorted gather canaries & JIT Metal pipelines at model load time so the first
+/// prompt incurs zero cold-start compilation or canary stall.
+pub fn warmupAffine4(s: mlx.mlx_stream) void {
+    if (!naxAvailable() or !mlx.streamIsGpu(s)) return;
+    _ = sigmoidTable(s) catch return;
+    const keys = [_]struct { key: CanaryKey, paired: bool }{
+        .{ .key = .{ .plan = .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 }, .bits = 4, .group = 64, .align_n = true, .align_k = true, .mx = false }, .paired = true },
+        .{ .key = .{ .plan = .{ .sched = .db, .bm = 96, .bk = 64, .gx = 32, .pad = 0 }, .bits = 4, .group = 64, .align_n = true, .align_k = true, .mx = false }, .paired = false },
+    };
+    for (keys) |it| {
+        if (!armed(it.key, s)) continue;
+        if (it.paired) {
+            _ = armedMapped(it.key, false, false, s);
+            _ = armedMapped(it.key, true, false, s);
+        }
+    }
+    _ = mlx.mlx_synchronize(s);
+    _ = mlx.mlx_clear_cache();
+}
+
 fn requireNax() !void {
     mlx.installErrorHandler();
     if (mlx.noGpuBackend() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;

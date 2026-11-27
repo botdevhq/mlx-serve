@@ -2433,3 +2433,43 @@ test "renderChatTemplate: floats render like Python, shortest round-trip with to
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("47.3769181|1.0|123456789.5|1e-07|47.3769181|1e-07", out);
 }
+
+test "renderChatTemplate: GLM-5.3's own template renders requested reasoning effort and tool history" {
+    const cfg = ChatConfig{ .chat_template = @embedFile("../../fixtures/glm53_chat_template.jinja"), .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    const messages = [_]Message{ .{ .role = "system", .content = "Be brief." }, .{ .role = "user", .content = "hi" } };
+    const cases = [_]struct { effort: ?[]const u8, line: []const u8 }{
+        .{ .effort = null, .line = "Reasoning Effort: Max" },
+        .{ .effort = "max", .line = "Reasoning Effort: Max" },
+        .{ .effort = "xhigh", .line = "Reasoning Effort: Max" },
+        .{ .effort = "high", .line = "Reasoning Effort: High" },
+        .{ .effort = "medium", .line = "Reasoning Effort: High" },
+        .{ .effort = "low", .line = "Reasoning Effort: Low" },
+    };
+    for (cases) |c| {
+        const out = try renderChatTemplate(testing.allocator, &messages, &cfg, null, null, true, c.effort, false);
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "[gMASK]<sop>"));
+        var want: [64]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, out, try std.fmt.bufPrint(&want, "<|system|>{s}", .{c.line})) != null);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Reasoning Effort:"));
+        try testing.expect(std.mem.indexOf(u8, out, "<|system|>Be brief.") != null);
+        try testing.expect(std.mem.endsWith(u8, out, "<|user|>hi<|assistant|><think>"));
+    }
+    {
+        const off = try renderChatTemplate(testing.allocator, &messages, &cfg, null, null, false, "high", false);
+        defer testing.allocator.free(off);
+        try testing.expect(std.mem.endsWith(u8, off, "<|assistant|><think></think>"));
+    }
+    const calls = [_]ToolCall{.{ .id = "a", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}" }};
+    const history = [_]Message{
+        .{ .role = "user", .content = "Weather in Paris?" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "{\"temp_c\": 21}", .tool_call_id = "a" },
+    };
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"w\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]";
+    const out = try renderChatTemplate(testing.allocator, &history, &cfg, tools, null, true, "high", false);
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "<tool_response>{\"temp_c\": 21}</tool_response><|assistant|><think>") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "<start_of_turn>") == null);
+}

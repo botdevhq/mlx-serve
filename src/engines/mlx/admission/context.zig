@@ -6,6 +6,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
+const mlx_stream = @import("../modules/stream.zig");
 const metrics = @import("../../../host/status.zig");
 const system_vars = @import("../../../sdk/util/system.zig");
 const testing = std.testing;
@@ -95,8 +96,12 @@ pub fn pinAutoContext(config: *model_mod.ModelConfig) u32 {
 
 /// The startup line for a context `pinAutoContext` just froze: where the number came from.
 pub fn logPinnedContext(config: *const model_mod.ModelConfig, pinned: u32) void {
-    if (manualContext(config) > 0) {
+    if (config.glm_stream) {
+        log.info("Context size: {d} tokens (mlx-stream: the prompts this load billed and the generation past them)\n", .{mlx_stream.contextLength(config)});
+    } else if (manualContext(config) > 0) {
         log.info("Context size: {d} tokens (manual)\n", .{manualContext(config)});
+    } else if (config.mlxStream()) {
+        log.info("Context size: {d} tokens (the streaming pack's standard request; --ctx-size widens it)\n", .{getEffectiveContextLength(config)});
     } else {
         const memory_ctx = computeMemoryContext(config);
         const memory_allows = safeAutoContext(memory_ctx);
@@ -111,6 +116,7 @@ pub fn logPinnedContext(config: *const model_mod.ModelConfig, pinned: u32) void 
 }
 
 pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
+    if (config.mlxStream()) return mlx_stream.contextLength(config);
     if (manualContext(config) > 0) return manualContext(config);
     if (config.pinned_context > 0) return config.pinned_context;
     // Not pinned yet (a discovery stub that was never loaded): compute from

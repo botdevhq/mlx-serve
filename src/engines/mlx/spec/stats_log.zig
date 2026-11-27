@@ -1,5 +1,6 @@
 //! The [spec-stats] and QSA arm log lines.
 const std = @import("std");
+const mlx_stream = @import("../modules/stream.zig");
 const log = @import("../../../sdk/util/log.zig");
 const plugin_settle = @import("../plugin/settle.zig");
 const round_cost = @import("round_cost.zig");
@@ -47,6 +48,10 @@ pub fn logQsaArms(self: *Generator) void {
     );
 }
 
+fn laneMode(lane: []const u8) []const u8 {
+    return lane[0 .. std.mem.indexOfScalar(u8, lane, ' ') orelse lane.len];
+}
+
 pub fn logSpecStats(self: *const Generator) void {
     StepTrace.report();
     var table_buf: [256]u8 = undefined;
@@ -57,6 +62,16 @@ pub fn logSpecStats(self: *const Generator) void {
     if (self.dspark_enabled and self.dspark_attempted > 0) {
         const avg_per_round: f64 = @as(f64, @floatFromInt(self.dspark_accepted_tokens)) /
             @as(f64, @floatFromInt(self.dspark_attempted));
+        if (self.xfm.mlx_stream_ext) |m| {
+            const lane = mlx_stream.laneName(m);
+            log.info(
+                "  [spec-stats] mode={s} attempts={d} accepts={d} avg_per_round={d:.2} plugin=mlx-stream lane=\"{s}\"\n",
+                .{ laneMode(lane), self.dspark_attempted, self.dspark_accepted_tokens, avg_per_round, lane },
+            );
+            var lane_buf: [512]u8 = undefined;
+            if (mlx_stream.laneReceipt(m, &lane_buf)) |line| if (line.len > 0) log.info("  [spec-stats] {s}\n", .{line});
+            return;
+        }
         log.info(
             "  [spec-stats] mode=dspark attempts={d} accepts={d} avg_per_round={d:.2} stage_rounds={d} copy_rounds={d} copy_drafted={d} copy_accepted={d} group_rounds={d}\n",
             .{ self.dspark_attempted, self.dspark_accepted_tokens, avg_per_round, self.dspark_attempted - self.dspark_copies, self.dspark_copies, self.dspark_copy_drafted, self.dspark_copy_accepted, self.dspark_group_rounds },

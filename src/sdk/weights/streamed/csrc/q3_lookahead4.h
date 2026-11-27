@@ -106,6 +106,13 @@ int q3ld_parts_config(int64_t block);
 int q3ld_parts_live(int32_t on);
 int q3ld_demand_first(int32_t mode);
 int32_t q3ld_df_stats(int64_t *out, int32_t n);
+/* An extent file: `size` bytes of which extent i (len[i] bytes at virt[i]; sorted, disjoint) is read from fds[i] at
+ * real[i], block-aligned through a per-thread bounce buffer of `bounce` bytes; the rest reads as zeros. Its descriptor
+ * stands wherever an fd does, with `size` as the file size. Descriptor; -1 bad arguments, -2 table full, -3 no memory. */
+int32_t q3ld_xf_open(int64_t size, int64_t n, const int64_t *virt, const int32_t *fds, const int64_t *real,
+                     const int64_t *len, int64_t block, int64_t bounce);
+int q3ld_xf_close(int32_t fd);              /* no read in flight on it; 0 or -1 */
+int64_t q3ld_xf_block(int32_t fd);          /* its block size, -1 for any other descriptor */
 int32_t q3ld_abi(void);                     /* 2026110203 */
 int32_t q3ld_max_gates(void);
 int32_t q3ld_max_gate_tickets(void);

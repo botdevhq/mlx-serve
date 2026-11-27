@@ -4,6 +4,10 @@
 
 comptime {
     _ = @import("sdk/util/err_name.zig").last_tls;
+    if (@import("build_options").mlx_stream) {
+        _ = @import("mlx_stream").shared_state;
+        _ = @import("engines/mlx/modules/stream_glue.zig").glueState_shared;
+    }
     _ = @import("sdk/weights/streamed/expert.zig").expertState_shared;
     _ = @import("host/plugins/loader.zig").process;
     _ = @import("sdk/quant/outside.zig").tables;

@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
+const mlx_stream = @import("../modules/stream.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
 const testing = std.testing;
 
@@ -139,6 +140,20 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     }
     warm_requests.stop(sch);
     persistAtShutdown(sch);
+    closeGlmModels(sch);
+}
+
+fn closeGlmModels(sch: *Scheduler) void {
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    var it = sch.registry.entries.valueIterator();
+    while (it.next()) |entry| {
+        const x = entry.*.transformer orelse continue;
+        if (!x.config.glm_stream) continue;
+        const m = x.mlx_stream_ext orelse continue;
+        mlx_stream.close(m);
+        x.mlx_stream_ext = null;
+    }
 }
 
 /// Cleanup, vision and embed work, drained on the inference thread. Returns

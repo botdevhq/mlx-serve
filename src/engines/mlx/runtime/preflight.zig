@@ -15,6 +15,7 @@ const model_discovery = @import("../../../host/registry/discovery.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/claim.zig");
 const status = @import("../../../host/status.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
+const mlx_stream = @import("../modules/stream.zig");
 const testing = std.testing;
 
 /// A load whose own bill exceeds the memory cap is refused whatever else is resident.
@@ -138,6 +139,7 @@ pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_di
 }
 
 fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
+    if (config.mlxStream()) return mlx_stream.loadBytes(allocator, io, config);
     var shards = modelDiskBytes(io, model_dir);
     if (config.stream_experts_override) |st| {
         const b = config.plugin orelse return streamRefused();
