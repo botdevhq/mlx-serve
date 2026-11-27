@@ -656,11 +656,14 @@ pub const Dsv41Model = struct {
         for (self.engrams) |*e| e.table.close();
         if (self.embed_tab) |*t| t.close();
         if (self.hybrid) |hy| {
-            if (hy.usage != null) for (0..hy.pending.len) |li| hybridFold(self, hy, li) catch {};
-            for (0..hy.pending.len) |li| hybridColdFold(hy, li) catch {};
+            // Unload can run on the main thread after the inference thread exited (no GPU stream there), so only
+            // already-available device counters are folded; unevaluated ones are released directly by `hy.deinit`.
+            if (hy.usage != null) for (0..hy.pending.len) |li| if (arrayAvailable(hy.pending[li])) {
+                hybridFold(self, hy, li) catch {};
+            };
+            for (0..hy.pending.len) |li| hybridColdFoldImpl(hy, li, true) catch {};
             hybridColdSummary(hy, true);
             hy.deinit(self.gpa);
-            self.gpa.destroy(hy);
             self.hybrid = null;
         }
         self.gpa.free(self.engrams);
@@ -2278,7 +2281,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     for (0..n_layers) |li| m.layers[li] = if (!m.held(li)) std.mem.zeroes(Layer) else try loadLayer(m, w, "layers", li, li);
     errdefer if (m.hybrid) |hy| {
         hy.deinit(gpa);
-        gpa.destroy(hy);
         m.hybrid = null;
     };
     if (opts.hybrid) |hp| {
@@ -6864,13 +6866,24 @@ pub fn coldOut(sc: *Scope, hy: *Hybrid, li: usize, p: usize, y: A, deps: *std.Ar
     return sc.reshape(out, shape);
 }
 
+fn arrayAvailable(a: A) bool {
+    if (a.ctx == null) return false;
+    var ready = false;
+    return mlx._mlx_array_is_available(&ready, a) == 0 and ready;
+}
+
 /// Layer `li`'s `kernel-f16` statistics since the last fold into the host totals (the device arrays were evaluated
 /// with the layer's last prompt call, so this waits on nothing); a value that overflowed f16 is reported at once.
 pub fn hybridColdFold(hy: *Hybrid, li: usize) !void {
+    return hybridColdFoldImpl(hy, li, false);
+}
+
+fn hybridColdFoldImpl(hy: *Hybrid, li: usize, ready_only: bool) !void {
     for (0..2) |p| {
         const slot = 2 * li + p;
         const st = hy.cold_stats[slot];
         if (st.ctx == null) continue;
+        if (ready_only and !arrayAvailable(st)) continue;
         hy.cold_stats[slot] = none;
         defer _ = mlx.mlx_array_free(st);
         try mlx.check(mlx.mlx_array_eval(st));
@@ -6880,7 +6893,7 @@ pub fn hybridColdFold(hy: *Hybrid, li: usize) !void {
         if (v[1] > 0) log.warn("deepseek_v41: hybrid: layer {d}: {d} cold prompt {s} outputs overflowed f16 (saturated at +-{e} in bf16); compare the KL dumps\n", .{ li, v[1], if (p == 0) "gate/up" else "down", 65504.0 * @as(f32, 1 << cold_f16_shift) });
         hy.cold_bad[slot] += v[1];
     }
-    if (li == 0) {
+    if (!ready_only and li == 0) {
         hy.cold_folds += 1;
         if (hy.cold_folds % 64 == 0) hybridColdSummary(hy, false);
     }
@@ -7182,6 +7195,15 @@ fn hybridRouted(sc: *Scope, m: *const Dsv41Model, hy: *const Hybrid, li: usize, 
 
 /// The `.ffn` region (and every caller of it): with use counting on, the region also returns the routes, counted
 /// here; `out` gets the new stream and the FFN's mix.
+fn runFfn(sc: *Scope, m: *const Dsv41Model, li: usize, args: []const A, out: *[2]A) !void {
+    if (m.hybrid) |hy| if (hy.usage != null) {
+        var o: [3]A = undefined;
+        try runRegion(sc, m, li, .ffn, args, &o);
+        out.* = .{ o[0], o[1] };
+        return hybridCount(sc, m, hy, li, o[2]);
+    };
+    try runRegion(sc, m, li, .ffn, args, out);
+}
 
 fn hotGateUp(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, row_map: A, idx: A) !?A {
     const lim = m.cfg.dsv4_swiglu_limit;
@@ -8203,7 +8225,7 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
         }
         for (0..L) |l| {
             var out: [2]A = undefined;
-            try runRegion(sc, m, li, .ffn, &.{ try sc.slice(x, 0, l, l + 1), try sc.slice(ao, 0, l, l + 1), try sc.slice(w.sa.pre, 0, l, l + 1), try sc.slice(w.sa.post, 0, l, l + 1), try sc.slice(w.sa.comb, 0, l, l + 1) }, &out);
+            try runFfn(sc, m, li, &.{ try sc.slice(x, 0, l, l + 1), try sc.slice(ao, 0, l, l + 1), try sc.slice(w.sa.pre, 0, l, l + 1), try sc.slice(w.sa.post, 0, l, l + 1), try sc.slice(w.sa.comb, 0, l, l + 1) }, &out);
             ys[l] = out[0];
             pres[l] = out[1];
         }
@@ -8248,7 +8270,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
 fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A) !A {
     if (m.ablation == null) {
         var o: [2]A = undefined; // the new stream, the FFN's mix
-        try runRegion(sc, m, li, .ffn, &.{ x, ao, sa.pre, sa.post, sa.comb }, &o);
+        try runFfn(sc, m, li, &.{ x, ao, sa.pre, sa.post, sa.comb }, &o);
         pre.* = o[1];
         return o[0];
     }
@@ -8256,7 +8278,10 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
-    const ro = if (ly.experts.ext) |*e| try routedOutside(sc, m, e, p[4], p[5], p[6]) else try routed(sc, m, ly, p[4], p[5], p[6]);
+    const ro = if (m.hybrid) |hy| blk: {
+        if (hy.usage != null) try hybridCount(sc, m, hy, li, p[5]);
+        break :blk try hybridRouted(sc, m, hy, li, p[4], p[5], p[6], li);
+    } else if (ly.experts.ext) |*e| try routedOutside(sc, m, e, p[4], p[5], p[6]) else try routed(sc, m, ly, p[4], p[5], p[6]);
     const y = try abl.ablate(sc, m, try withShared(sc, m, ly, p[4], ro));
     return hcExpand(sc, p[0], y, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
@@ -9755,8 +9780,15 @@ fn RegionBody(comptime kind: Region) type {
                     const pf = try hcExpandPreNorm(&sc, m, a[0], a[1], &sa, a[2], &ly.hc_ffn, ly.ffn_norm);
                     const x1 = pf.x1;
                     const r = try route(&sc, m, ly, pf.h, none);
-                    const y = try ffnDecode(&sc, m, ly, pf.h, r.idx, r.wts, x1, &pf.sp) orelse try hcExpand(&sc, x1, try withShared(&sc, m, ly, pf.h, try routed(&sc, m, ly, pf.h, r.idx, r.wts)), &pf.sp);
-                    res.* = mlx.mlx_vector_array_new_data(&.{ y, pf.sp.pre }, 2);
+                    if (m.hybrid) |hy| {
+                        // A hybrid layer's routed experts through its banks (fused, else the v1 slot chain); the routes ride
+                        // along when use is counted.
+                        const y = (try hybridFused(&sc, m, hy, li, pf.h, r.idx, r.wts, x1, &pf.sp)) orelse try hcExpand(&sc, x1, try withShared(&sc, m, ly, pf.h, try hybridRouted(&sc, m, hy, li, pf.h, r.idx, r.wts, null)), &pf.sp);
+                        res.* = if (hy.usage != null) mlx.mlx_vector_array_new_data(&.{ y, pf.sp.pre, r.idx }, 3) else mlx.mlx_vector_array_new_data(&.{ y, pf.sp.pre }, 2);
+                    } else {
+                        const y = try ffnDecode(&sc, m, ly, pf.h, r.idx, r.wts, x1, &pf.sp) orelse try hcExpand(&sc, x1, try withShared(&sc, m, ly, pf.h, try routed(&sc, m, ly, pf.h, r.idx, r.wts)), &pf.sp);
+                        res.* = mlx.mlx_vector_array_new_data(&.{ y, pf.sp.pre }, 2);
+                    }
                 },
                 // `ffn` up to the router: the new stream, the FFN's mix, its normed input and its routes
                 .ffn_pre => {
