@@ -4,8 +4,13 @@ const int p0 = meta[0], K = meta[2], window = meta[3], cap = meta[4], nc = meta[
 const int H = q_shape[1];
 constexpr int V = D / 32;
 const int pos = p0 + i;
+#ifdef DSPARK_FULL_WINDOW
+// All proposals see the same dense list of committed and draft keys.
+const int lo = 0, nw = cap;
+#else
 const int lo = metal::max(0, pos - window + 1);
 const int nw = pos - lo + 1;
+#endif
 float qv[V], acc[V];
 for (int v = 0; v < V; ++v) { qv[v] = float(q[(i * H + h) * D + lane * V + v]); acc[v] = 0.0f; }
 float mx = -INFINITY, den = 0.0f;

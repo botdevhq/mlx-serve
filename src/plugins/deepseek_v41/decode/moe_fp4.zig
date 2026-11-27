@@ -3,6 +3,8 @@
 //! affine 2- and 3-bit packs; this serves the pack that keeps the release's experts as shipped.
 
 const std = @import("std");
+const env = @import("../../../env.zig");
+const dflash_policy = @import("../../../engines/mlx/spec/dflash/policy.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
@@ -18,6 +20,28 @@ pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/d
 pub const UP_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "wts", "lim" };
 pub const DOWN_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "res", "post", "comb" };
 
+const bw_header = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_stage_bw_header.metal");
+const bw_up = kernelSource("plugins/deepseek_v41/kernels/dec_stage_bw_up.metal");
+const bw_down = kernelSource("plugins/deepseek_v41/kernels/dec_stage_bw_down.metal");
+
+/// Default `stagebw` shape cap: at most 16 simdgroups (<= 15 picks + shared).
+pub fn bwShape(rows: usize, topk: usize) bool {
+    return rows > 0 and topk > 0 and rows * topk <= 15;
+}
+
+/// Widened `stagebw` shape cap (`--dspark-grow-policy-parts stagebw`): serves grown B=7 (21 picks) and B=8 (24 picks)
+/// within the 32-lane Metal simdgroup cap (bit-identical to `stagefp4` via strided multi-pick slots).
+pub fn bwShapeWide(rows: usize, topk: usize) bool {
+    return rows > 0 and topk > 0 and rows * topk <= 24;
+}
+
+/// Active `stagebw` shape gate: default `<= 15` picks unless `--dspark-grow-policy` includes `stagebw`.
+pub fn bwShapeActive(rows: usize, topk: usize) bool {
+    const mask = dflash_policy.growPolicyMaskOf(env.span(.MLX_SERVE_DSPARK_GROW_POLICY));
+    if ((mask & dflash_policy.grow_policy_stagebw_bit) != 0) return bwShapeWide(rows, topk);
+    return bwShape(rows, topk);
+}
+
 /// Threads a threadgroup of the gate/up launch: two simdgroups.
 const up_threads = 64;
 
@@ -26,6 +50,7 @@ pub const Kernels = struct {
     up: mlx.mlx_fast_metal_kernel,
     down: mlx.mlx_fast_metal_kernel,
     lim: A,
+    bw: bool = false,
 
     pub fn deinit(self: Kernels) void {
         _ = mlx.mlx_fast_metal_kernel_free(self.up);
@@ -35,10 +60,14 @@ pub const Kernels = struct {
 };
 
 pub fn build(limit: f32) !Kernels {
-    const up = try dsv41.buildKernel("dsv41_dec_moe_fp4_up", &UP_INS, &.{"out"}, UP_SOURCE, HEADER);
+    return buildVariant(limit, false);
+}
+
+pub fn buildVariant(limit: f32, bw: bool) !Kernels {
+    const up = try dsv41.buildKernel(if (bw) "dsv41_dec_stage_bw_up" else "dsv41_dec_moe_fp4_up", &UP_INS, &.{"out"}, if (bw) bw_up else UP_SOURCE, if (bw) bw_header else HEADER);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(up);
-    const down = try dsv41.buildKernel("dsv41_dec_moe_fp4_down", &DOWN_INS, &.{"out"}, DOWN_SOURCE, HEADER);
-    return .{ .up = up, .down = down, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    const down = try dsv41.buildKernel(if (bw) "dsv41_dec_stage_bw_down" else "dsv41_dec_moe_fp4_down", &DOWN_INS, &.{"out"}, if (bw) bw_down else DOWN_SOURCE, if (bw) bw_header else HEADER);
+    return .{ .up = up, .down = down, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32), .bw = bw };
 }
 
 fn ci(v: usize) c_int {
@@ -62,7 +91,8 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
     const k = dims(h2, 1);
     const topk = dims(idx, 1);
     const n2 = dims(gu.w, 1);
-    if (rows < 1 or rows > decode.max_rows or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
+    if (rows < 1 or rows > decode.rowsCap() or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
+    if (kern.bw and !bwShapeActive(rows, topk)) return null;
     if (dims(idx, 0) != rows or !std.mem.eql(c_int, mlx.getShape(idx), mlx.getShape(wts))) return null;
     if (gu.qp.mode != .mxfp4 or gu.qp.bits != 4 or gu.qp.group_size != 32 or dims(gu.w, 2) != k / 8 or dims(gu.s, 1) != n2 or dims(gu.s, 2) != k / 32) return null;
     if (sgu.qp.mode != .mxfp8 or sgu.qp.bits != 8 or sgu.qp.group_size != 32) return null;
@@ -83,7 +113,7 @@ pub fn runUp(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, t
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(topk + 1), ci(n) }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * n * (topk * rows + 1)), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * n * (if (kern.bw) @min(topk * rows + 1, 16) else topk * rows + 1)), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, up_threads, 1, 1));
     inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "TOPK", topk } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
@@ -121,7 +151,8 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
     const N = dims(x1, 2);
     const hc = dims(x1, 1);
     const topk = dims(idx, 1);
-    if (R < 1 or R > decode.max_rows or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
+    if (R < 1 or R > decode.rowsCap() or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
+    if (kern.bw and !bwShapeActive(R, topk)) return null;
     if (K == 0 or K % 32 != 0 or sp.post.ctx == null or sp.comb.ctx == null) return null;
     if (down.qp.mode != .mxfp4 or down.qp.bits != 4 or down.qp.group_size != 32 or down.s.ctx == null or down.b.ctx != null) return null;
     if (shared.qp.mode != .mxfp8 or shared.qp.bits != 8 or shared.qp.group_size != 32 or shared.s.ctx == null) return null;
@@ -140,8 +171,9 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ ci(R), ci(hc), ci(N) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, shape.len, .bfloat16));
-    const tg = 32 * (topk + 1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), ci(R), 1));
+    const tg = 32 * (if (kern.bw) @min(R * topk + 1, 16) else topk + 1);
+    if (kern.bw) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(R)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), if (kern.bw) 1 else ci(R), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     inline for (.{ .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));

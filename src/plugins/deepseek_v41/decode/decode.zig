@@ -17,6 +17,7 @@ pub const ffn_in = @import("ffn_in.zig");
 pub const moe_up = @import("moe_up.zig");
 pub const moe_fp4 = @import("moe_fp4.zig");
 pub const hybrid_fused = @import("hybrid_fused.zig");
+pub const vexact_qmv = @import("vexact_qmv.zig");
 pub const moe_down = @import("moe_down.zig");
 
 const dsv41 = @import("../deepseek_v41.zig");
@@ -25,6 +26,39 @@ const A = mlx.mlx_array;
 
 /// The most rows a decode kernel serves in one launch: a plain step, or a DSpark verify block.
 pub const max_rows = 8;
+
+/// Most plain-decode slots `--exact-batch --exact-batch-max` can fuse in one pass (2..16).
+/// Solo verify / DSpark stays capped at `max_rows` (8); 9..16 only engages when explicitly opted in.
+pub const exact_batch_max_rows = 16;
+
+/// Effective row cap for exact-batch-capable decode kernels: identical to `rowsCap()` unless
+/// `--exact-batch` + `--exact-batch-max 9..16` is active alongside `--dec-rows 8` (or in tests).
+pub fn exactBatchRowsCap() usize {
+    const cap = rowsCap();
+    if (cap < max_rows) return cap;
+    if (!env.one(.MLX_SERVE_DSV41_EXACT_BATCH)) return cap;
+    const v = env.span(.MLX_SERVE_DSV41_EXACT_BATCH_MAX) orelse return cap;
+    const n = std.fmt.parseInt(usize, v, 10) catch return cap;
+    return std.math.clamp(n, cap, exact_batch_max_rows);
+}
+
+/// Rows the fused decode kernels serve (`--dec-rows`, 1..`max_rows`): 6 unless set, today's served range, so a build
+/// with `max_rows` 8 runs today's kernels at 1-6 rows and the op chain past them. Unit tests serve all of `max_rows`.
+/// Read once.
+pub fn rowsCap() usize {
+    const S = struct {
+        var cap: usize = 0;
+    };
+    if (env.requestOverridden()) return rowsCapNow();
+    if (S.cap == 0) S.cap = rowsCapNow();
+    return S.cap;
+}
+
+fn rowsCapNow() usize {
+    const dflt: usize = if (@import("builtin").is_test) max_rows else 6;
+    const v = env.span(.MLX_SERVE_DSV41_DEC_ROWS);
+    return if (v) |t| std.math.clamp(std.fmt.parseInt(usize, t, 10) catch dflt, 1, max_rows) else dflt;
+}
 pub const exact_batch_max: usize = 16;
 pub fn rowsCap() usize {
     return @import("../../../env.zig").int(.MLX_SERVE_DSV41_DEC_ROWS, usize, 6);
@@ -220,5 +254,5 @@ test "dsv41 dec ubench: a tensor sum's GPU-CPU-GPU hand-off without the network 
 test {
     _ = fixture;
     _ = @import("exact_test.zig");
-    inline for (.{ in_proj, wq_b, idx_score, topk, attn, wo_a, ffn_in, moe_up, moe_down }) |k| _ = k;
+    inline for (.{ in_proj, wq_b, idx_score, topk, attn, wo_a, ffn_in, moe_up, moe_down, vexact_qmv }) |k| _ = k;
 }

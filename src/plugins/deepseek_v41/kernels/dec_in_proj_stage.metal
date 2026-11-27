@@ -24,6 +24,9 @@ for (int k = 0; k < 8; ++k) {
   #pragma unroll
   for (int j = 0; j < HC; ++j) h8 += cp[j] * v[j][k];
   hb[k] = float(bfloat16_t(h8));
+#ifdef DSPARK_HEAD_NORM
+  flat[size_t(r) * D + 8 * t + k] = bfloat16_t(hb[k]);
+#endif
   s += hb[k] * hb[k];
 }
 s = simd_sum(s);

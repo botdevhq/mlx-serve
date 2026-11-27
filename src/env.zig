@@ -59,6 +59,7 @@ pub fn get(comptime name: @EnumLiteral()) ?[*:0]const u8 {
 pub fn named(comptime n: []const u8) ?[*:0]const u8 {
     if (!@hasDecl(vars, n)) @compileError("env: " ++ n ++ " is not registered in src/env.zig");
     const z = comptime std.fmt.comptimePrint("{s}", .{n});
+    if (requestOverrideSlot().load(.acquire)) |t| if (t.find(n)) |v| return v.value;
     switch (comptime @field(vars, n).kind) {
         .public, .tuning => if (snapshot_taken) return Slot(n).value,
         .diag => return diagFind(span(.MLX_SERVE_DIAG) orelse "", comptime diagToken(n), &DiagValue(n).buf),
@@ -208,6 +209,38 @@ pub fn Override(comptime name: @EnumLiteral()) type {
             if (self.had) set(name, self.buf[0..self.len :0].ptr) else unset(name);
         }
     };
+}
+
+/// One request's switch values: while set, `get` answers these names from here and every other name as usual.
+pub const RequestTable = struct {
+    pub const Entry = struct { name: []const u8, value: ?[*:0]const u8 };
+    entries: []const Entry,
+    key: u64,
+
+    pub fn find(t: *const RequestTable, name: []const u8) ?*const Entry {
+        for (t.entries) |*e| if (std.mem.eql(u8, e.name, name)) return e;
+        return null;
+    }
+};
+
+var test_request_override: std.atomic.Value(?*const RequestTable) = .init(null);
+
+pub inline fn requestOverrideSlot() *std.atomic.Value(?*const RequestTable) {
+    if (@import("builtin").is_test) return &test_request_override;
+    const f = @extern(*const fn () callconv(.c) *anyopaque, .{ .name = "mlx_serve_shared_env_request_override" });
+    return @ptrCast(@alignCast(f()));
+}
+
+pub fn setRequestOverride(t: ?*const RequestTable) void {
+    requestOverrideSlot().store(t, .release);
+}
+
+pub fn requestKey() u64 {
+    return if (requestOverrideSlot().load(.acquire)) |t| t.key else 0;
+}
+
+pub fn requestOverridden() bool {
+    return requestOverrideSlot().load(.acquire) != null;
 }
 
 pub fn onValue(raw: ?[*:0]const u8) bool {

@@ -5,6 +5,11 @@
 constexpr int D = 512;
 constexpr int BK = 128;
 constexpr int RING = 1 << 24;
+#ifdef DSV41_ATTN_CUR
+// `--fusion attncur`: the keys of this step's own rows (positions p0 .. p0 + R - 1) come from `cur` (wq_b's KV rows, the
+// values the window write copies into the ring), so the ring read is the one before this step's write.
+constexpr int CUR = 1 << 25;
+#endif
 
 const int p0 = meta[0], nc = meta[1], window = meta[2], cap = meta[3];
 const int qi = int(threadgroup_position_in_grid.y);
@@ -49,7 +54,12 @@ for (int j = int(tid); j < BK; j += 128) {
   int s = -1;
   if (j < tile_keys) {
     const int t = t_lo + j;
-    if (t < nw) s = RING | ((lo + t) % cap);
+    if (t < nw) {
+      s = RING | ((lo + t) % cap);
+#ifdef DSV41_ATTN_CUR
+      if (lo + t >= p0) s = CUR | (lo + t - p0);
+#endif
+    }
     else {
       const int c = topk[qi * K + t - nw];
       if (c >= 0 && c < nc) s = c;
@@ -60,6 +70,9 @@ for (int j = int(tid); j < BK; j += 128) {
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
 auto krow = [&](int s) -> const device T* {
+#ifdef DSV41_ATTN_CUR
+  if (s >= CUR) return cur + size_t(s - CUR) * D;
+#endif
   return s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;
 };
 

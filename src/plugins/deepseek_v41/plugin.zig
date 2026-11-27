@@ -341,6 +341,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     };
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .hybrid = m.hybrid_plan, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
+    if (@import("../../env.zig").span(.MLX_SERVE_DSPARK_BENCH)) |out| try benchToFile(m.mdl, out);
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
     if (m.mdl.dspark) |*w| if (!m.mdl.draft_shard) try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);
@@ -562,7 +563,8 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec)) |refused| return refused;
     var states: [max_batch]*dsv41.State = undefined;
     var gens: [max_batch]u64 = undefined;
-    var alone = m.mdl.pair != null or m.mdl.streamed != null;
+    const exact = dsv41.verify_exact.enabled(.head) or @import("../../env.zig").one(.MLX_SERVE_DSV41_EXACT_BATCH);
+    var alone = (exact and !dsv41.exactBatch(m.mdl, n)) or m.mdl.pair != null or m.mdl.streamed != null;
     for (f.slots.slice(), 0..) |slot, k| {
         if (f.positions.len == n and f.positions.slice()[k] == 0) {
             alone = true;
@@ -795,7 +797,7 @@ fn auxDescribe(_: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) cal
     const sn = snapOf(handle) orelse return Verdict.refuse(.unsupported, "deepseek_v41: no snapshot to describe");
     if (out.size < @sizeOf(abi.AuxSnapshotInfo)) return Verdict.refuse(.unsupported, "deepseek_v41: snapshot metadata is too short");
     if (sn.n != sn.ids.len) return Verdict.refuse(.failed, "deepseek_v41: snapshot boundary differs from its ids");
-    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = sn.vision_key };
+    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = dsv41.snapshotPrefixKey(sn.arithmetic, sn.vision_key) };
     return .ok;
 }
 
@@ -941,6 +943,7 @@ fn auxExportArrays(mp: *anyopaque, handle: abi.Handle, out: *abi.AuxExport) call
     if (!auxEnabled(mp)) return Verdict.refuse(.unsupported, "deepseek_v41: auxiliary cache requires an unpaired instance");
     const sn = snapOf(handle) orelse return Verdict.refuse(.failed, "deepseek_v41: no snapshot to export");
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (sn.request_overridden) return Verdict.refuse(.unsupported, "request-specific snapshot arithmetic");
     dsv41.exportSnapshot(m.mdl, sn, out) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
@@ -1071,4 +1074,16 @@ test {
     _ = @import("contract.zig");
     _ = @import("decode/decode.zig");
     _ = @import("ablation_test.zig");
+}
+
+fn benchToFile(mdl: *dsv41.Dsv41Model, out: []const u8) !void {
+    const ctx_len = std.fmt.parseInt(usize, @import("../../env.zig").span(.MLX_SERVE_DSPARK_BENCH_CTX) orelse "8192", 10) catch 8192;
+    const rows = std.fmt.parseInt(usize, @import("../../env.zig").span(.MLX_SERVE_DSPARK_BENCH_ROWS) orelse "7", 10) catch 7;
+    std.log.info("deepseek_v41: DSpark verify bench at {d} tokens, 1..{d} rows ...", .{ ctx_len, rows });
+    const r = try dsv41.benchVerify(mdl, gpa, ctx_len, 2048, rows, 12);
+    const json = try dsv41.benchJson(gpa, &r);
+    defer gpa.free(json);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out, .data = json });
+    std.log.info("deepseek_v41: DSpark verify bench -> {s}: {s}", .{ out, std.mem.trimEnd(u8, json, "\n") });
 }

@@ -92,7 +92,7 @@ fn ranges(rows: usize, ncols: usize) usize {
 pub fn scores(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, q: A, w: A, keys: A, p0: usize, ratio: usize, cand: ?A) !?A {
     if (!mlx.streamIsGpu(sc.s) or !nax.naxAvailable() or m.qat_off) return null;
     const rows = dim(q, 0);
-    if (rows == 0 or rows > decode.max_rows or ratio == 0) return null;
+    if (rows == 0 or rows > decode.rowsCap() or ratio == 0) return null;
     const qdt = mlx.mlx_array_dtype(q);
     if ((qdt != .float32 and qdt != .bfloat16) or mlx.mlx_array_dtype(keys) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return null;
     if (mlx.getShape(q).len != 3 or dim(q, 1) != heads or dim(q, 2) != channels) return null;
@@ -146,7 +146,7 @@ fn poolPlan(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, li: usize, rows: A, pe
     const wk = iw.wk orelse return null;
     const ratio: usize = ly.ratio;
     const r = dim(rows, 0);
-    if (r == 0 or r > decode.max_rows or (ratio != 1 and ratio != 2) or m.cfg.head_dim != 512 or m.cfg.dsv4_index_head_dim != channels) return null;
+    if (r == 0 or r > decode.rowsCap() or (ratio != 1 and ratio != 2) or m.cfg.head_dim != 512 or m.cfg.dsv4_index_head_dim != channels) return null;
     if (wk.ext != null or mlx.mlx_array_dtype(wk.w) != .bfloat16 or wk.s.ctx != null or mlx.mlx_array_dtype(cw.norm) != .bfloat16 or mlx.mlx_array_dtype(iw.k_norm) != .bfloat16) return null;
     const pooling = ratio == 2;
     if (dim(rows, 1) != (if (pooling) @as(usize, 1024) else 512) or mlx.mlx_array_dtype(rows) != (if (pooling) mlx.mlx_dtype.float32 else .bfloat16)) return null;
@@ -236,7 +236,7 @@ const ScoreCase = struct {
     }
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > decode.max_rows or s.n == 0 or s.k != channels) return null;
+        if (s.rows == 0 or s.rows > decode.rowsCap() or s.n == 0 or s.k != channels) return null;
         var g = metal.Geometry{ .grid = .{ ci(ranges(s.rows, cols(p, s)) * s.rows * sg_per_tg * 32), 1, 1 }, .tg = .{ sg_per_tg * 32, 1, 1 } };
         g.out(&.{ ci(s.rows), ci(cols(p, s)) }, .float32);
         g.dtype("QT", .bfloat16);
@@ -305,7 +305,7 @@ const PoolCase = struct {
     }
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > decode.max_rows or s.k != 512 or s.n > @intFromBool(p.pooling) or groups(p, s) == 0) return null;
+        if (s.rows == 0 or s.rows > decode.rowsCap() or s.k != 512 or s.n > @intFromBool(p.pooling) or groups(p, s) == 0) return null;
         const G = groups(p, s);
         var g = metal.Geometry{ .grid = .{ ci((G + @intFromBool(leftover(p, s))) * 128), 1, 1 }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ ci(G), 512 }, .bfloat16);

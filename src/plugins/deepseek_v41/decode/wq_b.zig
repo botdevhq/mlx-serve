@@ -7,15 +7,58 @@ const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
 const system = @import("../../../sdk/util/system.zig");
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
+const proj = @import("attn_proj.zig");
 const fixture = @import("fixture.zig");
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wq_b.metal");
+pub const PREP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_prep.metal");
+pub const PROJ_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_proj.metal");
 pub const HEADER = dsv41.FP8_HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_header.metal");
 pub const INS = [_][*:0]const u8{ "qa", "qn", "w_q", "s_q", "w_i", "s_i", "kv", "kvn", "periods", "periods_i", "pos", "z", "eps" };
 pub const OUTS = [_][*:0]const u8{ "q", "q_idx", "kv_row", "pre", "post", "comb" };
+pub const PREP_INS = [_][*:0]const u8{ "qa", "qn", "kv", "kvn", "periods", "pos", "z", "eps" };
+pub const PREP_OUTS = [_][*:0]const u8{ "qr", "kv_row", "pre", "post", "comb" };
+pub const PROJ_INS = [_][*:0]const u8{ "qr", "w_q", "s_q", "w_i", "s_i", "periods", "periods_i", "pos" };
+pub const PROJ_OUTS = [_][*:0]const u8{ "q", "q_idx" };
+
+pub const FastGeom = struct { sgs: usize, c: usize, prefetch: bool = false, g: usize = 0 };
+
+/// Dispatch counter for tests (confirming 2-stage wq_b engaged when --dec-proj-fast wqb is on and stayed idle when off).
+pub var dec_proj_wqb_calls: u64 = 0;
+
+var prep_kernel_cache: ?mlx.mlx_fast_metal_kernel = null;
+var proj_kernel_cache: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn buildPrep() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41_dec_wq_b_prep", &PREP_INS, &PREP_OUTS, PREP_SOURCE, HEADER);
+}
+
+pub fn buildProj() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41_dec_wq_b_proj", &PROJ_INS, &PROJ_OUTS, PROJ_SOURCE, HEADER);
+}
+
+fn prepKernel() !mlx.mlx_fast_metal_kernel {
+    if (prep_kernel_cache) |k| return k;
+    const k = try buildPrep();
+    prep_kernel_cache = k;
+    return k;
+}
+
+fn projKernel() !mlx.mlx_fast_metal_kernel {
+    if (proj_kernel_cache) |k| return k;
+    const k = try buildProj();
+    proj_kernel_cache = k;
+    return k;
+}
+
+pub fn defaultFastGeom(_: usize) FastGeom {
+    // 1 TG per 32-row unit (1,024 TGs plain / 1,152 TGs idx = 12.8..14.4 TGs/core on 80-core M5 Ultra),
+    // 0 B TG mem on plain layers, outer-i C=2 L1 qr reuse.
+    return .{ .sgs = 8, .c = 2, .prefetch = false, .g = 0 };
+}
 
 /// The query latent's width and the kv row's.
 const K = 1280;
@@ -32,8 +75,27 @@ pub const Out = struct { q: A, q_idx: ?A, kv_row: A, sa: dsv41.Split };
 const SGS = 8;
 
 pub fn groups() usize {
+    return groupsFor(proj.mode());
+}
+
+fn effectiveMode(mode: proj.Mode, rows: usize) proj.Mode {
+    return switch (proj.forRows(mode, rows)) {
+        .m5_wide => .g4,
+        .m5 => if (rows <= 1) .off else if (rows <= 3) .g2 else .g4,
+        else => |m| m,
+    };
+}
+
+fn groupsFor(mode: proj.Mode) usize {
     const cores = system.gpuCoreCount();
-    return if (cores > 0) 2 * cores else 160;
+    const per: usize = switch (mode) {
+        .off => if (@import("hybrid_fused.zig").decBwPart("wqb")) 4 else 2,
+        .g2 => 2,
+        .g4 => 4,
+        .g8 => 8,
+        .m5, .m5_wide => 2,
+    };
+    return if (cores > 0) per * cores else 80 * per;
 }
 
 fn ci(v: usize) c_int {
@@ -56,7 +118,138 @@ fn mxfp8Rows(l: dsv41.Lin, n: usize) bool {
 /// and `kv` `[rows, K]`, `[rows, 512]` bf16 (the `q_kv` GEMV's), `z` `[rows, 24]` f32 (this stage's hc mixes). Null where the shape or the
 /// weights' format is not served.
 pub fn run(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A) !?Out {
-    return launch(sc, m, kern, ly, li, qa, kv, z, pos, groups());
+    const rows = dim(qa, 0);
+    // For R > max_rows (9..16 exact-batch), 1-stage xs[R*320] exceeds 32 KiB TG mem; 2-stage with C=1 is exact and zero-TG-mem on plain layers.
+    if (rows > decode.max_rows) {
+        return launchTwoStage(sc, m, ly, li, qa, kv, z, pos, .{ .sgs = 8, .c = 1, .prefetch = false, .g = 0 });
+    }
+    // Gate plain layers to R >= 5 on M5 Ultra (R=1..4 plain is flat/0.98-1.01x vs 1-stage m5_wide;
+    // R=5..8 plain wins 1.01x..1.12x / -0.02..-0.35 ms); indexer layers win from R=1..8 (1.01x..1.17x).
+    if (proj.decProjFastWqb() and (rows >= 5 or ly.idx != null)) {
+        if (try launchTwoStage(sc, m, ly, li, qa, kv, z, pos, defaultFastGeom(rows))) |out| {
+            dec_proj_wqb_calls += 1;
+            return out;
+        }
+    }
+    return launch(sc, m, kern, ly, li, qa, kv, z, pos, null);
+}
+
+pub fn launchTwoStageWith(
+    sc: *dsv41.Scope,
+    kprep: mlx.mlx_fast_metal_kernel,
+    kproj: mlx.mlx_fast_metal_kernel,
+    m: *const dsv41.Dsv41Model,
+    ly: *const dsv41.Layer,
+    li: usize,
+    qa: A,
+    kv: A,
+    z: A,
+    pos: A,
+    geom: FastGeom,
+) !?Out {
+    const c = &m.cfg;
+    if (m.qat_off or m.act != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
+    const rows = dim(qa, 0);
+    const heads = c.num_attention_heads;
+    const hd = c.head_dim;
+    const hc = c.dsv4_hc_mult;
+    if (rows < 1 or rows > decode.exactBatchRowsCap() or dim(qa, 1) != K or hd != KV or c.dsv4_rope_head_dim != 64 or hc != 4) return null;
+    if (mlx.getShape(pos).len != 1 or dim(pos, 0) != rows or mlx.mlx_array_dtype(pos) != .int32) return null;
+    if (c.dsv4_q_lora_rank != K or !mxfp8Rows(ly.wq_b, heads * hd)) return null;
+    const idx_n = if (ly.idx != null) c.dsv4_index_n_heads * c.dsv4_index_head_dim else 0;
+    if (ly.idx) |iw| if (c.dsv4_index_head_dim != 128 or idx_n % 32 != 0 or !mxfp8Rows(iw.wq_b, idx_n)) return null;
+    if ((geom.c != 1 and geom.c != 2) or geom.sgs == 0 or (16 % geom.sgs) != 0) return null;
+    const rq = geom.sgs * 2 * geom.c;
+    if ((heads * hd) % rq != 0) return null;
+    const iw_q = if (ly.idx) |iw| iw.wq_b else ly.wq_b;
+    const act = mlx.mlx_array_dtype(qa);
+    const eps = try dsv41.hcEps(sc, m);
+
+    // Stage 1: kv_row (R TGs) + attention HC split (1 TG) + pre-normed qr in [5, 4, R, 16] ushort4 layout (R TGs).
+    const pc = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(pc);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(pc, &[_]c_int{ ci(rows), K }, 2, act));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(pc, &[_]c_int{ ci(rows), KV }, 2, act));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(pc, &[_]c_int{ ci(rows), ci(hc) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(pc, &[_]c_int{ ci(rows), ci(hc) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(pc, &[_]c_int{ ci(rows), ci(hc), ci(hc) }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(pc, ci((2 * rows + 1) * SGS * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(pc, ci(SGS * 32), 1, 1));
+    inline for (.{
+        .{ "R", rows },
+        .{ "HC", hc },
+        .{ "ITERS", c.dsv4_hc_sinkhorn_iters },
+        .{ "RD", c.dsv4_rope_head_dim },
+    }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(pc, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(pc, "T", act));
+    const piv = mlx.mlx_vector_array_new_data(&[_]A{ qa, ly.q_norm, kv, ly.kv_norm, dsv41.ropeFor(m, li).fwd, pos, z, eps }, PREP_INS.len);
+    defer _ = mlx.mlx_vector_array_free(piv);
+    var pov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(pov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pov, kprep, piv, pc, sc.s));
+    var qr = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&qr, pov, 0));
+    // Free transient qr (2.5..20 KiB) immediately after Stage 2 captures it in the MLX graph.
+    defer _ = mlx.mlx_array_free(qr);
+    var prep_outs: [4]A = undefined;
+    for (&prep_outs, 0..) |*a, k| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, pov, k + 1));
+        _ = try sc.keep(a.*);
+    }
+
+    // Stage 2: zero-TG-mem (plain) / 256B-TG-mem (idx) outer-i C-pair wq_b + q_idx projection reading L1-resident qr.
+    const ui = idx_n / 32;
+    const uq = (heads * hd) / rq;
+    const total_units = ui + uq;
+    const g_eff = if (geom.g == 0 or geom.g > total_units) total_units else geom.g;
+    const qc = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(qc);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(qc, &[_]c_int{ ci(rows), ci(heads), ci(hd) }, 3, act));
+    if (ly.idx != null)
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(qc, &[_]c_int{ ci(rows), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }, 3, .float32))
+    else
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(qc, &[_]c_int{1}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(qc, ci(g_eff * geom.sgs * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(qc, ci(geom.sgs * 32), 1, 1));
+    inline for (.{
+        .{ "R", rows },
+        .{ "SGS", geom.sgs },
+        .{ "C", geom.c },
+        .{ "PREFETCH", @as(usize, @intFromBool(geom.prefetch)) },
+        .{ "G", g_eff },
+        .{ "NQ", heads * hd },
+        .{ "NI", idx_n },
+        .{ "RD", c.dsv4_rope_head_dim },
+    }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(qc, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(qc, "T", act));
+    const qiv = mlx.mlx_vector_array_new_data(&[_]A{ qr, ly.wq_b.w, ly.wq_b.s, iw_q.w, iw_q.s, dsv41.ropeFor(m, li).fwd, m.rope_yarn.fwd, pos }, PROJ_INS.len);
+    defer _ = mlx.mlx_vector_array_free(qiv);
+    var qov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(qov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&qov, kproj, qiv, qc, sc.s));
+    var q_out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&q_out, qov, 0));
+    _ = try sc.keep(q_out);
+    var qi_out: ?A = null;
+    if (ly.idx != null) {
+        var qi = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&qi, qov, 1));
+        _ = try sc.keep(qi);
+        qi_out = qi;
+    }
+    return .{
+        .q = q_out,
+        .q_idx = qi_out,
+        .kv_row = prep_outs[0],
+        .sa = .{ .pre = prep_outs[1], .post = prep_outs[2], .comb = prep_outs[3] },
+    };
+}
+
+pub fn launchTwoStage(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A, geom: FastGeom) !?Out {
+    const kp = try prepKernel();
+    const kj = try projKernel();
+    return launchTwoStageWith(sc, kp, kj, m, ly, li, qa, kv, z, pos, geom);
 }
 
 /// Whether `launch` serves layer `ly` at all: its formats and the config, before any rows (`Dsv41Model.exact`'s check).
@@ -80,15 +273,17 @@ pub fn rowsAt(sc: *dsv41.Scope, p0: usize, rows: usize) !A {
     return sc.ints(v[0..rows], &.{ci(rows)});
 }
 
-/// `run` with `g` threadgroups walking the units.
-pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A, g: usize) !?Out {
+/// `run` with an optional fixed number of threadgroups walking the units.
+pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A, fixed_groups: ?usize) !?Out {
     const c = &m.cfg;
     if (m.qat_off or m.act != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
     const rows = dim(qa, 0);
+    const mode: proj.Mode = effectiveMode(proj.mode(), rows);
+    const g = fixed_groups orelse groupsFor(mode);
     const heads = c.num_attention_heads;
     const hd = c.head_dim;
     const hc = c.dsv4_hc_mult;
-    if (rows < 1 or rows > decode.max_rows or dim(qa, 1) != K or hd != KV or c.dsv4_rope_head_dim != 64 or hc != 4) return null;
+    if (rows < 1 or rows > decode.rowsCap() or dim(qa, 1) != K or hd != KV or c.dsv4_rope_head_dim != 64 or hc != 4) return null;
     if (mlx.getShape(pos).len != 1 or dim(pos, 0) != rows or mlx.mlx_array_dtype(pos) != .int32) return null;
     if (c.dsv4_q_lora_rank != K or !mxfp8Rows(ly.wq_b, heads * hd)) return null;
     const idx_n = if (ly.idx != null) c.dsv4_index_n_heads * c.dsv4_index_head_dim else 0;
@@ -113,6 +308,7 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
     inline for (.{
         .{ "R", rows },
         .{ "SGS", SGS },
+        .{ "STREAM", @intFromBool(mode != .off) },
         .{ "G", g },
         .{ "NQ", heads * hd },
         .{ "NI", idx_n },
@@ -326,7 +522,7 @@ const Wqb = struct {
     pub const Params = struct { g: usize };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows < 1 or s.rows > decode.max_rows or s.n == 0 or s.n % KV != 0 or s.k % cx.IHD != 0 or p.g < s.rows + 1) return null;
+        if (s.rows < 1 or s.rows > decode.rowsCap() or s.n == 0 or s.n % KV != 0 or s.k % cx.IHD != 0 or p.g < s.rows + 1) return null;
         var g = metal.Geometry{ .grid = .{ ci(p.g * SGS * 32), 1, 1 }, .tg = .{ SGS * 32, 1, 1 } };
         g.out(&.{ ci(s.rows), ci(s.n / KV), KV }, cx.act);
         if (s.k > 0) {
@@ -339,7 +535,7 @@ const Wqb = struct {
         g.out(&.{ ci(s.rows), cx.HC }, .float32);
         g.out(&.{ ci(s.rows), cx.HC }, .float32);
         g.out(&.{ ci(s.rows), cx.HC, cx.HC }, .float32);
-        inline for (.{ .{ "R", s.rows }, .{ "SGS", SGS }, .{ "G", p.g }, .{ "NQ", s.n }, .{ "NI", s.k }, .{ "HC", cx.HC }, .{ "ITERS", cx.ITERS }, .{ "RD", cx.RD } }) |t| g.int(t[0], t[1]);
+        inline for (.{ .{ "R", s.rows }, .{ "SGS", SGS }, .{ "G", p.g }, .{ "STREAM", 0 }, .{ "NQ", s.n }, .{ "NI", s.k }, .{ "HC", cx.HC }, .{ "ITERS", cx.ITERS }, .{ "RD", cx.RD } }) |t| g.int(t[0], t[1]);
         g.dtype("T", cx.act);
         return g;
     }
@@ -753,7 +949,7 @@ fn integerLin(sc: *dsv41.Scope, rng: std.Random, n: usize) !dsv41.Lin {
 const test_groups = [_]usize{ 0, 7, 19 };
 
 test "dsv41 dec wq_b: bit-equal to the chain where every sum is exact (small integers), 1..6 rows, with and without the indexer" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const fx = try fixture.Fixture.init(testing.allocator, .{ .lo = 20, .hi = 21, .experts = 2, .ctx = 0 });
     defer fx.deinit();
     var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
@@ -784,7 +980,7 @@ test "dsv41 dec wq_b: bit-equal to the chain where every sum is exact (small int
             const pos = try scalar(&sc, @intCast(3001 + 17 * rows));
             const want = try chain(&sc, fx.m, &l, 20, qa, kv, z, pos);
             for (test_groups) |g| {
-                const got = (try launch(&sc, fx.m, kern, &l, 20, qa, kv, z, try rowsAt(&sc, 3001 + 17 * rows, rows), if (g == 0) groups() else g)) orelse return error.Declined;
+                const got = (try launch(&sc, fx.m, kern, &l, 20, qa, kv, z, try rowsAt(&sc, 3001 + 17 * rows, rows), if (g == 0) groups() else @max(g, rows + 1))) orelse return error.Declined;
                 try testing.expectEqual(@as(usize, 0), try differing(got.q, want.q));
                 if (with_idx) try testing.expectEqual(@as(usize, 0), try differing(got.q_idx.?, want.q_idx.?));
                 try testing.expectEqual(@as(usize, 0), try differing(got.kv_row, want.kv_row));
@@ -836,7 +1032,7 @@ fn noWorse(label: []const u8, got: A, ch: A, tr: A) !void {
 }
 
 test "dsv41 dec wq_b: no further from f32 truth than the chain on the fixture's layers, 1, 2, 4 and 6 rows; kv row and split equal" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const kern = try build();
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
     for ([_][2]usize{ .{ 20, 25 }, .{ 2, 4 } }) |range| {
@@ -874,7 +1070,7 @@ test "dsv41 dec wq_b: no further from f32 truth than the chain on the fixture's 
 }
 
 test "dsv41 dec wq_b: the declared launch is the wrapper's dispatch, with and without the indexer; it registers" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     var set = kc.Set.init(testing.allocator);
     defer set.deinit();
     try register(&set);
@@ -913,7 +1109,7 @@ test "dsv41 dec wq_b: the declared launch is the wrapper's dispatch, with and wi
 }
 
 test "dsv41 dec wq_b: gates 1-4 of the kernel contract hold for the registration" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     var set = kc.Set.init(testing.allocator);
     defer set.deinit();
     try register(&set);
@@ -953,7 +1149,7 @@ fn splitTime(b: *Bench, kern: mlx.mlx_fast_metal_kernel, g: usize, rows: usize, 
 }
 
 test "dsv41 dec wq_b: ubench" {
-    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const b = try Bench.init(49);
     defer b.deinit();
     const kern = try build();
@@ -969,4 +1165,351 @@ test "dsv41 dec wq_b: ubench" {
         const sc_ = try splitTime(b, kern, groups(), rows, with_idx, true);
         std.debug.print("[dec-ubench-eval] {s} R={d}: host build {d:.1} us of the above, device alone {d:.1} us ({d:.0} GB/s); replaced chain {d:.1} + {d:.1}\n", .{ if (with_idx) "wq_b+idx" else "wq_b", rows, sp[0], sp[1], bytes / sp[1] / 1e3, sc_[0], sc_[1] });
     };
+}
+
+fn projectionBytes(rig: *metal.Rig, out: Out) ![]const u8 {
+    const arrays = [_]A{ out.q, out.kv_row, out.sa.pre, out.sa.post, out.sa.comb, out.q_idx orelse none };
+    return rig.bytesOf(arrays[0..if (out.q_idx != null) @as(usize, 6) else 5]);
+}
+
+test "attn-proj-fast: wq_b matches every served output byte with and without indexer at R=1..8 (wide verify)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const env = @import("../../../env.zig");
+    const stock = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, null);
+    defer stock.restore();
+    const fx = try fixture.Fixture.init(testing.allocator, .{ .lo = 20, .hi = 21, .experts = 2, .ctx = 0 });
+    defer fx.deinit();
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    var rig = metal.Rig.init(testing.allocator);
+    defer rig.deinit();
+    for (1..9) |rows| {
+        var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        const qa = try randn(&sc, 41 + rows, &.{ ci(rows), K }, .bfloat16, 2);
+        const kv = try randn(&sc, 51 + rows, &.{ ci(rows), KV }, .bfloat16, 2);
+        const z = try randn(&sc, 61 + rows, &.{ ci(rows), 24 }, .float32, 1.5);
+        const pos = try rowsAt(&sc, 3001, rows);
+        for ([_]bool{ false, true }) |with_idx| {
+            var ly = fx.layer(20).*;
+            if (!with_idx) ly.idx = null;
+            const ref = (try run(&sc, fx.m, kern, &ly, 20, qa, kv, z, pos)).?;
+            const expected = try testing.allocator.dupe(u8, try projectionBytes(&rig, ref));
+            defer testing.allocator.free(expected);
+            for ([_][*:0]const u8{ "1", "2", "3", "4", "5" }) |mode| {
+                const old = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, mode);
+                defer old.restore();
+                const got = (try run(&sc, fx.m, kern, &ly, 20, qa, kv, z, pos)).?;
+                try testing.expect(std.mem.eql(u8, expected, try projectionBytes(&rig, got)));
+            }
+        }
+    }
+}
+
+test "attn-proj-fast: wq_b isolated ubench" {
+    try benchWqB(1, 6, &.{ "off", "1", "2", "3" });
+}
+
+test "wide verify attn-proj-fast: wq_b isolated ubench" {
+    try benchWqB(7, 8, &.{ "4", "5" });
+}
+
+fn benchWqB(first: usize, last: usize, modes: []const [*:0]const u8) !void {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const b = try Bench.init(16);
+    defer b.deinit();
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    for ([_]bool{ false, true }) |idx| for (first..last + 1) |rows| {
+        for (0..modes.len) |i| {
+            const mode = modes[(i + rows - 1) % modes.len];
+            const old = @import("../../../env.zig").override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, mode);
+            defer old.restore();
+            const us = try chainTime(b, kern, groupsFor(effectiveMode(proj.mode(), rows)), rows, idx, false);
+            std.debug.print("[attn-proj] wqb idx={} R={d} mode={s} us/L={d:.2}\n", .{ idx, rows, mode, us });
+        }
+    };
+}
+
+test "dsv41 dec-proj-fast: wq_b 2-stage matches stock dec_wq_b and m5_wide bit-identically across R=1..8, plain/idx, all geoms, nonfinite, and 1-row independence" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const env = @import("../../../env.zig");
+    const ov_apf = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, "5");
+    defer ov_apf.restore();
+    const ov_dpf = env.override(.MLX_SERVE_DSV41_DEC_PROJ_FAST, null);
+    defer ov_dpf.restore();
+
+    const fx = try fixture.Fixture.init(testing.allocator, .{ .lo = 20, .hi = 21, .experts = 2, .ctx = 0 });
+    defer fx.deinit();
+    const kstock = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kstock);
+    const kprep = try buildPrep();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kprep);
+    const kproj = try buildProj();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kproj);
+    var rig = metal.Rig.init(testing.allocator);
+    defer rig.deinit();
+
+    const geoms = [_]FastGeom{
+        .{ .sgs = 8, .c = 2, .prefetch = false, .g = 0 },
+        .{ .sgs = 8, .c = 2, .prefetch = true, .g = 0 },
+        .{ .sgs = 4, .c = 2, .prefetch = false, .g = 0 },
+        .{ .sgs = 8, .c = 1, .prefetch = false, .g = 0 },
+        .{ .sgs = 8, .c = 1, .prefetch = true, .g = 0 },
+        .{ .sgs = 4, .c = 1, .prefetch = false, .g = 0 },
+        .{ .sgs = 8, .c = 2, .prefetch = false, .g = 128 },
+    };
+
+    for (1..9) |rows| {
+        var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        const qa = try randn(&sc, 141 + rows, &.{ ci(rows), K }, .bfloat16, 2);
+        const kv = try randn(&sc, 151 + rows, &.{ ci(rows), KV }, .bfloat16, 2);
+        const z = try randn(&sc, 161 + rows, &.{ ci(rows), 24 }, .float32, 1.5);
+        const pos = try rowsAt(&sc, 3001 + 19 * rows, rows);
+        for ([_]bool{ false, true }) |with_idx| {
+            var ly = fx.layer(20).*;
+            if (!with_idx) ly.idx = null;
+            const ref = (try launch(&sc, fx.m, kstock, &ly, 20, qa, kv, z, pos, null)).?;
+            const expected = try testing.allocator.dupe(u8, try projectionBytes(&rig, ref));
+            defer testing.allocator.free(expected);
+            for (geoms) |gm| {
+                const got = (try launchTwoStageWith(&sc, kprep, kproj, fx.m, &ly, 20, qa, kv, z, pos, gm)).?;
+                try testing.expectEqualSlices(u8, expected, try projectionBytes(&rig, got));
+            }
+            // Also verify live dispatch via run() when MLX_SERVE_DSV41_DEC_PROJ_FAST=wqb.
+            const c0 = dec_proj_wqb_calls;
+            env.set(.MLX_SERVE_DSV41_DEC_PROJ_FAST, "wqb");
+            const got_live = (try run(&sc, fx.m, kstock, &ly, 20, qa, kv, z, pos)).?;
+            env.unset(.MLX_SERVE_DSV41_DEC_PROJ_FAST);
+            if (rows >= 5 or with_idx) {
+                try testing.expectEqual(c0 + 1, dec_proj_wqb_calls);
+            } else {
+                try testing.expectEqual(c0, dec_proj_wqb_calls);
+            }
+            try testing.expectEqualSlices(u8, expected, try projectionBytes(&rig, got_live));
+        }
+    }
+
+    // Nonfinite NaN/Inf bit-identity check at R=4 with indexer.
+    {
+        var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        var qa_h: [4 * K]f32 = undefined;
+        var kv_h: [4 * KV]f32 = undefined;
+        var z_h: [4 * 24]f32 = undefined;
+        for (&qa_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.25;
+        for (&kv_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.25;
+        for (&z_h, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.25;
+        qa_h[0] = std.math.nan(f32);
+        qa_h[K + 17] = std.math.inf(f32);
+        qa_h[2 * K + 33] = -std.math.inf(f32);
+        kv_h[KV + 5] = std.math.nan(f32);
+        const qa = try f32Array(&sc, &qa_h, &.{ 4, K }, .bfloat16);
+        const kv = try f32Array(&sc, &kv_h, &.{ 4, KV }, .bfloat16);
+        const z = try f32Array(&sc, &z_h, &.{ 4, 24 }, .float32);
+        const pos = try rowsAt(&sc, 3001, 4);
+        const ly = fx.layer(20);
+        const ref = (try launch(&sc, fx.m, kstock, ly, 20, qa, kv, z, pos, null)).?;
+        const expected = try testing.allocator.dupe(u8, try projectionBytes(&rig, ref));
+        defer testing.allocator.free(expected);
+        const got = (try launchTwoStageWith(&sc, kprep, kproj, fx.m, ly, 20, qa, kv, z, pos, defaultFastGeom(4))).?;
+        try testing.expectEqualSlices(u8, expected, try projectionBytes(&rig, got));
+    }
+
+    // 1-row independence: row r of R=8 matches standalone R=1 bit-identically.
+    {
+        var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        const R8: usize = 8;
+        const qa8 = try randn(&sc, 941, &.{ ci(R8), K }, .bfloat16, 2);
+        const kv8 = try randn(&sc, 951, &.{ ci(R8), KV }, .bfloat16, 2);
+        const z8 = try randn(&sc, 961, &.{ ci(R8), 24 }, .float32, 1.5);
+        const pos8 = try rowsAt(&sc, 4096, R8);
+        const ly = fx.layer(20);
+        const got8 = (try launchTwoStageWith(&sc, kprep, kproj, fx.m, ly, 20, qa8, kv8, z8, pos8, defaultFastGeom(R8))).?;
+        const q8_b = try testing.allocator.dupe(u8, try rig.bytesOf(&.{got8.q}));
+        defer testing.allocator.free(q8_b);
+        const qi8_b = try testing.allocator.dupe(u8, try rig.bytesOf(&.{got8.q_idx.?}));
+        defer testing.allocator.free(qi8_b);
+        const q_row_bytes = 32768 * 2;
+        const qi_row_bytes = 4096 * 4;
+        for (0..R8) |r| {
+            const got1 = (try launchTwoStageWith(
+                &sc,
+                kprep,
+                kproj,
+                fx.m,
+                ly,
+                20,
+                try sc.slice(qa8, 0, r, r + 1),
+                try sc.slice(kv8, 0, r, r + 1),
+                try sc.slice(z8, 0, r, r + 1),
+                try rowsAt(&sc, 4096 + r, 1),
+                defaultFastGeom(1),
+            )).?;
+            try testing.expectEqualSlices(u8, q8_b[r * q_row_bytes ..][0..q_row_bytes], try rig.bytesOf(&.{got1.q}));
+            try testing.expectEqualSlices(u8, qi8_b[r * qi_row_bytes ..][0..qi_row_bytes], try rig.bytesOf(&.{got1.q_idx.?}));
+        }
+    }
+}
+
+test "dsv41 dec-proj-fast: wq_b release-shape paired microbench and geometry sweep (DSV41_BENCH_DEC_PROJ=1)" {
+    if (std.c.getenv("DSV41_BENCH_DEC_PROJ") == null or !mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const env = @import("../../../env.zig");
+    const ov_apf = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, "5");
+    defer ov_apf.restore();
+    const ov_dpf = env.override(.MLX_SERVE_DSV41_DEC_PROJ_FAST, null);
+    defer ov_dpf.restore();
+
+    const b = try Bench.init(16); // 16 distinct 43.25 MB layers = 692 MB DRAM
+    defer b.deinit();
+    const kstock = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kstock);
+    const kprep = try buildPrep();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kprep);
+    const kproj = try buildProj();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kproj);
+
+    const Geoms = [_]struct { label: []const u8, g: FastGeom }{
+        .{ .label = "s8c2", .g = .{ .sgs = 8, .c = 2, .prefetch = false, .g = 0 } },
+        .{ .label = "s8c2p", .g = .{ .sgs = 8, .c = 2, .prefetch = true, .g = 0 } },
+        .{ .label = "s4c2", .g = .{ .sgs = 4, .c = 2, .prefetch = false, .g = 0 } },
+        .{ .label = "s8c1", .g = .{ .sgs = 8, .c = 1, .prefetch = false, .g = 0 } },
+        .{ .label = "s8c1p", .g = .{ .sgs = 8, .c = 1, .prefetch = true, .g = 0 } },
+        .{ .label = "s4c1", .g = .{ .sgs = 4, .c = 1, .prefetch = false, .g = 0 } },
+    };
+
+    const FastSteps = struct {
+        b: *Bench,
+        sc: dsv41.Scope,
+        kstock: mlx.mlx_fast_metal_kernel,
+        kprep: mlx.mlx_fast_metal_kernel,
+        kproj: mlx.mlx_fast_metal_kernel,
+        with_idx: bool,
+        rows: usize,
+        geom: ?FastGeom,
+        qa: A,
+        kv0: A,
+        z: A,
+        rows_pos: A,
+        kv: A = none,
+
+        fn init(bn: *Bench, ks: mlx.mlx_fast_metal_kernel, kp: mlx.mlx_fast_metal_kernel, kj: mlx.mlx_fast_metal_kernel, rows: usize, with_idx: bool, geom: ?FastGeom) !@This() {
+            const r = ci(rows);
+            return .{
+                .b = bn,
+                .sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream()),
+                .kstock = ks,
+                .kprep = kp,
+                .kproj = kj,
+                .with_idx = with_idx,
+                .rows = rows,
+                .geom = geom,
+                .qa = try randn(&bn.sc, 211 + rows, &.{ r, K }, .bfloat16, 2),
+                .kv0 = try randn(&bn.sc, 212 + rows, &.{ r, KV }, .bfloat16, 2),
+                .z = try randn(&bn.sc, 213 + rows, &.{ r, 24 }, .float32, 1.5),
+                .rows_pos = try rowsAt(&bn.sc, 3001, rows),
+            };
+        }
+        fn deinit(self: *@This()) void {
+            self.sc.deinit();
+        }
+        fn runEvalUs(self: *@This(), n_steps: usize) !f64 {
+            var last: A = none;
+            for (0..n_steps) |i| {
+                var ly = self.b.layers[i % self.b.layers.len];
+                if (!self.with_idx) ly.idx = null;
+                if (i == 0) self.kv = self.kv0;
+                const out: Out = if (self.geom) |gm|
+                    (try launchTwoStageWith(&self.sc, self.kprep, self.kproj, self.b.fx.m, &ly, self.b.li, self.qa, self.kv, self.z, self.rows_pos, gm)).?
+                else
+                    (try launch(&self.sc, self.b.fx.m, self.kstock, &ly, self.b.li, self.qa, self.kv, self.z, self.rows_pos, null)).?;
+                var deps: [5]A = .{ out.q, out.sa.pre, out.sa.post, out.sa.comb, none };
+                const n: usize = if (out.q_idx) |qi| blk: {
+                    deps[4] = qi;
+                    break :blk 5;
+                } else 4;
+                self.kv = try after(&self.sc, out.kv_row, deps[0..n]);
+                last = self.kv;
+            }
+            const t0 = nowUs();
+            try mlx.check(mlx.mlx_array_eval(last));
+            return @as(f64, @floatFromInt(nowUs() - t0)) / @as(f64, @floatFromInt(n_steps));
+        }
+    };
+
+    std.debug.print("\n[bench-wqb] release shape NQ=32768 K=1280 (43.25 MB plain / 48.66 MB idx, 16 copies = 692 MB DRAM)\n", .{});
+    const n_steps: usize = 16;
+    const n_trials: usize = 7;
+    for ([_]bool{ false, true }) |with_idx| {
+        const bytes: f64 = if (with_idx) 48_660_480.0 else 43_253_760.0;
+        for (1..9) |rows| {
+            if (with_idx and rows != 1 and rows != 4 and rows != 6 and rows != 8) continue;
+            var base_t: [n_trials]f64 = undefined;
+            var def_t: [n_trials]f64 = undefined;
+            // Warmup
+            for (0..2) |_| {
+                var s0 = try FastSteps.init(b, kstock, kprep, kproj, rows, with_idx, null);
+                defer s0.deinit();
+                _ = try s0.runEvalUs(n_steps);
+                var s1 = try FastSteps.init(b, kstock, kprep, kproj, rows, with_idx, defaultFastGeom(rows));
+                defer s1.deinit();
+                _ = try s1.runEvalUs(n_steps);
+            }
+            var peak_base: usize = 0;
+            var peak_def: usize = 0;
+            for (0..n_trials) |tr| {
+                const first_def = (tr % 2) == 1;
+                inline for (.{ 0, 1 }) |half| {
+                    const run_def = (half == 0) == first_def;
+                    if (tr == 0) _ = mlx.mlx_reset_peak_memory();
+                    var st = try FastSteps.init(b, kstock, kprep, kproj, rows, with_idx, if (run_def) defaultFastGeom(rows) else null);
+                    defer st.deinit();
+                    const us = try st.runEvalUs(n_steps);
+                    if (run_def) {
+                        def_t[tr] = us;
+                        if (tr == 0) _ = mlx.mlx_get_peak_memory(&peak_def);
+                    } else {
+                        base_t[tr] = us;
+                        if (tr == 0) _ = mlx.mlx_get_peak_memory(&peak_base);
+                    }
+                }
+            }
+            std.mem.sort(f64, &base_t, {}, std.sort.asc(f64));
+            std.mem.sort(f64, &def_t, {}, std.sort.asc(f64));
+            const b_us = base_t[n_trials / 2];
+            const d_us = def_t[n_trials / 2];
+
+            var sweep_us: [Geoms.len]f64 = undefined;
+            for (Geoms, 0..) |gm, gi| {
+                var ts: [5]f64 = undefined;
+                for (0..5) |k| {
+                    var sg = try FastSteps.init(b, kstock, kprep, kproj, rows, with_idx, gm.g);
+                    defer sg.deinit();
+                    ts[k] = try sg.runEvalUs(n_steps);
+                }
+                std.mem.sort(f64, &ts, {}, std.sort.asc(f64));
+                sweep_us[gi] = ts[2];
+            }
+            const dp_mib = (@as(f64, @floatFromInt(peak_def)) - @as(f64, @floatFromInt(peak_base))) / (1024.0 * 1024.0);
+            std.debug.print("[bench-wqb] idx={} R={d}: m5w={d:.1}us ({d:.0}GB/s) def={d:.1}us ({d:.0}GB/s, {d:.2}x, 40L {d:.2}ms, dPeak={d:.2}MiB) | s8c2={d:.1} s8c2p={d:.1} s4c2={d:.1} s8c1={d:.1} s8c1p={d:.1} s4c1={d:.1}\n", .{
+                with_idx,
+                rows,
+                b_us,
+                bytes / b_us / 1e3,
+                d_us,
+                bytes / d_us / 1e3,
+                b_us / d_us,
+                (d_us - b_us) * 40.0 / 1e3,
+                dp_mib,
+                sweep_us[0],
+                sweep_us[1],
+                sweep_us[2],
+                sweep_us[3],
+                sweep_us[4],
+                sweep_us[5],
+            });
+        }
+    }
 }

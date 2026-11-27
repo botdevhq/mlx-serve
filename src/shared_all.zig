@@ -1,3 +1,4 @@
+const std = @import("std");
 //! Every `Shared` the process holds, referenced so the unit that owns their storage under `-Dunits` (the host,
 //! `src/host_unit.zig`) exports each one even when its own code never reads it; the engine and plugin units link to
 //! those exports (`sdk/util/shared.zig`). A new `Shared` goes on this list.
@@ -57,4 +58,10 @@ comptime {
     _ = @import("mlx/ffi.zig").latch_shared;
     _ = @import("mlx/ffi.zig").fault_chunk;
     _ = @import("mlx/ffi.zig").fault_step;
+}
+
+const env_mod = @import("env.zig");
+var shared_env_request_override: std.atomic.Value(?*const env_mod.RequestTable) = .init(null);
+export fn mlx_serve_shared_env_request_override() callconv(.c) *anyopaque {
+    return @ptrCast(&shared_env_request_override);
 }

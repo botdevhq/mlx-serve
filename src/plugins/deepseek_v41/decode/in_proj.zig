@@ -34,18 +34,38 @@ const rt = 4;
 const hc = 4;
 const n_mix = (2 + hc) * hc;
 
+/// Dispatch counter for tests (confirming register-slim single-pass in_proj engaged when --dec-proj-fast inproj is on).
+pub var dec_proj_inproj_calls: u64 = 0;
+
+var slim_kernel_cache: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn buildSlim() !mlx.mlx_fast_metal_kernel {
+    return v41.buildKernel("dsv41_dec_in_proj_slim", &MAIN_INS, &MAIN_OUTS, MAIN_SOURCE, HEADER ++ "\n#define DSV41_SLIM 1\n");
+}
+
+fn slimKernel() !mlx.mlx_fast_metal_kernel {
+    if (slim_kernel_cache) |k| return k;
+    const k = try buildSlim();
+    slim_kernel_cache = k;
+    return k;
+}
+
 pub const Kernels = struct {
     main: mlx.mlx_fast_metal_kernel,
     stage: mlx.mlx_fast_metal_kernel,
+    tiled: mlx.mlx_fast_metal_kernel,
 
     pub fn build() !Kernels {
         const main = try v41.buildKernel("dsv41_dec_in_proj", &MAIN_INS, &MAIN_OUTS, MAIN_SOURCE, HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(main);
-        return .{ .main = main, .stage = try v41.buildKernel("dsv41_dec_in_proj_stage", &STAGE_INS, &STAGE_OUTS, STAGE_SOURCE, HEADER) };
+        const tiled = try v41.buildKernel("dsv41_dec_in_proj_tiled", &MAIN_INS, &MAIN_OUTS, MAIN_SOURCE, HEADER ++ "\n#define DSV41_ROW_TILES 1\n");
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(tiled);
+        return .{ .main = main, .tiled = tiled, .stage = try v41.buildKernel("dsv41_dec_in_proj_stage", &STAGE_INS, &STAGE_OUTS, STAGE_SOURCE, HEADER) };
     }
 
     pub fn deinit(k: Kernels) void {
         _ = mlx.mlx_fast_metal_kernel_free(k.main);
+        _ = mlx.mlx_fast_metal_kernel_free(k.tiled);
         _ = mlx.mlx_fast_metal_kernel_free(k.stage);
     }
 };
@@ -63,6 +83,12 @@ pub const Plan = struct {
     comp_f32: bool = false,
     /// Every threadgroup collapses the stream itself (up to `fuse_rows` rows); else `dec_in_proj_stage.metal` makes h first.
     fuse: bool = true,
+    /// Split the staged projection over two groups of four input rows.
+    tiled: bool = false,
+    /// Register-slim single-pass staged projection (--dec-proj-fast inproj): 1x DRAM weight read across R=2..8.
+    slim: bool = false,
+    /// Output rows per threadgroup (4 stock; 8 or 16 for slim hin-reuse tiling when divisible).
+    rt_eff: usize = rt,
 
     fn compDtype(p: Plan) mlx.mlx_dtype {
         return if (p.comp_f32) .float32 else .bfloat16;
@@ -74,12 +100,12 @@ pub const Plan = struct {
 
     /// q_kv, weights_proj and compressor threadgroups, then one per hc mix.
     fn groups(p: Plan) usize {
-        return (p.nq + p.nw + p.nc) / rt + n_mix;
+        return (p.nq + p.nw + p.nc) / p.rt_eff + n_mix;
     }
 };
 
 /// Every array a launch reads (`wp`, `cw`: null where the layer has no such rows).
-pub const Args = struct { x: A, cpre: A, attn_w: A, eps: A, fn_w: A, scale: A, base: A, wq: A, wsc: A, wp: ?A = null, cw: ?A = null };
+pub const Args = struct { x: A, cpre: A, attn_w: A, eps: A, fn_w: A, scale: A, base: A, wq: A, wsc: A, wp: ?A = null, cw: ?A = null, stage_kv: ?v41.Lin = null };
 
 pub const Out = struct {
     /// rms(collapse(x, cpre), attn_norm) `[R, D]`.
@@ -108,7 +134,7 @@ fn is(a: A, dt: mlx.mlx_dtype, shape: []const usize) bool {
 
 /// A dense bf16 `[rows, D]` linear's rows, or null.
 fn bf16Rows(l: *const v41.Lin, d: usize) ?usize {
-    if (l.ext != null or l.s.ctx != null or mlx.mlx_array_dtype(l.w) != .bfloat16) return null;
+    if (l.s.ctx != null or mlx.mlx_array_dtype(l.w) != .bfloat16) return null;
     const sh = dims(l.w);
     if (sh.len != 2 or sh[1] != d or sh[0] <= 0 or @mod(sh[0], rt) != 0) return null;
     return @intCast(sh[0]);
@@ -117,36 +143,65 @@ fn bf16Rows(l: *const v41.Lin, d: usize) ?usize {
 /// The launch `ly` takes for the stream `x` `[R, hc, D]`, or null where the kernel does not serve it: another dtype,
 /// width or row count, a q_kv, weights_proj or compressor in another format, a layer without q_kv (the DSpark stages).
 pub fn plan(m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A) ?Plan {
-    const sh = dims(x);
-    if (sh.len != 3 or mlx.mlx_array_dtype(x) != .bfloat16 or sh[0] < 1 or sh[0] > decode.max_rows) return null;
-    if (sh[1] != hc or sh[2] != m.cfg.hidden_size) return null;
-    return planRows(m, ly, @intCast(sh[0]));
+    return projectionPlan(m, ly, x, false);
 }
 
-/// `plan` for `rows` rows of a bf16 stream of the model's width: what the layer's formats and the config allow.
-pub fn planRows(m: *const v41.Dsv41Model, ly: *const v41.Layer, rows: usize) ?Plan {
+fn mxRows(q: v41.Lin, n: usize, d: usize) bool {
+    return q.w.ctx != null and q.s.ctx != null and q.b.ctx == null and q.qp.mode == .mxfp8 and q.qp.bits == 8 and q.qp.group_size == 32 and
+        is(q.w, .uint32, &.{ n, d / 4 }) and is(q.s, .uint8, &.{ n, d / 32 });
+}
+
+fn projectionPlan(m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, comptime draft: bool) ?Plan {
     if (device.deviceGeneration().gen < first_gen) return null;
     const c = &m.cfg;
+    const sh = dims(x);
+    const row_cap = if (draft) decode.rowsCap() else decode.exactBatchRowsCap();
+    if (sh.len != 3 or mlx.mlx_array_dtype(x) != .bfloat16 or sh[0] < 1 or sh[0] > row_cap) return null;
     const d: usize = c.hidden_size;
-    if (rows < 1 or rows > decode.max_rows or c.dsv4_hc_mult != hc or d % 256 != 0 or d > 8192) return null;
-    const q = ly.q_kv orelse return null;
-    if (q.qp.mode != .mxfp8 or q.qp.bits != 8 or q.qp.group_size != 32 or q.b.ctx != null) return null;
+    if (sh[1] != hc or sh[2] != d or c.dsv4_hc_mult != hc or d % 256 != 0 or d > 8192) return null;
     const nq: usize = c.dsv4_q_lora_rank + c.head_dim;
-    if (nq % rt != 0 or !is(q.w, .uint32, &.{ nq, d / 4 }) or !is(q.s, .uint8, &.{ nq, d / 32 })) return null;
+    if (nq % rt != 0) return null;
+    if (draft) {
+        if (ly.q_kv != null or ly.idx != null or ly.comp != null or c.dsv4_q_lora_rank % rt != 0 or
+            !mxRows(ly.wq_a, c.dsv4_q_lora_rank, d) or !mxRows(ly.wkv, c.head_dim, d)) return null;
+    } else if (!mxRows(ly.q_kv orelse return null, nq, d)) return null;
     const f = ly.hc_attn;
     if (!is(f.fn_w, .float32, &.{ n_mix, hc * d }) or !is(f.scale, .float32, &.{n_mix}) or !is(f.base, .float32, &.{n_mix}) or !is(ly.attn_norm, .bfloat16, &.{d})) return null;
-    var p: Plan = .{ .rows = rows, .dim = d, .nq = nq, .qa = c.dsv4_q_lora_rank, .fuse = rows <= fuse_rows };
+    // `--fusion inproj1` (fusion track, measure first): every row count staged, the stream collapsed once a call
+    // instead of once a threadgroup; the same values (`staged == fused` test below).
+    const bw = @import("hybrid_fused.zig");
+    const proj = @import("attn_proj.zig");
+    const apf_m = proj.forRows(proj.mode(), @intCast(sh[0]));
+    const fuse_max: usize = if (bw.fusionPart("inproj1")) 0 else if (bw.decBwPart("inproj") or (sh[0] == 2 and apf_m != .off and apf_m != .m5)) 1 else fuse_rows;
+    const fused = sh[0] <= fuse_max;
+    var p: Plan = .{
+        .rows = @intCast(sh[0]),
+        .dim = d,
+        .nq = nq,
+        .qa = c.dsv4_q_lora_rank,
+        .fuse = fused,
+        .tiled = !draft and d == 5120 and apf_m == .m5_wide,
+    };
     if (ly.idx) |*iw| p.nw = bf16Rows(&iw.weights_proj, d) orelse return null;
     if (ly.comp) |*cw| {
         p.nc = bf16Rows(&cw.wkv, d) orelse return null;
         p.comp_f32 = ly.ratio > 1;
+    }
+    // --dec-proj-fast inproj (M5 Ultra 80-core tuned):
+    //   All layers (plain + idx/comp): SLIM RT=4 at R>=7 (496 TGs = 6.2/core, 1x DRAM weight read
+    //   replacing DSV41_ROW_TILES 2x read: 1.15x/1.08x plain & 1.09x/1.05x non-plain at R=7/8;
+    //   RT=8 launched only 248 TGs = 3.1/core and regressed 0.86-0.96x on 80-core M5 Ultra).
+    if (!draft and !fused and (p.rows > decode.max_rows or (proj.decProjFastInproj() and p.rows >= 7))) {
+        p.slim = true;
+        p.tiled = false;
+        p.rt_eff = rt;
     }
     return p;
 }
 
 /// `plan`'s arrays from the layer.
 pub fn argsOf(ly: *const v41.Layer, x: A, cpre: A, eps: A) Args {
-    const q = ly.q_kv.?;
+    const q = ly.q_kv orelse ly.wq_a;
     return .{
         .x = x,
         .cpre = cpre,
@@ -199,7 +254,12 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
     g.out(&.{ r, @max(ci(p.nw), 1) }, .bfloat16);
     g.out(&.{ r, @max(ci(p.nc), 1) }, p.compDtype());
     g.out(&.{ r, n_mix }, .float32);
-    inline for (.{ .{ "R", p.rows }, .{ "RT", rt }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim } }) |t| g.int(t[0], t[1]);
+    if (p.tiled) {
+        g.grid[1] = 2;
+        g.int("TOTAL_ROWS", p.rows);
+    }
+    const tile_rows: usize = if (p.tiled) 4 else p.rows;
+    inline for (.{ .{ "R", tile_rows }, .{ "RT", p.rt_eff }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim } }) |t| g.int(t[0], t[1]);
     g.flag("FUSE", p.fuse);
     g.dtype("CT", p.compDtype());
     // The outputs the plan does not make are never written.
@@ -248,12 +308,52 @@ fn stage(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args) !A {
     return o[0];
 }
 
+/// The draft LM head also needs the unnormalized collapse for confidence. Reuse the
+/// staged input reduction and write both bf16 rows before projecting the vocabulary.
+pub fn buildHeadNorm() !mlx.mlx_fast_metal_kernel {
+    return v41.buildKernel("dsv41_stage_bw_head_norm", &STAGE_INS, &.{ "h", "flat" }, STAGE_SOURCE, HEADER ++ "\n#define DSPARK_HEAD_NORM 1\n");
+}
+
+pub fn headNorm(sc: *v41.Scope, kern: mlx.mlx_fast_metal_kernel, x: A, pre: A, norm: A, eps: A) !?[2]A {
+    const sh = dims(x);
+    if (sh.len != 3 or sh[2] < 256 or @mod(sh[2], 256) != 0 or sh[2] > 8192 or sh[0] < 1) return null;
+    const rows: usize = @intCast(sh[0]);
+    const d: usize = @intCast(sh[2]);
+    if (device.deviceGeneration().gen < first_gen or !mlx.streamIsGpu(sc.s) or
+        !is(x, .bfloat16, &.{ rows, hc, d }) or !is(pre, .float32, &.{ rows, hc }) or !is(norm, .bfloat16, &.{d})) return null;
+    var g = stageGeometry(.{ .rows = rows, .dim = d, .nq = 0, .qa = 0 });
+    g.out(&.{ ci(rows), ci(d) }, .bfloat16);
+    var outs: [2]A = undefined;
+    try dispatch(sc, kern, g, &.{ x, pre, norm, eps }, &outs);
+    return outs;
+}
+
+pub fn buildDraftProjection() !mlx.mlx_fast_metal_kernel {
+    const ins = MAIN_INS ++ [_][*:0]const u8{ "wkv", "skv" };
+    return v41.buildKernel("dsv41_stage_bw_in_proj", &ins, &MAIN_OUTS, MAIN_SOURCE, HEADER ++ "\n#define DSPARK_SEPARATE_KV 1\n");
+}
+
+/// The stages keep wkv separate because committing a token also reads that bank alone.
+pub fn draftProjection(sc: *v41.Scope, k: Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, pre: A) !?Out {
+    const p = projectionPlan(m, ly, x, true) orelse return null;
+    var args = argsOf(ly, x, pre, try v41.hcEps(sc, m));
+    args.stage_kv = ly.wkv;
+    return try launch(sc, &k, p, args);
+}
+
 /// The main kernel: `hin` the staged normed collapse (null where the plan collapses the stream itself).
 fn project(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args, hin: ?A) !Out {
     std.debug.assert((hin == null) == p.fuse);
     var o: [6]A = undefined;
     // An input the launch does not read is the stream (bf16, like the rows it stands in for).
-    try dispatch(sc, k.main, launchGeometry(p), &.{ a.x, a.cpre, a.attn_w, a.eps, hin orelse a.x, a.fn_w, a.scale, a.base, a.wq, a.wsc, a.wp orelse a.x, a.cw orelse a.x }, &o);
+    const ins = [_]A{ a.x, a.cpre, a.attn_w, a.eps, hin orelse a.x, a.fn_w, a.scale, a.base, a.wq, a.wsc, a.wp orelse a.x, a.cw orelse a.x };
+    if (a.stage_kv) |kv| {
+        const stage_ins = ins ++ [_]A{ kv.w, kv.s };
+        try dispatch(sc, k.main, launchGeometry(p), &stage_ins, &o);
+    } else if (p.slim) {
+        try dispatch(sc, try slimKernel(), launchGeometry(p), &ins, &o);
+        dec_proj_inproj_calls += 1;
+    } else try dispatch(sc, if (p.tiled) k.tiled else k.main, launchGeometry(p), &ins, &o);
     return .{ .h = hin orelse o[0], .qa = o[1], .kv = o[2], .iw = if (p.nw > 0) o[3] else null, .comp = if (p.nc > 0) o[4] else null, .z = o[5] };
 }
 
@@ -435,7 +535,7 @@ fn Main(comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf
         }
 
         pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-            if (s.rows < 1 or s.rows > decode.max_rows or s.k != DIM) return null;
+            if (s.rows < 1 or s.rows > decode.rowsCap() or s.k != DIM) return null;
             return launchGeometry(planOf(s));
         }
 
@@ -636,7 +736,7 @@ const Stage = struct {
     pub const Params = struct {};
 
     pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-        if (s.rows < 1 or s.rows > decode.max_rows or s.k != DIM) return null;
+        if (s.rows < 1 or s.rows > decode.rowsCap() or s.k != DIM) return null;
         return stageGeometry(.{ .rows = s.rows, .dim = s.k, .nq = 0, .qa = 0 });
     }
 
@@ -728,7 +828,6 @@ pub fn register(set: *kc.Set) !void {
 
 test "dsv41 dec in_proj: the declared launches are the shipped wrapper's, byte for byte" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    if (device.deviceGeneration().gen < first_gen) return error.SkipZigTest; // the wrapper declines there
     const gpa = testing.allocator;
     const kn = try Kernels.build();
     defer kn.deinit();
@@ -768,7 +867,7 @@ test "dsv41 dec in_proj: the registered kernels pass the contract's gates 1-4" {
     try kit.gates.runAll(gpa, set.kernels.items, 0xc0de, &t);
     std.debug.print("[dec] in_proj contract: {d}/{d} launches pass gates 1-4 (virtual GPU {})\n", .{ t.passed, t.kernels, mlx.virtualGpu() });
     try testing.expectEqual(@as(usize, 0), t.problems());
-    try testing.expectEqual(set.kernels.items.len, t.kernels + t.skipped);
+    try testing.expectEqual(set.kernels.items.len, t.kernels);
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────
@@ -963,7 +1062,6 @@ fn expectLayer(gpa: std.mem.Allocator, fx: *fixture.Fixture, k: *const Kernels, 
 test "dsv41 dec in_proj: layers 20..25 and 2..4 (KV sources, index sources, plain) match today's chain at R = 1, 2, 4, 6" {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (device.deviceGeneration().gen < first_gen) return error.SkipZigTest; // the wrapper declines there
     const gpa = testing.allocator;
     const k = try Kernels.build();
     defer k.deinit();
@@ -972,6 +1070,45 @@ test "dsv41 dec in_proj: layers 20..25 and 2..4 (KV sources, index sources, plai
         defer fx.deinit();
         for (rg[0]..rg[1]) |li| for ([_]usize{ 1, 2, 4, 6 }) |rows| try expectLayer(gpa, fx, &k, li, rows);
     }
+}
+
+test "dsv41 dec in_proj: the staged launch (`--fusion inproj1`) gives the fused launch's bits at R = 1 and 2, every output (attn-proj-fast)" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const k = try Kernels.build();
+    defer k.deinit();
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 25, .ctx = 0 });
+    defer fx.deinit();
+    for (20..25) |li| for ([_]usize{ 1, 2 }) |rows| {
+        const m = fx.m;
+        const ly = fx.layer(li);
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const cpre = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(cpre);
+        var sc = v41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var p = plan(m, ly, x) orelse return error.Declined;
+        const a = argsOf(ly, x, cpre, try v41.hcEps(&sc, m));
+        p.fuse = true;
+        const f = try launch(&sc, &k, p, a);
+        p.fuse = false;
+        const g = try launch(&sc, &k, p, a);
+        const pairs = [_][2]?A{ .{ f.h, g.h }, .{ f.qa, g.qa }, .{ f.kv, g.kv }, .{ f.iw, g.iw }, .{ f.comp, g.comp }, .{ f.z, g.z } };
+        var same: usize = 0;
+        for (pairs) |pr| {
+            const fa = pr[0] orelse continue;
+            const ga = pr[1].?;
+            const hf = try host(fa);
+            defer testing.allocator.free(hf);
+            const hg = try host(ga);
+            defer testing.allocator.free(hg);
+            try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(hf)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(hg)));
+            same += 1;
+        }
+        std.debug.print("[dec] in_proj layer {d} rows {d}: staged == fused in all {d} outputs\n", .{ li, rows, same });
+    };
 }
 
 // ── ubench ────────────────────────────────────────────────────────────────
@@ -1104,7 +1241,7 @@ fn layerBytes(p: Plan) usize {
 }
 
 test "dsv41 dec in_proj: ubench against its byte floor and the chain it replaces (DSV41_DEC_UBENCH)" {
-    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const k = try Kernels.build();
     defer k.deinit();
@@ -1148,6 +1285,262 @@ test "dsv41 dec in_proj: ubench against its byte floor and the chain it replaces
             const chain_us = try decode.chainUs(&old, cyc.n);
             var name_buf: [64]u8 = undefined;
             decode.report(try std.fmt.bufPrint(&name_buf, "in_proj ({s}, {d} copies)", .{ kind.name, cyc.n }), rows, us, @as(f64, @floatFromInt(bytes)), chain_us);
+        }
+    }
+}
+
+test "attn-proj-fast: in_proj isolated one versus two launches" {
+    try benchInProj(1, 6);
+}
+
+test "wide verify attn-proj-fast: in_proj isolated stock versus tiled" {
+    try benchInProj(7, 8);
+}
+
+fn benchInProj(first_row: usize, last_row: usize) !void {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 22, .ctx = 0, .experts = 2 });
+    defer fx.deinit();
+    const k = try Kernels.build();
+    defer k.deinit();
+    for ([_]usize{ 21, 20 }) |li| {
+        const ly = fx.layer(li);
+        var sc = v41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const first = try sc.keep(try fx.stream(1));
+        const bytes = layerBytes(plan(fx.m, ly, first).?);
+        const cyc = try Cycle.init(gpa, &sc, ly, bytes, 512 * 1024 * 1024);
+        defer cyc.deinit(gpa);
+        for (first_row..last_row + 1) |rows| {
+            const x = try sc.keep(try fx.stream(rows));
+            const cpre = try sc.keep(try fx.cpre(rows));
+            var p = plan(fx.m, ly, x).?;
+            const a = argsOf(ly, x, cpre, try v41.hcEps(&sc, fx.m));
+            var scratch = v41.Scope.init(gpa, mlx.gpuStream());
+            defer scratch.deinit();
+            for ([_]bool{ false, true }) |second| {
+                if (rows > 6) {
+                    p.tiled = if (rows % 2 == 0) second else !second;
+                } else {
+                    if (second and rows > fuse_rows) continue;
+                    p.fuse = second;
+                }
+                var chain: Chain = .{ .sc = &scratch, .k = &k, .p = p, .cyc = &cyc, .base = a };
+                const us = try decode.chainUs(&chain, cyc.n);
+                std.debug.print("[attn-proj] inproj layer={d} R={d} fused={} tiled={} us/L={d:.2} weight_GB/s={d:.1}\n", .{ li, rows, p.fuse, p.tiled, us, @as(f64, @floatFromInt(bytes)) / (us * 1000) });
+            }
+        }
+    }
+}
+
+test "wide verify attn-proj-fast: in_proj stock and mode 5 agree on every output" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const env = @import("../../../env.zig");
+    const kernels = try Kernels.build();
+    defer kernels.deinit();
+    var rig = metal.Rig.init(testing.allocator);
+    defer rig.deinit();
+    for ([_]usize{ 2, 20, 21, 24 }) |li| {
+        const fx = try fixture.Fixture.init(testing.allocator, .{ .lo = li, .hi = li + 1, .ctx = 0, .experts = 2 });
+        defer fx.deinit();
+        for (1..9) |rows| {
+            var sc = v41.Scope.init(testing.allocator, mlx.gpuStream());
+            defer sc.deinit();
+            const ly = fx.layer(li);
+            const x = try sc.keep(try fx.stream(rows));
+            const pre = try sc.keep(try fx.cpre(rows));
+            const control = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, "4");
+            defer control.restore();
+            const base = plan(fx.m, ly, x) orelse return error.Declined;
+            const candidate = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, "5");
+            defer candidate.restore();
+            const wide = plan(fx.m, ly, x) orelse return error.Declined;
+            if (rows <= 6) {
+                try testing.expectEqual(base, wide);
+                continue;
+            }
+            try testing.expect(!base.tiled and wide.tiled);
+            const a = argsOf(ly, x, pre, try v41.hcEps(&sc, fx.m));
+            const ref = try launch(&sc, &kernels, base, a);
+            const got = try launch(&sc, &kernels, wide, a);
+            const left = [_]?A{ ref.h, ref.qa, ref.kv, ref.iw, ref.comp, ref.z };
+            const right = [_]?A{ got.h, got.qa, got.kv, got.iw, got.comp, got.z };
+            for (left, right) |l, r| {
+                if (l) |arr| {
+                    const bytes = try testing.allocator.dupe(u8, try rig.bytesOf(&.{arr}));
+                    defer testing.allocator.free(bytes);
+                    try testing.expectEqualSlices(u8, bytes, try rig.bytesOf(&.{r.?}));
+                } else try testing.expect(r == null);
+            }
+        }
+    }
+}
+
+test "dsv41 dec-proj-fast: in_proj register-slim single-pass matches stock and m5_wide tiled bit-identically across R=2..8 and all layer types" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const env = @import("../../../env.zig");
+    const ov_bw = env.override(.MLX_SERVE_DSV41_DEC_BW, "1");
+    defer ov_bw.restore();
+    const ov_apf = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, "5");
+    defer ov_apf.restore();
+    const ov_dpf = env.override(.MLX_SERVE_DSV41_DEC_PROJ_FAST, null);
+    defer ov_dpf.restore();
+
+    const kernels = try Kernels.build();
+    defer kernels.deinit();
+    var rig = metal.Rig.init(testing.allocator);
+    defer rig.deinit();
+
+    // Cover all 4 layer types: L2 (kv ratio 2 f32), L20 (kv ratio 1 bf16), L21 (plain), L24 (idx weights_proj).
+    for ([_]usize{ 2, 20, 21, 24 }) |li| {
+        const fx = try fixture.Fixture.init(testing.allocator, .{ .lo = li, .hi = li + 1, .ctx = 0, .experts = 2 });
+        defer fx.deinit();
+        const ly = fx.layer(li);
+        for (2..9) |rows| {
+            var sc = v41.Scope.init(testing.allocator, mlx.gpuStream());
+            defer sc.deinit();
+            const x = try sc.keep(try fx.stream(rows));
+            const pre = try sc.keep(try fx.cpre(rows));
+            const a = argsOf(ly, x, pre, try v41.hcEps(&sc, fx.m));
+
+            // Stock / m5_wide reference
+            env.unset(.MLX_SERVE_DSV41_DEC_PROJ_FAST);
+            const p_ref = plan(fx.m, ly, x) orelse return error.Declined;
+            try testing.expect(!p_ref.slim);
+            const ref = try launch(&sc, &kernels, p_ref, a);
+
+            // Live SLIM path (--dec-proj-fast inproj) + explicit RT=4, 8, 16 sweep
+            const c0 = dec_proj_inproj_calls;
+            env.set(.MLX_SERVE_DSV41_DEC_PROJ_FAST, "inproj");
+            const p_slim = plan(fx.m, ly, x) orelse return error.Declined;
+            const expect_slim = rows >= 7;
+            try testing.expectEqual(expect_slim, p_slim.slim);
+            if (expect_slim) try testing.expect(!p_slim.tiled);
+            const got = try launch(&sc, &kernels, p_slim, a);
+            env.unset(.MLX_SERVE_DSV41_DEC_PROJ_FAST);
+            try testing.expectEqual(c0 + @as(u64, if (expect_slim) 1 else 0), dec_proj_inproj_calls);
+
+            const left = [_]?A{ ref.h, ref.qa, ref.kv, ref.iw, ref.comp, ref.z };
+            const right = [_]?A{ got.h, got.qa, got.kv, got.iw, got.comp, got.z };
+            for (left, right) |l, r| {
+                if (l) |arr| {
+                    const bytes = try testing.allocator.dupe(u8, try rig.bytesOf(&.{arr}));
+                    defer testing.allocator.free(bytes);
+                    try testing.expectEqualSlices(u8, bytes, try rig.bytesOf(&.{r.?}));
+                } else try testing.expect(r == null);
+            }
+            for ([_]usize{ 4, 8, 16 }) |rt_try| {
+                if (p_slim.nq % rt_try != 0 or p_slim.qa % rt_try != 0 or p_slim.nw % rt_try != 0 or p_slim.nc % rt_try != 0) continue;
+                var p_rt = p_slim;
+                p_rt.slim = true;
+                p_rt.tiled = false;
+                p_rt.rt_eff = rt_try;
+                const got_rt = try launch(&sc, &kernels, p_rt, a);
+                const rts = [_]?A{ got_rt.h, got_rt.qa, got_rt.kv, got_rt.iw, got_rt.comp, got_rt.z };
+                for (left, rts) |l, r| {
+                    if (l) |arr| {
+                        const bytes = try testing.allocator.dupe(u8, try rig.bytesOf(&.{arr}));
+                        defer testing.allocator.free(bytes);
+                        try testing.expectEqualSlices(u8, bytes, try rig.bytesOf(&.{r.?}));
+                    } else try testing.expect(r == null);
+                }
+            }
+        }
+    }
+}
+
+test "dsv41 dec-proj-fast: in_proj release-shape paired microbench stock/tiled vs slim RT=4/8/16 (DSV41_BENCH_DEC_PROJ=1)" {
+    if (std.c.getenv("DSV41_BENCH_DEC_PROJ") == null or !mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const env = @import("../../../env.zig");
+    const ov_bw = env.override(.MLX_SERVE_DSV41_DEC_BW, "1");
+    defer ov_bw.restore();
+    const ov_apf = env.override(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, "5");
+    defer ov_apf.restore();
+    const ov_dpf = env.override(.MLX_SERVE_DSV41_DEC_PROJ_FAST, null);
+    defer ov_dpf.restore();
+
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 22, .ctx = 0, .experts = 2 });
+    defer fx.deinit();
+    const k = try Kernels.build();
+    defer k.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const iou = @import("../../../sdk/util/io_util.zig");
+
+    std.debug.print("\n[bench-inproj] release shape D=5120 NQ=1792 (L21 plain 11.4 MB, L20 kv-ratio1 16.7 MB; 512 MB cycle)\n", .{});
+    for ([_]usize{ 21, 20 }) |li| {
+        const ly = fx.layer(li);
+        var sc = v41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const first = try sc.keep(try fx.stream(1));
+        const bytes = layerBytes(plan(fx.m, ly, first).?);
+        const cyc = try Cycle.init(gpa, &sc, ly, bytes, 512 * 1024 * 1024);
+        defer cyc.deinit(gpa);
+        const n_trials: usize = 7;
+        for (2..9) |rows| {
+            const x = try sc.keep(try fx.stream(rows));
+            const cpre = try sc.keep(try fx.cpre(rows));
+            env.unset(.MLX_SERVE_DSV41_DEC_PROJ_FAST);
+            const p_base = plan(fx.m, ly, x).?;
+            var p_rt4 = p_base;
+            p_rt4.slim = true;
+            p_rt4.tiled = false;
+            p_rt4.rt_eff = 4;
+            var p_rt8 = p_rt4;
+            p_rt8.rt_eff = 8;
+            var p_rt16 = p_rt4;
+            p_rt16.rt_eff = 16;
+            const a = argsOf(ly, x, cpre, try v41.hcEps(&sc, fx.m));
+
+            const plans = [_]Plan{ p_base, p_rt4, p_rt8, p_rt16 };
+            var ts: [4][n_trials]f64 = undefined;
+            for (0..2) |_| {
+                for (plans) |pl| {
+                    var w = v41.Scope.init(gpa, mlx.gpuStream());
+                    defer w.deinit();
+                    var c: Chain = .{ .sc = &w, .k = &k, .p = pl, .cyc = &cyc, .base = a };
+                    var last: A = none;
+                    for (0..cyc.n) |i| last = try c.step(i);
+                    try mlx.check(mlx.mlx_array_eval(last));
+                }
+            }
+            for (0..n_trials) |tr| {
+                const order = tr % 4;
+                for (0..4) |slot| {
+                    const arm = (order + slot) % 4;
+                    var scratch = v41.Scope.init(gpa, mlx.gpuStream());
+                    defer scratch.deinit();
+                    var ch: Chain = .{ .sc = &scratch, .k = &k, .p = plans[arm], .cyc = &cyc, .base = a };
+                    var last: A = none;
+                    for (0..cyc.n) |i| last = try ch.step(i);
+                    const t0 = iou.nowUsMonotonic(io);
+                    try mlx.check(mlx.mlx_array_eval(last));
+                    ts[arm][tr] = @as(f64, @floatFromInt(iou.nowUsMonotonic(io) - t0)) / @as(f64, @floatFromInt(cyc.n));
+                }
+            }
+            var med: [4]f64 = undefined;
+            for (0..4) |arm| {
+                std.mem.sort(f64, &ts[arm], {}, std.sort.asc(f64));
+                med[arm] = ts[arm][n_trials / 2];
+            }
+            const b_f: f64 = @floatFromInt(bytes);
+            std.debug.print("[bench-inproj] L={d} R={d} (tiled={}): base={d:.1}us ({d:.0}GB/s) rt4={d:.1}us ({d:.2}x) rt8={d:.1}us ({d:.0}GB/s, {d:.2}x, 40L {d:.2}ms) rt16={d:.1}us ({d:.0}GB/s, {d:.2}x)\n", .{
+                li,
+                rows,
+                p_base.tiled,
+                med[0],
+                b_f / med[0] / 1e3,
+                med[1],
+                med[0] / med[1],
+                med[2],
+                b_f / med[2] / 1e3,
+                med[0] / med[2],
+                (med[2] - med[0]) * 40.0 / 1e3,
+                med[3],
+                b_f / med[3] / 1e3,
+                med[0] / med[3],
+            });
         }
     }
 }

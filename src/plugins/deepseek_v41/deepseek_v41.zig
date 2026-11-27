@@ -35,6 +35,8 @@ const mxfp8_qmv = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const dsv4 = @import("../deepseek_v4/deepseek_v4.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
 const dkern = @import("decode/decode.zig");
+const vexact = @import("vexact.zig");
+pub const verify_exact = vexact;
 const device = @import("../../mlx/device.zig");
 /// A pack an outside quant plugin reads: its linears and resident banks run on the plugin.
 const outside = @import("../../sdk/quant/outside.zig");
@@ -530,6 +532,10 @@ pub const Dsv41Model = struct {
     hybrid_experts: bool = false,
     /// Hybrid resident hot+cold banks (`loadHybrid`); null on plain/streamed packs.
     hybrid: ?*Hybrid = null,
+    /// `env.requestKey()` when `regions` were compiled.
+    regions_key: u64 = 0,
+    /// Exact-batch engagement log gate per slot count 2..16.
+    exact_batch_logged: [15]bool = @splat(false),
     dspark: ?DsparkW = null,
     hash: ?engram.Hash = null,
     token_map: []u32 = &.{},
@@ -756,18 +762,30 @@ pub const Dsv41Model = struct {
 /// Engram layers must sit in the encoder and the DSpark targets in the decoder, where the rows they read exist.
 /// The fused decode kernels a layer's rows (up to `dkern.max_rows`) take where they serve the shapes and formats; a null
 /// kernel keeps today's chain for its stretch.
+pub var stage_fp4_calls: usize = 0;
+pub var stage_bw_calls: usize = 0;
+
 pub const Dec = struct {
     in_proj: ?dkern.in_proj.Kernels = null,
     idx_score: ?dkern.idx_score.Kernels = null,
     topk: ?dkern.topk.Kernels = null,
     wq_b: ?mlx.mlx_fast_metal_kernel = null,
     attn: ?mlx.mlx_fast_metal_kernel = null,
+    /// `--fusion attncur`'s variant of `attn` (matrix units only).
+    attn_cur: ?mlx.mlx_fast_metal_kernel = null,
     wo_a: ?mlx.mlx_fast_metal_kernel = null,
+    wo_a_fast: ?mlx.mlx_fast_metal_kernel = null,
     /// `wo_a`'s arrival counter, zeroed once and shared by every layer's launch.
     wo_a_counter: A = none,
     ffn_in: ?dkern.ffn_in.Kernels = null,
     moe_up: ?dkern.moe_up.Kernel = null,
     moe_fp4: ?dkern.moe_fp4.Kernels = null,
+    /// `--fusion stagefp4` / `stagebw`: DSpark stages' MoE & fused stage kernels.
+    ds_fp4: ?dkern.moe_fp4.Kernels = null,
+    ds_bw: ?dkern.moe_fp4.Kernels = null,
+    ds_bw_attn: ?mlx.mlx_fast_metal_kernel = null,
+    ds_bw_in_proj: ?mlx.mlx_fast_metal_kernel = null,
+    ds_bw_head_norm: ?mlx.mlx_fast_metal_kernel = null,
     moe_down: ?mlx.mlx_fast_metal_kernel = null,
     /// `dkern.moe_down.probe`'s output rows a threadgroup on this GPU.
     moe_down_rb: usize = 0,
@@ -775,8 +793,15 @@ pub const Dec = struct {
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
         const nax = device.naxAvailable();
         // Without NAX the affine moe_up / moe_down lose to today's MoE kernels at every row count.
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .attn_cur = if (nax) try dkern.attn.buildCur() else null, .wo_a = try dkern.wo_a.build(), .wo_a_fast = try dkern.wo_a.buildFast(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .moe_down = if (nax) try dkern.moe_down.build() else null };
         errdefer d.deinit();
+        if (cfg.dsv4_mtp_layers > 0) {
+            d.ds_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit);
+            d.ds_bw = try dkern.moe_fp4.buildVariant(cfg.dsv4_swiglu_limit, true);
+            d.ds_bw_attn = try buildKernel("dsv41_stage_bw_attention", &ATTN_DEC_INS, &.{"out"}, ATTN_DEC_SOURCE, UNROPE_HEADER ++ "\n#define DSPARK_FULL_WINDOW 1\n");
+            d.ds_bw_in_proj = try dkern.in_proj.buildDraftProjection();
+            d.ds_bw_head_norm = try dkern.in_proj.buildHeadNorm();
+        }
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         if (d.moe_down) |kd| d.moe_down_rb = dkern.moe_down.probe(gpa, kd, cfg.moe_intermediate_size, cfg.hidden_size) catch |e| blk: {
             if (e != error.Declined) return e;
@@ -793,8 +818,10 @@ pub const Dec = struct {
         if (d.topk) |*k| k.deinit();
         if (d.moe_up) |k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
+        if (d.ds_fp4) |k| k.deinit();
+        if (d.ds_bw) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
-        inline for (.{ d.wq_b, d.attn, d.wo_a, d.moe_down }) |k| if (k) |kern| {
+        inline for (.{ d.ds_bw_attn, d.ds_bw_in_proj, d.ds_bw_head_norm, d.wq_b, d.attn, d.attn_cur, d.wo_a, d.wo_a_fast, d.moe_down }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
@@ -997,6 +1024,10 @@ fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize, copy: bool) !A {
 /// The logits `[L, vocab]` f32 of the collapsed rows `h`: the head over the final norm, or under a vocabulary split this
 /// rank's part gathered with every other rank's. A rank that holds no head has `h` stand in.
 fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A) !A {
+    return outputHead(sc, m, h, vexact.on(.head, dim(h, 0)), vexact.fusedOn(.head, dim(h, 0)));
+}
+
+fn outputHead(sc: *Scope, m: *const Dsv41Model, h: A, exact: bool, fused: bool) !A {
     const eps = m.cfg.rms_norm_eps;
     if (m.head_part) |*p| {
         const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
@@ -1004,7 +1035,33 @@ fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A) !A {
         return sc.astype(try vocabJoin(sc, try sc.keep(try gather(part)), p.size, m.vocab), .float32);
     }
     if (!m.hasHead()) return sc.astype(h, .float32);
+    const n = dim(h, 0);
+    if (exact and n <= exact_batch_max_slots) {
+        if (fused) {
+            const hn = try sc.rms(h, m.norm, eps);
+            if (try dkern.vexact_qmv.apply(sc, &m.head, hn)) |o| return sc.astype(o, .float32);
+        }
+        var rows: [exact_batch_max_slots]A = undefined;
+        for (rows[0..n], 0..) |*o, r| {
+            const hn = try sc.rms(try row1(sc, h, r), m.norm, eps);
+            o.* = try sc.astype(try m.head.apply(sc, hn), .float32);
+        }
+        return sc.concat(rows[0..n], 0);
+    }
     return sc.astype(try m.head.apply(sc, try sc.rms(h, m.norm, eps)), .float32);
+}
+
+const exact_batch_max_slots = dkern.exact_batch_max_rows;
+
+pub fn exactBatchMaxSlots() usize {
+    const v = env.span(.MLX_SERVE_DSV41_EXACT_BATCH_MAX) orelse return 4;
+    const n = std.fmt.parseInt(usize, v, 10) catch return 4;
+    return std.math.clamp(n, 2, exact_batch_max_slots);
+}
+
+pub fn exactBatch(m: *const Dsv41Model, slots: usize) bool {
+    return env.one(.MLX_SERVE_DSV41_EXACT_BATCH) and slots >= 2 and slots <= exactBatchMaxSlots() and slots <= dkern.exactBatchRowsCap() and
+        mlx.streamIsGpu(m.s) and m.trace == null and m.tp == null and m.pair == null and m.streamed == null;
 }
 
 var ced_env: ?bool = null;
@@ -3775,6 +3832,7 @@ pub const Shared = struct {
     /// A replaying chunk's last decoder layer on its last span: nothing but the chunk's logits reads its output rows,
     /// so its MoE routes the last row only (`moeLast`).
     last_row: bool = false,
+    wo_a_counter: ?A = null,
 };
 
 /// `x` normed attention input `[L, dim]` at positions [p0, p0 + L). With `pre` (the rows' projections,
@@ -7494,7 +7552,26 @@ fn routedOutside(sc: *Scope, m: *const Dsv41Model, e: *const [3]outside.Weight, 
 /// sigmoid of the signed sqrt of a per-copy normalized stream-key dot.
 /// Under an ablation the value loses the pass's direction first (`abl.ablateValue`).
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
+    const L = dim(x, 0);
+    if (vexact.fusedOn(.engram, L) or vexact.on(.engram, L)) return engramApplyRows(sc, m, e, x, rows, vexact.fusedOn(.engram, L));
     const kv = try abl.ablateValue(sc, m, try engramWkv(sc, e, try sc.astype(rows, m.act)));
+    if (mlx.streamIsGpu(sc.s)) return engramGate(sc, m, e.qk, x, kv);
+    return engramGateOps(sc, m, e.qk, x, kv);
+}
+
+fn engramApplyRows(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A, fused: bool) !A {
+    const L = dim(x, 0);
+    const inp = try sc.astype(rows, m.act);
+    const kv = if (fused and L <= exact_batch_max_slots) blk: {
+        if (try dkern.vexact_qmv.apply(sc, &e.wkv, inp)) |o| break :blk o;
+        var parts: [exact_batch_max_slots]A = undefined;
+        for (0..L) |r| parts[r] = try e.wkv.apply(sc, try row1(sc, inp, r));
+        break :blk try sc.concat(parts[0..L], 0);
+    } else if (vexact.on(.engram, L) and L <= dkern.max_rows) blk: {
+        var parts: [dkern.max_rows]A = undefined;
+        for (0..L) |r| parts[r] = try e.wkv.apply(sc, try row1(sc, inp, r));
+        break :blk try sc.concat(parts[0..L], 0);
+    } else try e.wkv.apply(sc, inp);
     if (mlx.streamIsGpu(sc.s)) return engramGate(sc, m, e.qk, x, kv);
     return engramGateOps(sc, m, e.qk, x, kv);
 }
@@ -7664,23 +7741,313 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const kp = &(m.dec.in_proj orelse return null);
     const kq = m.dec.wq_b orelse return null;
     const ly = &m.layers[li];
-    const ls = &st.layers[li];
     const L = dim(x, 0);
-    const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
-    const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
-    try ls.win.write(w.kv_row, p0, sc.s);
+    const a = (if (vexact.on(.inproj, L)) try inProjRows(sc, kp, m, ly, x, pre.*) else try dkern.in_proj.run(sc, kp, m, ly, x, pre.*)) orelse return null;
+    vexact.put("L{d}.inproj.qa", .{li}, a.qa);
+    vexact.put("L{d}.inproj.kv", .{li}, a.kv);
+    vexact.put("L{d}.inproj.iw", .{li}, a.iw);
+    vexact.put("L{d}.inproj.comp", .{li}, a.comp);
+    vexact.put("L{d}.inproj.z", .{li}, a.z);
+    const w = (if (vexact.on(.wqb, L)) try wqBRows(sc, m, kq, ly, li, a, p0, L) else try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L))) orelse return null;
+    vexact.put("L{d}.wqb.q", .{li}, w.q);
+    vexact.put("L{d}.wqb.qidx", .{li}, w.q_idx);
+    vexact.put("L{d}.wqb.kvrow", .{li}, w.kv_row);
+    vexact.put("L{d}.wqb.sa.pre", .{li}, w.sa.pre);
+    if (m.tp == null and exactPart(m, st.verify != null, L, "tail")) {
+        const ls = &st.layers[li];
+        try ls.win.write(w.kv_row, p0, sc.s);
+        var topk = none;
+        if (ly.ratio > 0) {
+            const clen = (p0 + L) / ly.ratio;
+            if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, a.comp.?, p0)) try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
+            if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, a.iw.?, w.q_idx.?, p0, sh);
+            topk = sh.topk;
+        }
+        return try blockFusedRows(sc, m, st, li, x, pre, p0, &w, topk);
+    }
+    const att = try projectedAttention(sc, m, st, li, p0, sh, w.q, w.kv_row, a.comp, a.iw, w.q_idx);
+    return try finishProjected(sc, m, li, x, pre, &w.sa, att);
+}
+
+const ProjectedAttention = union(enum) { wo_a: A, heads: A };
+
+/// Append this slot's projected rows and attend against its own window and compressor.
+fn projectedAttention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, p0: usize, sh: *Shared, q: A, kv: A, comp: ?A, iw: ?A, qi: ?A) !ProjectedAttention {
+    const ly = &m.layers[li];
+    const ls = &st.layers[li];
+    const L = dim(q, 0);
+    var win_before: ?Ring = null;
+    if (!vexact.on(.attn, L) and m.dec.attn_cur != null and mlx.mlx_array_dtype(kv) == .bfloat16 and @import("decode/hybrid_fused.zig").fusionPart("attncur")) {
+        var h = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&h, ls.win.buf));
+        win_before = .{ .buf = try sc.keep(h), .cap = ls.win.cap, .width = ls.win.width };
+    }
+    try ls.win.write(kv, p0, sc.s);
     var comp_rows = none;
     var topk = none;
     if (ly.ratio > 0) {
         const clen = (p0 + L) / ly.ratio;
-        if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, a.comp.?, p0)) try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
-        if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, a.iw.?, w.q_idx.?, p0, sh);
+        if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, comp.?, p0)) try compressFrom(sc, m, st, li, cw, comp.?, p0);
+        if (ly.idx) |_| sh.topk = if (clen == 0) none else if (vexact.on(.attn, L) and p0 >= ly.ratio) try indexerRows(sc, m, st, li, iw.?, qi.?, p0, sh) else try indexerQ(sc, m, st, li, iw.?, qi.?, p0, sh);
         topk = sh.topk;
         if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
     }
-    if (m.tp == null and exactPart(m, st.verify != null, L, "tail")) return try blockFusedRows(sc, m, st, li, x, pre, p0, &w, topk);
-    return try blockTail(sc, m, st, li, x, pre, p0, w.q, w.sa, comp_rows, topk);
+    vexact.put("L{d}.topk", .{li}, if (topk.ctx != null) topk else null);
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
+    const inv = ropeFor(m, li).inv;
+    var oa: ?A = null;
+    if (win_before == null and vexact.on(.attn, L) and m.dec.attn != null and m.dec.wo_a != null) {
+        oa = try attnRows(sc, m, st, li, q, topk, p0, scale, inv);
+    } else {
+        const parts = if (win_before) |wb| try dkern.attn.partialsCur(sc, m.dec.attn_cur.?, m, q, wb, kv, comp_rows, topk, p0, scale) else if (m.dec.attn) |ka| try dkern.attn.partials(sc, ka, m, q, ls.win, comp_rows, topk, p0, scale) else null;
+        if (m.dec.wo_a) |kw| if (parts) |p| {
+            oa = try dkern.wo_a.apply(sc, m, ly, kw, sh.wo_a_counter orelse m.dec.wo_a_counter, inv, try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l);
+        };
+    }
+    vexact.put("L{d}.woa", .{li}, oa);
+    if (oa) |v| return .{ .wo_a = v };
+    const ad = if (vexact.on(.attn, L)) try attnDecodeRows(sc, m, st, li, q, topk, p0, scale, inv) else try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv);
+    return .{ .heads = ad };
 }
+
+fn finishProjected(sc: *Scope, m: *Dsv41Model, li: usize, x: A, pre: *A, sa: *const Split, att: ProjectedAttention) !A {
+    const ly = &m.layers[li];
+    const L = dim(x, 0);
+    const oa: ?A = if (att == .wo_a) att.wo_a else null;
+    if (m.tp == null and m.ablation == null) if (oa) |v| if (try (if (vexact.on(.ffnin, L)) ffnInRows(sc, m, ly, v, x, sa) else ffnInFused(sc, m, ly, v, x, sa))) |f| {
+        pre.* = f.sf.pre;
+        vexact.put("L{d}.ffnin.h2", .{li}, f.h2);
+        vexact.put("L{d}.ffnin.idx", .{li}, f.idx);
+        vexact.put("L{d}.ffnin.wts", .{li}, f.wts);
+        vexact.put("L{d}.ffnin.x1", .{li}, f.x1);
+        vexact.put("L{d}.ffnin.pre", .{li}, f.sf.pre);
+        vexact.put("L{d}.ffnin.post", .{li}, f.sf.post);
+        vexact.put("L{d}.ffnin.comb", .{li}, f.sf.comb);
+        if (m.hybrid) |hy| try hybridCount(sc, m, hy, li, f.idx);
+        if (!vexact.on(.moe, L)) return try ffnTail(sc, m, li, &f);
+        var ys: [dkern.max_rows]A = undefined;
+        for (0..L) |r| {
+            const fr: dkern.ffn_in.Out = .{ .x1 = try row1(sc, f.x1, r), .h2 = try row1(sc, f.h2, r), .sf = try splitRow(sc, &f.sf, r), .idx = try row1(sc, f.idx, r), .wts = try row1(sc, f.wts, r) };
+            ys[r] = try ffnTail(sc, m, li, &fr);
+        }
+        return try sc.concat(ys[0..L], 0);
+    };
+    var ao: [1]A = undefined;
+    if (oa) |v| {
+        if (vexact.on(.ffnin, L) or vexact.on(.woa, L)) {
+            var rows_ao: [dkern.max_rows]A = undefined;
+            for (0..L) |r| rows_ao[r] = try ly.wo_b.apply(sc, try row1(sc, v, r));
+            ao[0] = try sc.concat(rows_ao[0..L], 0);
+        } else ao[0] = try ly.wo_b.apply(sc, v);
+    } else {
+        const ad = att.heads;
+        vexact.put("L{d}.attn.dec", .{li}, ad);
+        if (vexact.on(.woa, L) or vexact.on(.attn, L)) {
+            var rows_ao: [dkern.max_rows]A = undefined;
+            for (0..L) |r| {
+                var ar: [1]A = undefined;
+                try runRegion(sc, m, li, .attn_out, &.{try row1(sc, ad, r)}, &ar);
+                rows_ao[r] = ar[0];
+            }
+            ao[0] = try sc.concat(rows_ao[0..L], 0);
+        } else try runRegion(sc, m, li, .attn_out, &.{ad}, &ao);
+    }
+    vexact.put("L{d}.attn.ao", .{li}, ao[0]);
+    if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), sa, pre);
+    if (vexact.on(.ffnin, L) or vexact.on(.moe, L)) {
+        var ys: [dkern.max_rows]A = undefined;
+        var ps: [dkern.max_rows]A = undefined;
+        for (0..L) |r| {
+            var rp = pre.*;
+            ys[r] = try ffnStretch(sc, m, li, try row1(sc, x, r), try abl.ablate(sc, m, try row1(sc, ao[0], r)), &try splitRow(sc, sa, r), &rp);
+            ps[r] = rp;
+        }
+        pre.* = try sc.concat(ps[0..L], 0);
+        return try sc.concat(ys[0..L], 0);
+    }
+    return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), sa, pre);
+}
+
+// ── `--verify-exact` (vexact.zig): a stage as one 1-row launch a row, each row's launch the 1-row step's ──
+
+/// Row `r` of `x` as its own contiguous array (a 1-row step's inputs are whole arrays; some kernels read from the
+/// buffer's start).
+fn row1(sc: *Scope, x: A, r: usize) !A {
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_contiguous(&o, try sc.slice(x, 0, r, r + 1), false, sc.s), &o);
+}
+
+fn row1Opt(sc: *Scope, x: ?A, r: usize) !?A {
+    return if (x) |v| try row1(sc, v, r) else null;
+}
+
+fn catOpt(sc: *Scope, xs: []const A, have: bool) !?A {
+    return if (have) try sc.concat(xs, 0) else null;
+}
+
+fn inProjRows(sc: *Scope, kp: *const dkern.in_proj.Kernels, m: *const Dsv41Model, ly: *const Layer, x: A, pre: A) !?dkern.in_proj.Out {
+    const L = dim(x, 0);
+    var f: [6][dkern.max_rows]A = undefined;
+    var has_iw = false;
+    var has_comp = false;
+    for (0..L) |r| {
+        const o = try dkern.in_proj.run(sc, kp, m, ly, try row1(sc, x, r), try row1(sc, pre, r)) orelse return null;
+        f[0][r] = o.h;
+        f[1][r] = o.qa;
+        f[2][r] = o.kv;
+        f[5][r] = o.z;
+        has_iw = o.iw != null;
+        has_comp = o.comp != null;
+        if (o.iw) |v| f[3][r] = v;
+        if (o.comp) |v| f[4][r] = v;
+    }
+    return .{ .h = try sc.concat(f[0][0..L], 0), .qa = try sc.concat(f[1][0..L], 0), .kv = try sc.concat(f[2][0..L], 0), .iw = try catOpt(sc, f[3][0..L], has_iw), .comp = try catOpt(sc, f[4][0..L], has_comp), .z = try sc.concat(f[5][0..L], 0) };
+}
+
+fn wqBRows(sc: *Scope, m: *const Dsv41Model, kq: mlx.mlx_fast_metal_kernel, ly: *const Layer, li: usize, a: dkern.in_proj.Out, p0: usize, L: usize) !?dkern.wq_b.Out {
+    var f: [6][dkern.max_rows]A = undefined;
+    var has_qi = false;
+    for (0..L) |r| {
+        const o = try dkern.wq_b.run(sc, m, kq, ly, li, try row1(sc, a.qa, r), try row1(sc, a.kv, r), try row1(sc, a.z, r), try dkern.wq_b.rowsAt(sc, p0 + r, 1)) orelse return null;
+        f[0][r] = o.q;
+        has_qi = o.q_idx != null;
+        if (o.q_idx) |v| f[1][r] = v;
+        f[2][r] = o.kv_row;
+        f[3][r] = o.sa.pre;
+        f[4][r] = o.sa.post;
+        f[5][r] = o.sa.comb;
+    }
+    return .{ .q = try sc.concat(f[0][0..L], 0), .q_idx = try catOpt(sc, f[1][0..L], has_qi), .kv_row = try sc.concat(f[2][0..L], 0), .sa = .{ .pre = try sc.concat(f[3][0..L], 0), .post = try sc.concat(f[4][0..L], 0), .comb = try sc.concat(f[5][0..L], 0) } };
+}
+
+/// The attention partials and wo_a of each row as the 1-row step at its position runs them: its own picks, and the
+/// compressed rows complete at its position.
+fn attnRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, q: A, topk: A, p0: usize, scale: f32, inv: A) !?A {
+    const ly = &m.layers[li];
+    const ls = &st.layers[li];
+    const L = dim(q, 0);
+    const ka = m.dec.attn.?;
+    const kw = m.dec.wo_a.?;
+    var o: [dkern.max_rows]A = undefined;
+    for (0..L) |r| {
+        const pr = p0 + r;
+        const qr = try row1(sc, q, r);
+        var comp_r = none;
+        var topk_r = none;
+        if (ly.ratio > 0) {
+            const clen = (pr + 1) / ly.ratio;
+            if (clen > 0 and topk.ctx != null) {
+                topk_r = try row1(sc, topk, r);
+                comp_r = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
+            }
+        }
+        const p = try dkern.attn.partials(sc, ka, m, qr, ls.win, comp_r, topk_r, pr, scale) orelse return null;
+        o[r] = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, try attnMeta(sc, m, qr, ls.win, comp_r, topk_r, pr), p.acc, p.m, p.l) orelse return null;
+    }
+    return try sc.concat(o[0..L], 0);
+}
+
+fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: A, q_idx: A, p0: usize, sh: *Shared) !A {
+    const L = dim(q_idx, 0);
+    const src = m.cfg.dsv41_candidate_source;
+    const is_src = src >= 0 and li == @as(usize, @intCast(src));
+    var picks: [dkern.max_rows]A = undefined;
+    var cands: [dkern.max_rows]A = undefined;
+    var have_cand = false;
+    var all_cand = true;
+    var max_k: usize = 0;
+    for (0..L) |r| {
+        var shr: Shared = .{ .cand = if (!is_src and sh.cand.ctx != null) try row1(sc, sh.cand, r) else none };
+        picks[r] = try indexerQ(sc, m, st, li, try row1(sc, iw, r), try row1(sc, q_idx, r), p0 + r, &shr);
+        max_k = @max(max_k, dim(picks[r], 1));
+        if (is_src) {
+            cands[r] = shr.cand;
+            if (shr.cand.ctx != null) have_cand = true else all_cand = false;
+        }
+    }
+    if (is_src) {
+        if (have_cand and all_cand) {
+            sh.cand = try sc.concat(cands[0..L], 0);
+        } else if (!have_cand) {
+            sh.cand = none;
+        } else {
+            // Crossing the exact kb-block boundary within one verify chunk: keep all blocks for pre-boundary rows.
+            const kb = m.cfg.dsv41_candidate_topk_blocks;
+            const dt = blk: {
+                for (0..L) |r| if (cands[r].ctx != null) break :blk mlx.mlx_array_dtype(cands[r]);
+                unreachable;
+            };
+            const full_row = if (dt == .int32)
+                try sc.reshape(try sc.astype(try sc.arange(0, kb), .int32), &.{ 1, ci(kb) })
+            else
+                try sc.broadcast(try sc.op2(mlx.mlx_equal, try sc.i(0), try sc.i(0)), &.{ 1, ci(dim(cands[L - 1], 1)) });
+            for (0..L) |r| if (cands[r].ctx == null) {
+                cands[r] = full_row;
+            };
+            sh.cand = try sc.concat(cands[0..L], 0);
+        }
+    }
+    for (0..L) |r| {
+        const w_r = dim(picks[r], 1);
+        if (w_r < max_k) picks[r] = try sc.concat(&.{ picks[r], try sc.broadcast(try sc.i(-1), &.{ 1, ci(max_k - w_r) }) }, 1);
+    }
+    return try sc.concat(picks[0..L], 0);
+}
+
+fn attnDecodeRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, q: A, topk: A, p0: usize, scale: f32, inv: A) !A {
+    const ly = &m.layers[li];
+    const ls = &st.layers[li];
+    const L = dim(q, 0);
+    var o: [dkern.max_rows]A = undefined;
+    for (0..L) |r| {
+        const pr = p0 + r;
+        var comp_r = none;
+        var topk_r = none;
+        if (ly.ratio > 0) {
+            const clen = (pr + 1) / ly.ratio;
+            if (clen > 0 and topk.ctx != null) {
+                topk_r = try row1(sc, topk, r);
+                comp_r = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
+            }
+        }
+        o[r] = try attnDecode(sc, m, ly, try row1(sc, q, r), ls.win, comp_r, topk_r, pr, scale, inv);
+    }
+    return try sc.concat(o[0..L], 0);
+}
+
+fn splitRow(sc: *Scope, sp: *const Split, r: usize) !Split {
+    return .{ .pre = try row1(sc, sp.pre, r), .post = try row1(sc, sp.post, r), .comb = try row1(sc, sp.comb, r) };
+}
+
+fn ffnInRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, oa: A, x: A, sa: *const Split) !?dkern.ffn_in.Out {
+    const L = dim(x, 0);
+    var f: [7][dkern.max_rows]A = undefined;
+    for (0..L) |r| {
+        const sr = try splitRow(sc, sa, r);
+        const o = try ffnInFused(sc, m, ly, try row1(sc, oa, r), try row1(sc, x, r), &sr) orelse return null;
+        f[0][r] = o.x1;
+        f[1][r] = o.h2;
+        f[2][r] = o.sf.pre;
+        f[3][r] = o.sf.post;
+        f[4][r] = o.sf.comb;
+        f[5][r] = o.idx;
+        f[6][r] = o.wts;
+    }
+    return .{ .x1 = try sc.concat(f[0][0..L], 0), .h2 = try sc.concat(f[1][0..L], 0), .sf = .{ .pre = try sc.concat(f[2][0..L], 0), .post = try sc.concat(f[3][0..L], 0), .comb = try sc.concat(f[4][0..L], 0) }, .idx = try sc.concat(f[5][0..L], 0), .wts = try sc.concat(f[6][0..L], 0) };
+}
+
+/// The MoE after `ffn_in` (`blockFused`'s tail): the hybrid banks' fused launches, else the resident ones, else the
+/// op chain.
+fn ffnTail(sc: *Scope, m: *const Dsv41Model, li: usize, f: *const dkern.ffn_in.Out) !A {
+    const ly = &m.layers[li];
+    if (m.hybrid) |hy| {
+        if (try hybridFused(sc, m, hy, li, f.h2, f.idx, f.wts, f.x1, &f.sf)) |y| return y;
+        return try hcExpand(sc, f.x1, try withShared(sc, m, ly, f.h2, try hybridRouted(sc, m, hy, li, f.h2, f.idx, f.wts, li)), &f.sf);
+    }
+    return try ffnDecode(sc, m, ly, f.h2, f.idx, f.wts, f.x1, &f.sf) orelse try hcExpand(sc, f.x1, try withShared(sc, m, ly, f.h2, try routed(sc, m, ly, f.h2, f.idx, f.wts)), &f.sf);
+}
+
+
 
 /// `blockFused` from attention on, over its rows' heads `q` and hc split `sa`: attention over the window and the picked
 /// compressed rows, attn_out and the FFN. `pre` becomes the FFN's mix.
@@ -7696,7 +8063,8 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     // `ffn_in` routes off wo_b's output, which a tensor split sums first and an ablation ablates before its expand.
     if (m.tp == null and m.ablation == null) if (oa) |v| if (try ffnInFused(sc, m, ly, v, x, &sa)) |f| {
         pre.* = f.sf.pre;
-        return try ffnDecode(sc, m, ly, f.h2, f.idx, f.wts, f.x1, &f.sf) orelse try hcExpand(sc, f.x1, try withShared(sc, m, ly, f.h2, try routed(sc, m, ly, f.h2, f.idx, f.wts)), &f.sf);
+        if (m.hybrid) |hy| try hybridCount(sc, m, hy, li, f.idx);
+        return try ffnTail(sc, m, li, &f);
     };
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
@@ -9463,6 +9831,40 @@ pub fn extendAllResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u
 // ── prompt snapshots ────────────────────────────────────────────────────
 
 /// Every GPU handle is retained: appends and ring writes replace handles, so a donor may grow or disappear.
+pub fn snapshotArithmetic(m: *const Dsv41Model) u64 {
+    var h = std.hash.Wyhash.init(0x64737634315f6172);
+    h.update("botdev-unified-v1");
+    inline for (.{
+        .MLX_SERVE_DSV41_FUSION,
+        .MLX_SERVE_DSV41_DEC_BW,
+        .MLX_SERVE_DSV41_DEC_HYB_DEDUP,
+        .MLX_SERVE_DSV41_DEC_ATTN_OUT_FAST,
+        .MLX_SERVE_DSV41_DEC_PROJ_FAST,
+        .MLX_SERVE_DSV41_WOA_FAST,
+        .MLX_SERVE_DSV41_ROUTER_FAST,
+        .MLX_SERVE_DSV41_ATTN_PROJ_FAST,
+        .MLX_SERVE_DSV41_PREFILL_EXACT,
+    }) |nm| {
+        if (env.span(nm)) |v| {
+            h.update(@tagName(nm));
+            h.update(v);
+        }
+    }
+    std.hash.autoHash(&h, .{ vexact.mask(), cedEnabled(), dkern.rowsCap(), device.deviceGeneration(), device.naxAvailable() });
+    std.hash.autoHash(&h, .{ m.qat_off, m.attn_f16, m.head.qp, m.act, m.tp, m.pair, m.regions.len, m.n_mtp, m.hybrid != null });
+    if (env.one(.MLX_SERVE_DSV41_EXACT_BATCH)) h.update("dsv41-exact-batch-v1");
+    if (exactBatchMaxSlots() != 4) {
+        h.update("dsv41-exact-batch-max-v1");
+        std.hash.autoHash(&h, exactBatchMaxSlots());
+    }
+    if (env.one(.MLX_SERVE_DSV41_ENGRAM_MMAP)) h.update("dsv41-engram-mmap-v1");
+    return h.final();
+}
+
+pub fn snapshotPrefixKey(arithmetic: u64, vision: u64) u64 {
+    return std.hash.Wyhash.hash(arithmetic, std.mem.asBytes(&vision));
+}
+
 pub const Snap = struct {
     gen: u64,
     /// Under a tensor split, the id the other ranks keep their copy of this snapshot under (`tpSnap`); 0: none.
@@ -9482,6 +9884,10 @@ pub const Snap = struct {
     ablation: ?abl.Ablation = null,
     /// `State.variant` when it was taken.
     variant: ?abl.Variant = .none,
+    /// Arithmetic fingerprint when taken.
+    arithmetic: u64 = 0,
+    /// True if taken under per-request override.
+    request_overridden: bool = false,
 
     const LSnap = struct { win: A, comp: ?Rows, idx_k: ?Rows, pend_kv: A, pend_gate: A };
 
@@ -9543,6 +9949,8 @@ pub const Snap = struct {
             .whole = self.whole,
             .ablation = abl.retain(self.ablation),
             .variant = self.variant,
+            .arithmetic = self.arithmetic,
+            .request_overridden = self.request_overridden,
         };
     }
 };
@@ -9778,7 +10186,7 @@ pub fn importSnapshot(m: *const Dsv41Model, gpa: std.mem.Allocator, ids: []const
     for (ids) |id| if (id >= m.vocab) return error.TokenPastVocabulary;
     const order = try p.validateArrays(arrays);
     const sn = try gpa.create(Snap);
-    sn.* = .{ .gen = 0, .vision_key = p.vision_key, .n = p.n, .ids = &.{}, .layers = &.{}, .ds = &.{}, .mh = none, .hist = &.{}, .variant = null };
+    sn.* = .{ .gen = 0, .vision_key = p.vision_key, .n = p.n, .ids = &.{}, .layers = &.{}, .ds = &.{}, .mh = none, .hist = &.{}, .variant = null, .arithmetic = snapshotArithmetic(m) };
     errdefer {
         sn.deinit(gpa);
         gpa.destroy(sn);
@@ -9851,7 +10259,7 @@ pub fn armPrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A, capture: 
 }
 
 pub fn prefixKey(m: *const Dsv41Model, ids: []const u32, rows: ?A) !u64 {
-    return visionKey(rows, m.imageRows(ids));
+    return snapshotPrefixKey(snapshotArithmetic(m), try visionKey(rows, m.imageRows(ids)));
 }
 
 /// What a snapshot keys its images by: a hash of the first `n` soft-token rows (0 for none), `n` being the image
@@ -9970,6 +10378,8 @@ pub fn snapshotStateIfDue(st: *State, gen: u64) !void {
         .hist = hist,
         .ablation = abl.retain(st.ablation),
         .variant = st.variant,
+        .arithmetic = snapshotArithmetic(m),
+        .request_overridden = env.requestOverridden(),
     };
     st.snap_ids = &.{};
     st.snap_at = null;
@@ -10196,8 +10606,15 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
             hold(&sp.pres[k], try onehotPre(&sc, m, hi - lo));
         }
     }
+    const exact = !verify and exactBatch(m, N);
+    var counters: [exact_batch_max_slots]A = @splat(none);
+    const private_counters = counters[0..if (exact) N else 0];
+    for (private_counters) |*counter| counter.* = dkern.wo_a.newCounter();
+    defer for (private_counters) |counter| {
+        _ = mlx.mlx_array_free(counter);
+    };
     for (0..m.n_layers) |li| {
-        try batchedLayer(m, gpa, states, &sp, li);
+        try batchedLayer(m, gpa, states, &sp, li, private_counters);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built.
         var ev: std.ArrayList(A) = .empty;
@@ -10218,7 +10635,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const rows = try gpa.alloc(A, N);
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
-    const logits = try headLogits(&sc, m, try sc.concat(rows, 0));
+    const logits = try outputHead(&sc, m, try sc.concat(rows, 0), exact or vexact.on(.head, N), exact or vexact.fusedOn(.head, N));
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -10234,18 +10651,31 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
 }
 
 /// Layer `li` of `extendBatched`: the compiled stretches over every state's rows, attention per state.
-fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize) !void {
+fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, sp: *const Spans, li: usize, counters: []const A) !void {
+    const exact = counters.len > 0;
     const N = sp.xs.len;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const parts = try gpa.alloc(A, N);
     defer gpa.free(parts);
-    for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
-    if (m.tp != null and try batchedFused(&sc, m, states, sp, li, parts)) return;
-    if (li >= m.regions.len or !compiledAt(m, sp.L)) {
+    if (exact) {
+        @memcpy(parts, sp.xs);
+        for (m.engrams, 0..) |*e, ek| {
+            if (e.layer != li) continue;
+            var rows: [exact_batch_max_slots]A = undefined;
+            for (rows[0..N], 0..) |*r, k| r.* = try spanEngramRows(&sc, m, gpa, sp, k, e, ek);
+            const y = try engramApplyRows(&sc, m, e, try sc.concat(parts, 0), try sc.concat(rows[0..N], 0), true);
+            for (parts, 0..) |*p, k| p.* = try row1(&sc, y, k);
+        }
+        for (parts, 0..) |x, k| try captureTarget(&sc, m, sp, li, k, x);
+    } else for (parts, 0..) |*p, k| {
+        p.* = try spanIn(&sc, m, gpa, sp, li, k);
+    }
+    if ((m.tp != null or exact) and try batchedFused(&sc, m, states, sp, li, parts, counters)) return;
+    if (exact or li >= m.regions.len or !compiledAt(m, sp.L)) {
         // No compiled stretch at this width: each state's block alone.
         for (parts, states, 0..) |x, st, k| {
-            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
+            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .wo_a_counter = if (exact) counters[k] else null };
             var pre = sp.pres[k];
             const y = try block(&sc, m, st, li, x, &pre, st.n, &sh);
             hold(&sp.xs[k], y);
@@ -10291,19 +10721,78 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
 /// A tensor split's `batchedLayer` on the fused decode kernels, false (before any state moves) where they decline: the
 /// projections over every state's rows in one launch each, rows roped at their own state's positions; each state's
 /// window, compressor, indexer and attention its own. Without NAX only (the attention there is the split kernel).
-fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const Spans, li: usize, parts: []const A) !bool {
+fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const Spans, li: usize, parts: []const A, counters: []const A) !bool {
+    const exact = counters.len > 0;
     const kp = &(m.dec.in_proj orelse return false);
     const kq = m.dec.wq_b orelse return false;
-    if (m.dec.attn != null or sp.L > dkern.max_rows or li >= m.regions.len or m.streamed != null) return false;
+    if ((!exact and m.dec.attn != null) or sp.L > (if (exact) exact_batch_max_slots else dkern.max_rows) or li >= m.regions.len or m.streamed != null) return false;
     const ly = &m.layers[li];
     const x = try sc.concat(parts, 0);
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, try sc.concat(sp.pres, 0)) orelse return false;
-    var pos: [dkern.max_rows]i32 = undefined;
+    var pos: [exact_batch_max_slots]i32 = undefined;
     for (states, 0..) |st, k| {
         const lo, const hi = sp.bounds(k);
         for (pos[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
     }
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0..sp.L], &.{ci(sp.L)})) orelse return false;
+    const kq = m.dec.wq_b orelse return false;
+    const row_cap = if (counters.len != 0) dkern.exactBatchRowsCap() else dkern.rowsCap();
+    if (sp.L > row_cap or li >= m.regions.len or m.streamed != null) return false;
+    if (m.tp != null and m.dec.attn != null) return false;
+    if (m.tp == null and (!compiledAt(m, 1) or !compiledAt(m, sp.L))) return false;
+    const ly = &m.layers[li];
+    const x = try sc.concat(parts, 0);
+    const a = try dkern.in_proj.run(sc, kp, m, ly, x, try sc.concat(sp.pres, 0)) orelse return false;
+    var pos: [region_rows]i32 = undefined;
+    for (states, 0..) |st, k| {
+        const lo, const hi = sp.bounds(k);
+        for (pos[lo..hi], 0..) |*o, r| o.* = @intCast(st.n + r);
+    }
+    const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0..sp.L], &.{ci(sp.L)})) orelse return false;
+    if (counters.len != 0) {
+        var att: [exact_batch_max_slots]ProjectedAttention = undefined;
+        var oa: [exact_batch_max_slots]A = undefined;
+        var all_wo_a = true;
+        for (states, 0..) |st, k| {
+            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .wo_a_counter = counters[k] };
+            att[k] = try projectedAttention(sc, m, st, li, st.n, &sh, try row1(sc, w.q, k), try row1(sc, w.kv_row, k),
+                try row1Opt(sc, a.comp, k), try row1Opt(sc, a.iw, k), try row1Opt(sc, w.q_idx, k));
+            hold(&sp.topks[k], sh.topk);
+            hold(&sp.cands[k], sh.cand);
+            if (att[k] == .wo_a) oa[k] = att[k].wo_a else all_wo_a = false;
+        }
+        const n = states.len;
+        // ffnfast selects different router math above two rows. Keep the solo FFN in that mode.
+        if (all_wo_a and !(n > 2 and dkern.ffn_in.fusionListed("ffnfast"))) if (try ffnInFused(sc, m, ly, try sc.concat(oa[0..n], 0), x, &w.sa)) |f| {
+            if (m.hybrid) |hy| try hybridCount(sc, m, hy, li, f.idx);
+            const y = if (m.hybrid) |hy| try hybridFused(sc, m, hy, li, f.h2, f.idx, f.wts, f.x1, &f.sf) else null;
+            if (y != null) {
+                vexact.put("L{d}.batch.routes", .{li}, f.idx);
+                if (!m.exact_batch_logged[n - 2]) {
+                    m.exact_batch_logged[n - 2] = true;
+                    log.info("[batched] exact DeepSeek-V4.1 projections and hybrid MoE engaged (slots={d}, layer={d})\n", .{ n, li });
+                }
+            }
+            for (0..n) |k| {
+                const out = if (y) |v| try row1(sc, v, k) else blk: {
+                    const row: dkern.ffn_in.Out = .{ .h2 = try row1(sc, f.h2, k), .idx = try row1(sc, f.idx, k), .wts = try row1(sc, f.wts, k), .x1 = try row1(sc, f.x1, k), .sf = try splitRow(sc, &f.sf, k) };
+                    break :blk try ffnTail(sc, m, li, &row);
+                };
+                hold(&sp.xs[k], out);
+                hold(&sp.pres[k], try row1(sc, f.sf.pre, k));
+            }
+            return true;
+        };
+        // Attention already advanced the rings. Finish each row with its regular decode FFN.
+        for (0..n) |k| {
+            var pre = sp.pres[k];
+            const sa = try splitRow(sc, &w.sa, k);
+            hold(&sp.xs[k], try finishProjected(sc, m, li, parts[k], &pre, &sa, att[k]));
+            hold(&sp.pres[k], pre);
+        }
+        return true;
+    }
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const inv = ropeFor(m, li).inv;
     var heads: [dkern.max_rows]A = undefined;
@@ -10360,10 +10849,21 @@ fn commitMain(sc: *Scope, m: *Dsv41Model, st: *State, mh: A, p0: usize) !void {
 /// state's rows), inverse-roped for `attnOutRoped`: every row sees the stage's window of committed main rows and every
 /// draft row.
 fn dsparkHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, rows: Proj, main_keys: A, p0: usize) !A {
-    const hd = m.cfg.head_dim;
     const pos = try sc.i(ci(p0));
     const pj = try ropeProj(sc, m, ly, m.rope_plain.fwd, rows, pos);
-    const keys = try sc.astype(try sc.concat(&.{ main_keys, pj.kv }, 0), .float32);
+    return dsparkRopedHeads(sc, m, ly, pj, main_keys, p0, pos);
+}
+
+fn dsparkRopedHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, pj: Proj, main_keys: A, p0: usize, pos: A) !A {
+    const hd = m.cfg.head_dim;
+    const all_keys = try sc.concat(&.{ main_keys, pj.kv }, 0);
+    if (dkern.ffn_in.fusionListed("stagebw") and hd >= 32 and hd <= 512 and hd % 32 == 0 and dim(all_keys, 0) <= 256) {
+        if (m.dec.ds_bw_attn) |kernel| {
+            const keys = Ring{ .buf = all_keys, .cap = dim(all_keys, 0), .width = hd };
+            return launchAttnSplit(sc, m, ly, pj.q, keys, none, none, p0, 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), 1, m.rope_plain.inv, kernel);
+        }
+    }
+    const keys = try sc.astype(all_keys, .float32);
     const qf = try sc.astype(pj.q, .float32);
     const logits = try sc.mul(try sc.matmul(qf, try sc.t2(keys)), try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(hd)))));
     const mx = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
@@ -10675,10 +11175,14 @@ pub fn draftTail(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, want
     const B = m.ds_block;
     const N = dim(x, 0) / B;
     const d = m.cfg.hidden_size;
-    const flat = try hcCollapse(sc, x, pre);
+    const head_rows = if (N == 1 and dkern.ffn_in.fusionListed("stagebw") and m.dec.ds_bw_head_norm != null)
+        try dkern.in_proj.headNorm(sc, m.dec.ds_bw_head_norm.?, x, pre, ds.norm, try hcEps(sc, m))
+    else null;
+    const flat = if (head_rows) |v| v[1] else try hcCollapse(sc, x, pre);
+    const normed = if (head_rows) |v| v[0] else try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps);
     const hout = try sc.reshape(flat, &.{ ci(N), ci(B), ci(d) });
     const head = if (m.draft_shard) &m.head_part.?.lin else &m.head;
-    const logits = try sc.reshape(try sc.astype(try head.apply(sc, try sc.rms(flat, ds.norm, m.cfg.rms_norm_eps)), .float32), &.{ ci(N), ci(B), -1 });
+    const logits = try sc.reshape(try sc.astype(try head.apply(sc, normed), .float32), &.{ ci(N), ci(B), -1 });
     var toks: [16]A = undefined;
     var confs: [16]A = undefined;
     var rows_k: [16]A = undefined;
@@ -10735,9 +11239,43 @@ pub fn vocabArgmax(sc: *Scope, m: *const Dsv41Model, row: A) !A {
 /// against its own window of committed main rows. A sharded draft sums the attention's and the MoE's output.
 fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: A, pre: *A, B: usize) !A {
     const ly = &m.layers[li];
+    const attn = try stageAttention(sc, m, states, li, x, pre.*, B);
+    const ao = try attnOutRoped(sc, m, ly, attn.heads);
+    const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
+    const pf = try hcExpandPreNorm(sc, m, x, h, &attn.sp, attn.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    pre.* = pf.sp.pre;
+    if (m.ablation == null) if (try stageMoeFused(sc, m, ly, pf.h, pf.x1, &pf.sp)) |y| return y;
+    const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
+    return hcExpand(sc, pf.x1, y, &pf.sp);
+}
+
+const StageAttention = struct { heads: A, sp: Split };
+
+fn stageInputFused(sc: *Scope, m: *Dsv41Model, ly: *const Layer, li: usize, x: A, pre: A, p0: usize) !?dkern.wq_b.Out {
+    const rows = dim(x, 0);
+    if (m.qat_off or m.act != .bfloat16 or rows > dkern.rowsCap() or m.cfg.dsv4_q_lora_rank != 1280 or m.cfg.head_dim != 512) return null;
+    const main = m.dec.ds_bw_in_proj orelse return null;
+    const ip = m.dec.in_proj orelse return null;
+    const wqb = m.dec.wq_b orelse return null;
+    const stage = dkern.in_proj.Kernels{ .main = main, .stage = ip.stage, .tiled = ip.tiled };
+    const out = (try dkern.in_proj.draftProjection(sc, stage, m, ly, x, pre)) orelse return null;
+    return dkern.wq_b.run(sc, m, wqb, ly, li, out.qa, out.kv, out.z, try dkern.wq_b.rowsAt(sc, p0, rows));
+}
+
+fn stageAttention(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: A, pre: A, B: usize) !StageAttention {
+    if (states.len == 1 and dkern.ffn_in.fusionListed("stagebw")) {
+        const st = states[0];
+        const layer = &m.layers[li];
+        if (try stageInputFused(sc, m, layer, li, x, pre, st.n)) |wq| {
+            const window = @min(m.cfg.sliding_window, st.n);
+            const keys = try st.ds[li - m.n_layers].read(sc, st.n - window, st.n);
+            const heads = try dsparkRopedHeads(sc, m, layer, .{ .q = wq.q, .kv = wq.kv_row, .qr = none }, keys, st.n, try sc.i(ci(st.n)));
+            return .{ .heads = heads, .sp = wq.sa };
+        }
+    }
     const si = li - m.n_layers;
-    const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
-    // The projections read their weights once for every state's rows; the rope and the attention are each state's.
+    const ly = &m.layers[li];
+    const pa = try hcPreNorm(sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
     const rows = try qkvRows(sc, m, ly, pa.h);
     const heads = try m.gpa.alloc(A, states.len);
     defer m.gpa.free(heads);
@@ -10747,12 +11285,143 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
         const mine: Proj = if (states.len == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
         o.* = try dsparkHeads(sc, m, ly, mine, keys, st.n);
     }
-    const ao = try attnOutRoped(sc, m, ly, if (states.len == 1) heads[0] else try sc.concat(heads, 0));
-    const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
-    const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
-    const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
-    pre.* = pf.sp.pre;
-    return hcExpand(sc, pf.x1, y, &pf.sp);
+    return .{ .heads = if (states.len == 1) heads[0] else try sc.concat(heads, 0), .sp = pa.sp };
+}
+
+pub fn stageMoeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, x1: A, sp: *const Split) !?A {
+    const bw = dkern.ffn_in.fusionListed("stagebw");
+    if (!bw and !dkern.ffn_in.fusionListed("stagefp4")) return null;
+    if (dim(h, 0) > dkern.rowsCap() or !mlx.streamIsGpu(sc.s)) return null;
+    const r = try route(sc, m, ly, h, none);
+    const uidx = try sc.astype(r.idx, .uint32);
+    const kf = (if (bw and dkern.moe_fp4.bwShapeActive(dim(h, 0), dim(uidx, 1))) m.dec.ds_bw else m.dec.ds_fp4) orelse return null;
+    const act = (try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, uidx, r.wts)) orelse return null;
+    const y = (try dkern.moe_fp4.moeDown(sc, kf, ly, act, uidx, x1, sp)) orelse return null;
+    if (kf.bw) {
+        if (stage_bw_calls == 0) log.info("deepseek_v41: DSpark stage MoE on the packed, shared-weight kernels (--fusion stagebw)\n", .{});
+        stage_bw_calls += 1;
+        return y;
+    }
+    if (stage_fp4_calls == 0) log.info("deepseek_v41: DSpark stage MoE on the fused mxfp4 kernels (--fusion stagefp4)\n", .{});
+    stage_fp4_calls += 1;
+    return y;
+}
+
+pub const BenchResult = struct {
+    context: usize,
+    reps: usize,
+    rows: usize,
+    plain_ms: f64 = 0,
+    draft_ms: f64 = 0,
+    verify_ms: [16]f64 = @splat(0),
+    plain_sha: [64]u8 = @splat('0'),
+    verify_sha: [16][64]u8 = @splat(@splat('0')),
+    round1_ms: f64 = 0,
+    round1_queued_ms: f64 = 0,
+};
+
+fn medianMs(xs: []u64) f64 {
+    std.mem.sort(u64, xs, {}, std.sort.asc(u64));
+    const n = xs.len;
+    const mid: f64 = if (n % 2 == 1) @floatFromInt(xs[n / 2]) else @as(f64, @floatFromInt(xs[n / 2 - 1] + xs[n / 2])) / 2.0;
+    return mid / 1000.0;
+}
+
+fn logitsSha(l: A) ![64]u8 {
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, l, false, mlx.gpuStream()));
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, c, .float32, mlx.gpuStream()));
+    try mlx.check(mlx.mlx_array_eval(f));
+    const d = mlx.mlx_array_data_float32(f) orelse return error.NoData;
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(d[0..mlx.mlx_array_size(f)]), &h, .{});
+    return std.fmt.bytesToHex(h, .lower);
+}
+
+pub fn benchVerify(m: *Dsv41Model, gpa: std.mem.Allocator, ctx_len: usize, chunk: usize, max_rows: usize, reps: usize) !BenchResult {
+    const rows_max = @min(max_rows, maxVerifyDrafts(m) + 1);
+    var st = try initState(m, gpa);
+    defer st.deinit();
+    const ids = try gpa.alloc(u32, ctx_len);
+    defer gpa.free(ids);
+    const hi: u64 = @min(m.vocab, 100_000);
+    const lo: u64 = @min(1000, hi / 2);
+    var x: u64 = 0x9E3779B97F4A7C15;
+    for (ids) |*t| {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        t.* = @intCast(lo + (x >> 33) % (hi - lo));
+    }
+    var p0: usize = 0;
+    var last: A = none;
+    while (p0 < ctx_len) : (p0 += chunk) {
+        if (last.ctx != null) _ = mlx.mlx_array_free(last);
+        last = try extend(m, gpa, &st, ids[p0..@min(p0 + chunk, ctx_len)], .last);
+    }
+    defer if (last.ctx != null) {
+        _ = mlx.mlx_array_free(last);
+    };
+    var tok: u32 = @intCast(lo);
+    var out: BenchResult = .{ .context = ctx_len, .reps = reps, .rows = rows_max };
+    const times = try gpa.alloc(u64, reps);
+    defer gpa.free(times);
+    for (0..reps + 1) |k| {
+        const t0 = monoUs();
+        const l = try extend(m, gpa, &st, &.{tok}, .last);
+        defer _ = mlx.mlx_array_free(l);
+        try mlx.check(mlx.mlx_array_eval(l));
+        if (k == 0) out.plain_sha = try logitsSha(l);
+        if (k > 0) times[k - 1] = @intCast(monoUs() - t0);
+    }
+    out.plain_ms = medianMs(times);
+    if (m.n_mtp > 0) {
+        for (0..reps + 1) |k| {
+            const t0 = monoUs();
+            var d = try dsparkDraft(m, gpa, &st, tok);
+            d.deinit(gpa);
+            if (k > 0) times[k - 1] = @intCast(monoUs() - t0);
+        }
+        out.draft_ms = medianMs(times);
+    }
+    var draft_ids: [16]u32 = undefined;
+    for (&draft_ids, 0..) |*t, idx| t.* = @intCast(lo + idx);
+    for (1..rows_max + 1) |r| {
+        for (0..reps + 1) |k| {
+            const t0 = monoUs();
+            const d: DsparkDraft = .{ .ids = draft_ids[0..r], .len = r - 1, .logits = &.{}, .confidence = &.{} };
+            var pending = try dsparkBeginWith(m, gpa, &st, tok, &d);
+            defer pending.deinit();
+            var am = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(am);
+            try mlx.check(mlx.mlx_argmax_axis(&am, pending.vl_g, -1, false, m.s));
+            var am32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(am32);
+            try mlx.check(mlx.mlx_astype(&am32, am, .int32, m.s));
+            try mlx.check(mlx.mlx_array_eval(am32));
+            const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
+            const next: u32 = @intCast(best[0]);
+            if (k == 0) out.verify_sha[r - 1] = try logitsSha(pending.vl_g);
+            var rd = try dsparkFinish(m, gpa, &st, &pending, 0, next);
+            rd.deinit(gpa);
+            tok = next;
+            if (k > 0) times[k - 1] = @intCast(monoUs() - t0);
+        }
+        out.verify_ms[r - 1] = medianMs(times);
+    }
+    return out;
+}
+
+pub fn benchJson(gpa: std.mem.Allocator, r: *const BenchResult) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+    try buf.print(gpa, "{{\"model\": \"deepseek_v41\", \"context\": {d}, \"reps\": {d}, \"plain_ms\": {d:.3}, \"draft_ms\": {d:.3}, \"verify_ms_by_rows\": [", .{ r.context, r.reps, r.plain_ms, r.draft_ms });
+    for (r.verify_ms[0..r.rows], 0..) |v, k| try buf.print(gpa, "{s}{d:.3}", .{ if (k == 0) "" else ", ", v });
+    try buf.print(gpa, "], \"plain_sha256\": \"{s}\", \"verify_sha256_by_rows\": [", .{&r.plain_sha});
+    for (r.verify_sha[0..r.rows], 0..) |h, k| try buf.print(gpa, "{s}\"{s}\"", .{ if (k == 0) "" else ", ", &h });
+    try buf.print(gpa, "], \"round1_ms\": {d:.3}, \"round1_queued_ms\": {d:.3}}}\n", .{ r.round1_ms, r.round1_queued_ms });
+    return buf.toOwnedSlice(gpa);
 }
 
 pub const DsparkPending = struct {
@@ -10779,13 +11448,18 @@ pub fn dsparkBegin(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) 
 }
 
 /// Most drafts one verify chunk carries: its rows and `t1` fit the windows' slack.
+/// Most rows a verify runs on the fused decode kernels (`--dec-rows`, default 6).
+pub fn fusedVerifyRows() usize {
+    return dkern.rowsCap();
+}
+
 pub const VERIFY_MAX_DRAFTS: usize = RING_SLACK - 1;
 
 /// Drafts one verify of `m` takes: on a streamed bank the verify stays a decode-phase call (`Routed.decode_ids`).
 pub fn maxVerifyDrafts(m: *const Dsv41Model) usize {
     const d = verifyDraftsFor(if (m.streamed) |src| src.decode_ids else null, m.cfg.num_experts_per_tok);
     // An exact verify runs on the decode-width kernels: its rows (drafts and `t1`) stay within `dkern.max_rows`.
-    return if (exactServes(m)) @min(d, dkern.max_rows - 1) else d;
+    return if (exactServes(m) or vexact.mask() != 0) @min(d, dkern.max_rows - 1) else d;
 }
 
 /// The draft a copy round must outrun to be worth a round (`dsparkCopyLen`): the stage block, whose drafts a stage round

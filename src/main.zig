@@ -992,6 +992,92 @@ pub fn main(init: std.process.Init) !void {
             server.launch().prefix_cache_disk_dir = std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom");
         } else if (std.mem.eql(u8, args[i], "--engram-mmap")) {
             env.set(.MLX_SERVE_DSV41_ENGRAM_MMAP, "1");
+        } else if (std.mem.eql(u8, args[i], "--exact-batch")) {
+            env.set(.MLX_SERVE_DSV41_EXACT_BATCH, "1");
+        } else if (std.mem.eql(u8, args[i], "--exact-batch-max") and i + 1 < args.len) {
+            i += 1;
+            const n = std.fmt.parseInt(usize, args[i], 10) catch {
+                log.err("--exact-batch-max: invalid count '{s}' (expected 2..16)\n", .{args[i]});
+                std.process.exit(1);
+            };
+            if (n < 2 or n > 16) {
+                log.err("--exact-batch-max: out of range '{s}' (expected 2..16)\n", .{args[i]});
+                std.process.exit(1);
+            }
+            env.set(.MLX_SERVE_DSV41_EXACT_BATCH_MAX, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--verify-exact") and i + 1 < args.len) {
+            i += 1;
+            try validateVerifyExact(args[i]);
+            env.set(.MLX_SERVE_DSV41_VERIFY_EXACT, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dec-rows") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSV41_DEC_ROWS, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dec-bw")) {
+            env.set(.MLX_SERVE_DSV41_DEC_BW, "1");
+        } else if (std.mem.eql(u8, args[i], "--dec-bw-parts") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSV41_DEC_BW, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--fusion") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSV41_FUSION, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dec-attn-out-fast")) {
+            env.set(.MLX_SERVE_DSV41_DEC_ATTN_OUT_FAST, "1");
+        } else if (std.mem.eql(u8, args[i], "--dec-attn-out-fast-parts") and i + 1 < args.len) {
+            i += 1;
+            try validateDecAttnOutFast(args[i]);
+            if ((@import("plugins/deepseek_v41/decode/attn_proj.zig").parseAttnOutFast(args[i]) catch unreachable) == 0) {
+                env.unset(.MLX_SERVE_DSV41_DEC_ATTN_OUT_FAST);
+            } else {
+                env.set(.MLX_SERVE_DSV41_DEC_ATTN_OUT_FAST, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+            }
+        } else if (std.mem.eql(u8, args[i], "--dec-proj-fast")) {
+            env.set(.MLX_SERVE_DSV41_DEC_PROJ_FAST, "1");
+        } else if (std.mem.eql(u8, args[i], "--dec-proj-fast-parts") and i + 1 < args.len) {
+            i += 1;
+            try validateDecProjFast(args[i]);
+            if ((@import("plugins/deepseek_v41/decode/attn_proj.zig").parseDecProjFast(args[i]) catch unreachable) == 0) {
+                env.unset(.MLX_SERVE_DSV41_DEC_PROJ_FAST);
+            } else {
+                env.set(.MLX_SERVE_DSV41_DEC_PROJ_FAST, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+            }
+        } else if (std.mem.eql(u8, args[i], "--attn-proj-fast")) {
+            env.set(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, "1");
+        } else if (std.mem.eql(u8, args[i], "--attn-proj-fast-mode") and i + 1 < args.len) {
+            i += 1;
+            const ap = @import("plugins/deepseek_v41/decode/attn_proj.zig");
+            const m = ap.parseMode(args[i]) orelse {
+                log.err("--attn-proj-fast-mode: unknown mode '{s}' (expected off|0|1|2|3|4|m5|5)\n", .{args[i]});
+                std.process.exit(1);
+            };
+            if (m == .off) env.unset(.MLX_SERVE_DSV41_ATTN_PROJ_FAST) else env.set(.MLX_SERVE_DSV41_ATTN_PROJ_FAST, ap.canonical(m));
+        } else if (std.mem.eql(u8, args[i], "--router-fast") or std.mem.eql(u8, args[i], "--router-fast=1")) {
+            env.set(.MLX_SERVE_DSV41_ROUTER_FAST, "1");
+        } else if (std.mem.eql(u8, args[i], "--router-fast=2")) {
+            env.set(.MLX_SERVE_DSV41_ROUTER_FAST, "2");
+        } else if (std.mem.eql(u8, args[i], "--woa-fast")) {
+            env.set(.MLX_SERVE_DSV41_WOA_FAST, "1");
+        } else if (std.mem.eql(u8, args[i], "--woa-fast-mode") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSV41_WOA_FAST, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-grow-policy")) {
+            env.set(.MLX_SERVE_DSPARK_GROW_POLICY, "1");
+        } else if (std.mem.eql(u8, args[i], "--dspark-grow-policy-parts") and i + 1 < args.len) {
+            i += 1;
+            try validateDsparkGrowPolicy(args[i]);
+            if ((@import("engines/mlx/spec/dflash/policy.zig").parseGrowPolicyParts(args[i]) catch unreachable) == 0) {
+                env.unset(.MLX_SERVE_DSPARK_GROW_POLICY);
+            } else {
+                env.set(.MLX_SERVE_DSPARK_GROW_POLICY, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+            }
+        } else if (std.mem.eql(u8, args[i], "--dspark-bench-verify") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSPARK_BENCH, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-bench-rows") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSPARK_BENCH_ROWS, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
+        } else if (std.mem.eql(u8, args[i], "--dspark-bench-ctx") and i + 1 < args.len) {
+            i += 1;
+            env.set(.MLX_SERVE_DSPARK_BENCH_CTX, (std.heap.page_allocator.dupeSentinel(u8, args[i], 0) catch @panic("oom")).ptr);
         } else if (std.mem.eql(u8, args[i], "--dec-hyb-dedup")) {
             env.set(.MLX_SERVE_DSV41_DEC_HYB_DEDUP, "all");
         } else if (std.mem.eql(u8, args[i], "--dec-hyb-dedup-parts") and i + 1 < args.len) {
@@ -1275,6 +1361,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
     }
+    try validateVerifyExact(env.span(.MLX_SERVE_DSV41_VERIFY_EXACT) orelse "off");
+    log.info("DeepSeek-V4.1 verify-exact mask 0x{x}\n", .{@import("plugins/deepseek_v41/vexact.zig").mask()});
     if (!server_mod.mtpAllowedByDefault(mtp_forced, mlx.metalKernelsAvailable(), mlx.cudaAvailable())) enable_mtp = false;
 
     // One value for the three media seams (they run under gen.zig with no
@@ -2265,3 +2353,31 @@ fn parseSizeArg(s: []const u8) !u64 {
 // `isGgufModelPath`, `resolveGgufFile`) live with the implementations in
 // `src/host/registry/discovery.zig` (where they get picked up by `zig build test`);
 // main.zig itself is the executable root and is not in the test pool.
+
+fn validateVerifyExact(value: []const u8) !void {
+    _ = @import("plugins/deepseek_v41/vexact.zig").parse(value) catch |e| {
+        log.err("--verify-exact: invalid preset or part in '{s}'\n", .{value});
+        return e;
+    };
+}
+
+fn validateDecAttnOutFast(value: []const u8) !void {
+    _ = @import("plugins/deepseek_v41/decode/attn_proj.zig").parseAttnOutFast(value) catch |e| {
+        log.err("--dec-attn-out-fast-parts: invalid part in '{s}' (expected off|none|1|on|all|woa|wob)\n", .{value});
+        return e;
+    };
+}
+
+fn validateDecProjFast(value: []const u8) !void {
+    _ = @import("plugins/deepseek_v41/decode/attn_proj.zig").parseDecProjFast(value) catch |e| {
+        log.err("--dec-proj-fast-parts: invalid part in '{s}' (expected off|none|1|on|all|woa58|wqb|inproj)\n", .{value});
+        return e;
+    };
+}
+
+fn validateDsparkGrowPolicy(value: []const u8) !void {
+    _ = @import("engines/mlx/spec/dflash/policy.zig").parseGrowPolicyParts(value) catch |e| {
+        log.err("--dspark-grow-policy-parts: invalid part in '{s}' (expected off|none|1|on|all|grow|stagebw|policy)\n", .{value});
+        return e;
+    };
+}
