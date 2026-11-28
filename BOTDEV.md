@@ -2,9 +2,9 @@
 
 This repository ([botdevhq/mlx-serve](https://github.com/botdevhq/mlx-serve)) is bot.dev Labs' unified `26.11.4` fork of [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve) (`e80d4baa`). One binary runs three single-box Mac Studio M5 Ultra setups with bit-exact greedy verification (`0` diffs against plain serial decode):
 
-1. **DeepSeek-V4.1-Flash Lossless (512 GB M5 Ultra):** `136–167 tok/s` code/edit (`61` plain), `5,575 tok/s` cold prefill @ 32K (`5,510` @ 131K, `5,167` with 100% resident Engram cap), `8-stream 152 tok/s`.
+1. **DeepSeek-V4.1-Flash Lossless (512 GB M5 Ultra):** `136–167 tok/s` code/edit (`61` plain), `5,575 tok/s` cold prefill @ 32K (`5,510` @ 131K, `5,167` with 100% resident Engram cap), `8-stream 152 tok/s`. Optional public `--dspark-delta` draft adapter: [botdevhq/dspark-delta-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/dspark-delta-DeepSeek-V4.1-Flash).
 2. **DeepSeek-V4.1-Flash `twig` Hybrid (256 GB M5 Ultra):** `149–187 tok/s` code/edit (`70` plain), `3,923 tok/s` cold prefill @ 32K (`3,965` @ 128K), `0.50s` cached TTFT, `98.2%` top-1 / `0.007` KL. Weights: [botdevhq/twig-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash).
-3. **Full 744B GLM-5.3 4-bit (512 GB M5 Ultra):** `47–49 tok/s` (`52.6` int DFlash2, `256K` ctx), **`1,030 tok/s` cold prefill @ 8K** (`961` @ 32K via `ml-explore/mlx#4802` INT8 NAX QMM).
+3. **Full 744B GLM-5.3 4-bit (512 GB M5 Ultra):** `47–49 tok/s` solo (`52.6–57.9` code/DFlash2, `256K` ctx), **`42.3 tok/s` @ 2 concurrent / `52.5 tok/s` @ 4 concurrent** (`1.94×` plain, `0` greedy diffs, `0.13s` 4-chat cached TTFT), **`1,030 tok/s` cold prefill @ 8K** (`961` @ 32K via `ml-explore/mlx#4802` INT8 NAX QMM). 4-bit MTP head: [botdevhq/GLM-5.3-mtp-affine4](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4).
 
 ## Verified M5 Ultra Results (Unified 26.11.4 Build)
 
@@ -12,13 +12,13 @@ All greedy runs below verified `0` token diffs against plain serial decode.
 
 | Setup | Hardware | Decode (drafted / plain) | Cold prefill | Concurrency / quality notes |
 |---|---|---:|---:|---|
-| **DeepSeek-V4.1-Flash Lossless** | 512 GB M5 Ultra | `136–167` code/edit (`61` plain) | `5,575 tok/s` @ 32K (`5,510` @ 131K, `5,167` with 100% resident Engram cap) | `8-stream 152 tok/s`, bit-exact greedy (`0` diffs) |
+| **DeepSeek-V4.1-Flash Lossless** | 512 GB M5 Ultra | `136–167` code/edit (`61` plain) | `5,575 tok/s` @ 32K (`5,510` @ 131K, `5,167` with 100% resident Engram cap) | `8-stream 152 tok/s`, bit-exact greedy (`0` diffs), optional [DSpark delta](https://huggingface.co/botdevhq/dspark-delta-DeepSeek-V4.1-Flash) |
 | **DeepSeek-V4.1-Flash `twig` Hybrid** | 256 GB M5 Ultra | `149–187` code/edit (`70` plain) | `3,923 tok/s` @ 32K (`3,965` @ 128K) | `0.50s` cached TTFT, `98.2%` top-1 / `0.007` KL, [HF pack](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash) |
-| **Full 744B GLM-5.3 4-bit** | 512 GB M5 Ultra | `47–49` (`52.6` int DFlash2) | **`1,030 tok/s`** @ 8K (`961` @ 32K) | `256K` ctx, `ml-explore/mlx#4802` INT8 NAX QMM, auto-hybrid MTP + DFlash2 |
+| **Full 744B GLM-5.3 4-bit** | 512 GB M5 Ultra | `47–49` solo (`52.6–57.9` code/DFlash2; `27` plain) | **`1,030 tok/s`** @ 8K (`961` @ 32K) | **Multi-slot `N=2: 42.3 tok/s` / `N=4: 52.5 tok/s`** (`0` diffs, `0.13s` 4-chat cached TTFT, `408.1 GiB` peak wired), `256K` ctx, [Q4 MTP](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4) |
 
 ## What This Fork Adds on Top of Upstream `e80d4baa`
 
-- **Full 744B GLM-5.3 stack (`glm_moe_dsa` + `glm5_next` 64H DSA sparse NAX):** Exact `M=2..8` verify, Q4 DFlash2, Q4 MTP, zero-sync resident NAX prefill, auto-hybrid DFlash2 + MTP drafting, and isolated streaming runtime.
+- **Full 744B GLM-5.3 stack (`glm_moe_dsa` + `glm5_next` 64H DSA sparse NAX):** Exact `M=2..8` verify, Q4 DFlash2, Q4 MTP, zero-sync resident NAX prefill, auto-hybrid DFlash2 + MTP drafting, **multi-slot concurrent decode pool (`max_slots`, `kv_pool_gib`) with bit-exact batched forward, warm multi-chat prefix reuse (`>=64` tok strong hit), live join/leave & cancel handling, and automatic return to solo speculative decode**, plus isolated streaming runtime.
 - **Lossless DeepSeek-V4.1 prefill wins:** Audited lossless prompt-prefill pipeline from David Tai's PR #1256 (`ddalcu/mlx-serve`, `505081c6`), including wide reserve Metal buffers (`patches/mlx-metal-wide-reserve.patch`), staged NAX gathers, fused MXFP8 QMM, and flash prompt attention.
 - **DeepSeek-V4.1 `twig` hybrid and exact decode kernels:** Mixed hot MXFP4 + cold compressed banks (`twig-hybrid-pack`), zero-copy all-hot native overlay (`twig-hybrid-overlay`), `vexact` multi-row verify, `--dec-rows 8`, `--dec-attn-out-fast`, `--dec-proj-fast`, `--exact-batch` / `--exact-batch-max 2..16`, `--engram-mmap`, and `--dspark-delta` / `--dspark-grow` / `--dspark-grow-policy`.
 - **MLX Metal INT8 NAX affine QMM:** Applies upstream [ml-explore/mlx#4802](https://github.com/ml-explore/mlx/pull/4802) (`c9108083`) via `patches/mlx-int8-qmm-nax-4802.patch`.
@@ -79,15 +79,17 @@ Both `serve-twig.sh` profiles warm DSpark shapes at startup and serve OpenAI, An
 
 ### 3. Full 744B GLM-5.3 4-bit (512 GB Mac Studio)
 
-Build a snapshot-backed `mlx-stream` pack from a 4-bit GLM-5.3 MLX checkpoint (plus an optional 4-bit affine MTP layer from the release shards):
+Build a snapshot-backed `mlx-stream` pack from a 4-bit GLM-5.3 MLX checkpoint, and either download our pre-extracted 4-bit affine MTP layer ([botdevhq/GLM-5.3-mtp-affine4](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4)) or extract it yourself from the release shards:
 
 ```bash
 sudo sysctl iogpu.wired_limit_mb=458752
 python3 scripts/glm53_pack.py snapshot --src ./GLM-5.3-4bit --dst ./glm53-pack --bits 4
-python3 scripts/glm53_mtp_affine.py --src ./GLM-5.3-release --dst ./glm53-mtp
+hf download botdevhq/GLM-5.3-mtp-affine4 --local-dir ./glm53-mtp
+# Or extract from zai-org/GLM-5.3 release shards:
+# python3 scripts/glm53_mtp_affine.py --src ./GLM-5.3-release --dst ./glm53-mtp
 ```
 
-Place a `model-settings.json` file inside `./glm53-pack` (adjust `mtp_pack` and `dflash_pack` to your absolute paths, or omit either key to run without that drafter):
+Place a `model-settings.json` file inside `./glm53-pack` (adjust `mtp_pack` and `dflash_pack` to your absolute paths, or omit either key to run without that drafter). Setting `max_slots: 4` and `kv_pool_gib: 24` enables the multi-slot concurrent decode pool (solo traffic still uses full hybrid speculative decoding; 2–4 overlapping streams automatically run bit-exact batched decode, and up to 4 chats retain warm KV prefixes):
 
 ```json
 {
@@ -110,11 +112,13 @@ Place a `model-settings.json` file inside `./glm53-pack` (adjust `mtp_pack` and 
   "dflash_block_size": 8,
   "dflash_adaptive": true,
   "dflash_pld": false,
-  "hybrid_drafter": true
+  "hybrid_drafter": true,
+  "max_slots": 4,
+  "kv_pool_gib": 24
 }
 ```
 
-Launch with `MLX_ENABLE_INT8_QMM=1` so the `ml-explore/mlx#4802` INT8 NAX affine prefill path is active:
+Launch with `MLX_ENABLE_INT8_QMM=1` (for the `ml-explore/mlx#4802` INT8 NAX affine prefill path) and `--max-concurrent 4` to match `max_slots`:
 
 ```bash
 MLX_ENABLE_INT8_QMM=1 ./zig-out/bin/mlx-serve \
@@ -123,7 +127,7 @@ MLX_ENABLE_INT8_QMM=1 ./zig-out/bin/mlx-serve \
   --host 127.0.0.1 \
   --port 8080 \
   --ctx-size 262144 \
-  --max-concurrent 1
+  --max-concurrent 4
 ```
 
 ## Credits and Licensing
