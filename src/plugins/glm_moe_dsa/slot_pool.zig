@@ -22,6 +22,9 @@ pub const init_kv_slack: u32 = 1024;
 pub const kv_align: u32 = 1024;
 pub const kv_grow_step: u32 = 4096;
 pub const kv_grow_margin: u32 = 16;
+/// Minimum shared prefix length for a partial match to beat a free slot (avoids evicting a warm conversation
+/// over a tiny chat-template header overlap like `<|im_start|>user\n` when empty slots are available).
+pub const min_reuse_prefix: usize = 64;
 
 /// Initial chunked KV capacity for a slot needing `needed` positions (bounded by `max_pos`): avoids eagerly
 /// allocating `prompt + max_tokens` (e.g. 262K = 27 GiB) per slot while keeping warm turns resize-free.
@@ -70,8 +73,9 @@ pub const PickResult = struct {
 };
 
 /// Select the best pool index for a new request with `prompt_prefix` (`prompt[0..prompt.len -| 1]`):
-/// 1. Longest prefix match among parked (`!active` and `allocated`) entries when `matched > 0`.
-/// 2. Otherwise prefer a free (`!allocated`) entry so warm parked conversations stay resident.
+/// 1. Longest strong prefix match among parked (`!active` and `allocated`) entries: either `matched >= min_reuse_prefix`
+///    or a full match of the prompt prefix / parked history (`matched == prompt_prefix.len` or `matched == e.history.len`).
+/// 2. Otherwise prefer a free (`!allocated`) entry so warm parked conversations stay resident across unrelated chats.
 /// 3. Otherwise reuse the least-recently-used parked entry.
 /// Returns `null` when every entry is currently `active`.
 pub fn pickSlotIndex(entries: []const EntryMeta, prompt_prefix: []const u32) ?PickResult {
@@ -85,7 +89,8 @@ pub fn pickSlotIndex(entries: []const EntryMeta, prompt_prefix: []const u32) ?Pi
             continue;
         }
         const m = std.mem.indexOfDiff(u32, e.history, prompt_prefix) orelse @min(e.history.len, prompt_prefix.len);
-        if (m > 0) {
+        const is_strong = m >= min_reuse_prefix or (m > 0 and (m == prompt_prefix.len or m == e.history.len));
+        if (is_strong) {
             if (best_hit == null or m > best_hit.?.matched or (m == best_hit.?.matched and e.last_used > entries[best_hit.?.index].last_used)) {
                 best_hit = .{ .index = i, .matched = m };
             }
@@ -96,7 +101,10 @@ pub fn pickSlotIndex(entries: []const EntryMeta, prompt_prefix: []const u32) ?Pi
     }
     if (best_hit) |h| return h;
     if (first_free) |i| return .{ .index = i, .matched = 0 };
-    if (lru_parked) |i| return .{ .index = i, .matched = 0 };
+    if (lru_parked) |i| {
+        const m = std.mem.indexOfDiff(u32, entries[i].history, prompt_prefix) orelse @min(entries[i].history.len, prompt_prefix.len);
+        return .{ .index = i, .matched = m };
+    }
     return null;
 }
 
@@ -239,24 +247,29 @@ test "slot pool: kvCapFor and kvGrowCap round cleanly and cap at max_positions" 
     try testing.expectEqual(@as(u32, 6000), kvGrowCap(4096, 4090, 6000));
 }
 
-test "slot pool: pickSlotIndex prefers longest parked prefix, then free slot, then LRU parked; never touches active" {
+test "slot pool: pickSlotIndex prefers strong parked prefix, then free slot, then LRU parked; never touches active" {
     const p_a = [_]u32{ 1, 2, 3, 4, 5, 6 };
     const p_b = [_]u32{ 10, 20, 30, 40 };
     const p_c = [_]u32{ 1, 2, 3, 99 };
+    const p_c_follow = [_]u32{ 1, 2, 3, 99, 100, 101 };
     const p_new = [_]u32{ 77, 88, 99 };
 
-    // Slot 0 active (has p_a), slot 1 parked (has p_b), slot 2 parked (has p_a prefix of len 3), slot 3 free.
+    // Slot 0 active (has p_a), slot 1 parked (has p_b), slot 2 parked (has p_c), slot 3 free.
     const entries = [_]EntryMeta{
         .{ .active = true, .allocated = true, .last_used = 100, .history = &p_a },
         .{ .active = false, .allocated = true, .last_used = 50, .history = &p_b },
         .{ .active = false, .allocated = true, .last_used = 60, .history = &p_c },
         .{ .active = false, .allocated = false, .last_used = 0, .history = &.{} },
     };
-    // Prompt matching p_a hits parked slot 2 (prefix len 3), never active slot 0.
-    const hit_c = pickSlotIndex(&entries, &p_a).?;
+    // Short boilerplate overlap (3 tokens < min_reuse_prefix, neither full prompt nor full history) takes free slot 3!
+    const boil = pickSlotIndex(&entries, &p_a).?;
+    try testing.expectEqual(@as(usize, 3), boil.index);
+    try testing.expectEqual(@as(usize, 0), boil.matched);
+    // Real follow-up extending all of slot 2's history hits slot 2!
+    const hit_c = pickSlotIndex(&entries, &p_c_follow).?;
     try testing.expectEqual(@as(usize, 2), hit_c.index);
-    try testing.expectEqual(@as(usize, 3), hit_c.matched);
-    // Prompt matching p_b hits parked slot 1 (prefix len 4).
+    try testing.expectEqual(@as(usize, 4), hit_c.matched);
+    // Exact repeat of slot 1 hits slot 1!
     const hit_b = pickSlotIndex(&entries, &p_b).?;
     try testing.expectEqual(@as(usize, 1), hit_b.index);
     try testing.expectEqual(@as(usize, 4), hit_b.matched);
@@ -264,6 +277,19 @@ test "slot pool: pickSlotIndex prefers longest parked prefix, then free slot, th
     const miss_free = pickSlotIndex(&entries, &p_new).?;
     try testing.expectEqual(@as(usize, 3), miss_free.index);
     try testing.expectEqual(@as(usize, 0), miss_free.matched);
+
+    // Long partial prefix (>= min_reuse_prefix) beats a free slot!
+    var long_hist: [80]u32 = undefined;
+    var long_req: [80]u32 = undefined;
+    for (0..80) |k| {
+        long_hist[k] = @intCast(k + 1);
+        long_req[k] = if (k < 64) @intCast(k + 1) else @intCast(k + 500);
+    }
+    var with_long = entries;
+    with_long[1].history = &long_hist;
+    const hit_long = pickSlotIndex(&with_long, &long_req).?;
+    try testing.expectEqual(@as(usize, 1), hit_long.index);
+    try testing.expectEqual(@as(usize, 64), hit_long.matched);
 
     // When all slots are allocated and unrelated prompt arrives, pick LRU parked (slot 1, last_used=50).
     var full = entries;
