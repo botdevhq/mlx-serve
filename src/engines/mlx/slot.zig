@@ -416,6 +416,7 @@ pub const Slot = struct {
     pub fn deinit(self: *Slot) void {
         // A slot freed before its terminator (a cancel pulled into cleanup) still tells its stream it is done.
         if (self.sink != null) self.emitFinished(.cancelled, null);
+        if (self.ctx.plugin_slot != 0) @import("finish.zig").releasePluginSlot(self);
         if (self.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.markQsaPooledRopeStale();
         if (self.legacy_gen) |*gen| {
             gen.deinit(self.allocator);

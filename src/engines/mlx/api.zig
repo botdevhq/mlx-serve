@@ -197,7 +197,7 @@ fn facts(lm: *const LoadedModel, out: *host.Facts) void {
         // Transcription: Qwen3-ASR's tower, or a speech model's own (its card's ASR recipe, `handleTranscriptions`).
         .hears = if (lm.vision_encoder) |ve| ve.qwen_audio != null or (ve.supportsAudio() and (lm.config.?.speech() != null or lm.config.?.isNemoSpeech())) else false,
         .video = supportsVideo(lm),
-        .batches_decode = if (lm.config) |c| verdict.configBatchesDecode(c) else false,
+        .batches_decode = (if (lm.transformer) |t| (if (t.mlx_stream_ext) |m| @import("modules/stream.zig").batchesDecode(m) else false) else false) or (if (lm.config) |c| verdict.configBatchesDecode(c) else false),
         .hot_cache_bytes = hotCacheBytes(lm),
         .suppress_cjk = if (lm.transformer) |t| t.suppress_mask_cjk != null and !t.ownsModuleDecodeState() else false,
     };

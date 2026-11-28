@@ -136,6 +136,11 @@ pub const Config = struct {
     prefill_deq_mla: ?bool = null,
     /// Layer-major prompt call width in tokens (`prefill_call_rows`, `2048..16384`; null = `glm.prompt_call_rows` = 16384).
     prefill_call_rows: ?u32 = null,
+    /// Concurrent slot pool width for fully-resident packs (`max_slots`, `1..max_slots_limit`; null = 1, single-slot).
+    max_slots: ?u32 = null,
+    /// Total KV cache memory budget across all live + parked slots in multi-slot mode (`kv_pool_gib`, `1..max_kv_pool_gib`;
+    /// null = `default_kv_pool_bytes` = 24 GiB).
+    kv_pool_bytes: ?u64 = null,
     /// Set when `dflash_block_size` or `dflash_bits` is out of range (refused by name at load).
     dflash_invalid: bool = false,
 
@@ -160,6 +165,12 @@ pub const Config = struct {
 
     /// The widest `prompt_cache_gib` (`bill.prefill_cache_max_bytes`).
     pub const max_prompt_cache_gib: i64 = 16;
+    /// Maximum concurrent slots supported by multi-row row-exact kernels (`1..8`).
+    pub const max_slots_limit: u32 = 8;
+    /// Maximum multi-slot KV pool budget in GiB (`1..256`).
+    pub const max_kv_pool_gib: i64 = 256;
+    /// Default multi-slot KV pool budget (`24 GiB`, keeps peak wired under 444 GiB on a 512 GiB host).
+    pub const default_kv_pool_bytes: u64 = 24 << 30;
 
     pub const MtpAcceptance = enum { exact, typical, other };
 
@@ -197,6 +208,14 @@ pub const Config = struct {
         }
         if (obj.get("prefill_call_rows")) |v| if (v == .integer and v.integer >= 2048 and v.integer <= glm.prompt_call_rows) {
             c.prefill_call_rows = @intCast(v.integer);
+            any = true;
+        };
+        if (obj.get("max_slots")) |v| if (v == .integer and v.integer >= 1 and v.integer <= max_slots_limit) {
+            c.max_slots = @intCast(v.integer);
+            any = true;
+        };
+        if (obj.get("kv_pool_gib")) |v| if (v == .integer and v.integer >= 1 and v.integer <= max_kv_pool_gib) {
+            c.kv_pool_bytes = @as(u64, @intCast(v.integer)) << 30;
             any = true;
         };
         if (obj.get("decode_commit_stride")) |v| if (v == .integer and v.integer >= 1 and v.integer <= 78) {
@@ -447,6 +466,14 @@ pub const Config = struct {
         return c.prefill_deq_mla orelse true;
     }
 
+    pub fn maxSlots(c: *const Config) u32 {
+        return c.max_slots orelse 1;
+    }
+
+    pub fn kvPoolBytes(c: *const Config) u64 {
+        return c.kv_pool_bytes orelse default_kv_pool_bytes;
+    }
+
     pub fn checkDflash(c: *const Config) error{DflashSettingsInvalid}!void {
         if (c.dflash_invalid) {
             log.warn("glm_moe_dsa: load refused: invalid dflash_block_size (want 2..8) or dflash_bits (want 0, 4, or 8) (DflashSettingsInvalid)\n", .{});
@@ -632,4 +659,14 @@ test "glm settings: dual dflash_pack + mtp_depth and prefill tuning keys parse c
     try testing.expectEqual(@as(?u32, 8192), c.prefill_call_rows);
     try testing.expectEqual(@as(?u32, null), (try settingsOf("{\"prefill_call_rows\": 512}")).prefill_call_rows);
     try testing.expectEqual(@as(?u32, null), (try settingsOf("{\"prefill_call_rows\": 32768}")).prefill_call_rows);
+    // Multi-slot pool keys: default 1 slot / 24 GiB, clamped cleanly to valid ranges.
+    try testing.expectEqual(@as(u32, 1), (Config{}).maxSlots());
+    try testing.expectEqual(@as(u64, 24 << 30), (Config{}).kvPoolBytes());
+    const ms = try settingsOf("{\"max_slots\": 4, \"kv_pool_gib\": 32}");
+    try testing.expectEqual(@as(u32, 4), ms.maxSlots());
+    try testing.expectEqual(@as(u64, 32 << 30), ms.kvPoolBytes());
+    try testing.expectEqual(@as(u32, 1), (try settingsOf("{\"max_slots\": 0}")).maxSlots());
+    try testing.expectEqual(@as(u32, 1), (try settingsOf("{\"max_slots\": 9}")).maxSlots());
+    try testing.expectEqual(@as(u64, 24 << 30), (try settingsOf("{\"kv_pool_gib\": 0}")).kvPoolBytes());
+    try testing.expectEqual(@as(u64, 24 << 30), (try settingsOf("{\"kv_pool_gib\": 257}")).kvPoolBytes());
 }

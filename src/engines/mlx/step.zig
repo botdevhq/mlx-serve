@@ -347,6 +347,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // the stream, not the slot; a client's cancel reached the stream first. Sent past `queue_mu` (the stream locks).
     var cancelled: [64]*Slot = undefined;
     var n_cancelled: usize = 0;
+    var errored_release: [64]*Slot = undefined;
+    var n_errored_release: usize = 0;
     const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
     {
         sch.queue_mu.lockUncancelable(sch.io);
@@ -368,6 +370,9 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
                     }
                     cancelled[n_cancelled] = s;
                     n_cancelled += 1;
+                } else if (s.error_code != null and n_errored_release < errored_release.len) {
+                    errored_release[n_errored_release] = s;
+                    n_errored_release += 1;
                 }
                 _ = sch.decoding.orderedRemove(i);
             } else i += 1;
@@ -377,6 +382,9 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     for (cancelled[0..n_cancelled]) |s| {
         @import("finish.zig").releasePluginSlot(s);
         s.markFinished("cancelled");
+    }
+    for (errored_release[0..n_errored_release]) |s| {
+        @import("finish.zig").releasePluginSlot(s);
     }
     if (n_cancelled > 0) @import("cache/budget.zig").publishHotCacheResidency(sch);
     return if (ran) .ran else .idle;

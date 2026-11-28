@@ -40,6 +40,7 @@ const settings = @import("settings.zig");
 const bill_mod = @import("bill.zig");
 const split_mod = @import("split.zig");
 const graph = @import("graph.zig");
+const cache_mod = @import("cache.zig");
 const topk_mod = @import("topk.zig");
 const router_mod = @import("router.zig");
 const rowexact = @import("rowexact.zig");
@@ -51,6 +52,8 @@ const experts_mod = @import("experts.zig");
 const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
 const hybrid_draft = @import("hybrid_draft.zig");
+const slot_pool = @import("slot_pool.zig");
+const acceptance_ext = @import("rt/streamed/sdk_ext/acceptance.zig");
 const exl3_bank = @import("exl3_bank.zig");
 const exl3_quant = @import("exl3_quant.zig");
 const glm53_quant = @import("glm53_exl3/quant.zig");
@@ -118,6 +121,83 @@ pub const Served = union(enum) {
         return switch (self.*) {
             inline else => |m| m.max_context,
         };
+    }
+
+    pub fn maxSlots(self: *const Served) u32 {
+        return switch (self.*) {
+            inline else => |m| m.maxSlots(),
+        };
+    }
+
+    pub fn batchesDecode(self: *const Served) bool {
+        return switch (self.*) {
+            inline else => |m| m.batchesDecode(),
+        };
+    }
+
+    pub fn canAdmit(self: *const Served, prompt_tokens: usize) bool {
+        return switch (self.*) {
+            inline else => |m| m.canAdmit(prompt_tokens),
+        };
+    }
+
+    pub const AcquireResult = struct { slot_id: u32, matched: u64 };
+
+    pub fn acquireSlot(self: *Served, prompt: []const u32, max_tokens: u32) !AcquireResult {
+        return switch (self.*) {
+            inline else => |m| blk: {
+                const r = try m.acquireSlot(prompt, max_tokens);
+                break :blk .{ .slot_id = r.slot_id, .matched = r.matched };
+            },
+        };
+    }
+
+    pub fn armSlot(self: *Served, slot_id: u32, req: sdk.ArmRequest) !void {
+        switch (self.*) {
+            inline else => |m| try m.armSlot(slot_id, req),
+        }
+    }
+
+    pub fn prefillSlot(self: *Served, slot_id: u32, start: u64, ids: []const u32, lane: []const u8) !mlx.mlx_array {
+        return switch (self.*) {
+            inline else => |m| m.prefillSlot(slot_id, start, ids, lane),
+        };
+    }
+
+    pub fn handoverSlot(self: *Served, slot_id: u32, h: sdk.DecodeHandover) !void {
+        switch (self.*) {
+            inline else => |m| try m.handoverSlot(slot_id, h),
+        }
+    }
+
+    pub fn stepSlot(self: *Served, slot_id: u32, ids: []const u32) !mlx.mlx_array {
+        return switch (self.*) {
+            inline else => |m| m.stepSlot(slot_id, ids),
+        };
+    }
+
+    pub fn stepBatchSlots(self: *Served, slot_ids: []const u32, ids: []const u32, out_logits: []mlx.mlx_array) !void {
+        switch (self.*) {
+            inline else => |m| try m.stepBatchSlots(slot_ids, ids, out_logits),
+        }
+    }
+
+    pub fn roundSlot(self: *Served, slot_id: u32, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams) !sdk.DraftRound {
+        return switch (self.*) {
+            inline else => |m| m.roundSlot(slot_id, a, t1, accepted_cap, sampling),
+        };
+    }
+
+    pub fn positionSlot(self: *const Served, slot_id: u32) u64 {
+        return switch (self.*) {
+            inline else => |m| m.positionSlot(slot_id),
+        };
+    }
+
+    pub fn releaseSlot(self: *Served, slot_id: u32) void {
+        switch (self.*) {
+            inline else => |m| m.releaseSlot(slot_id),
+        }
     }
 
     pub fn deinit(self: *Served) void {
@@ -263,6 +343,14 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
         /// writes to it (every stream layer's `n_experts`).
         tally_path: ?[]u8 = null,
         tally_rates: []f32 = &.{},
+        /// Multi-slot KV/prefix cache pool (enabled only when `max_slots > 1` on a fully-resident pack).
+        multi_slot: bool = false,
+        max_slots: u32 = 1,
+        kv_pool_bytes: u64 = settings.Config.default_kv_pool_bytes,
+        pool: [slot_pool.max_slots]slot_pool.SlotState = @splat(.{}),
+        bound_idx: ?usize = null,
+        next_slot_id: u32 = 1,
+        slot_tick: u64 = 0,
 
         const DecodeMark = struct { s0: Stats, mem0: Mem, by0: Bk.Stream.ByRank, steps: u64 = 0, tokens: u64 = 0, wall_ns: u64 = 0 };
         const census_warm = 8;
@@ -468,18 +556,18 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             // The fused router where the model turns it on (`fused_router`) at a shape the registry serves.
             const router_route = gpu and cfg.fusedRouter() and model.norm_topk_prob and trunk.registersRouter(model.n_experts_per_tok, model.hidden_size, model.n_routed_experts);
             if (cfg.fusedRouter() and !router_route) log.info("glm_moe_dsa: fused_router set but not served here (GPU {s}, top-{d} of {d} at hidden {d}): the op chain routes\n", .{ if (gpu) "yes" else "no", model.n_experts_per_tok, model.n_routed_experts, model.hidden_size });
-            // The row-exact verify's projection at the lane's widest verify (2..6 MTP, 2..8 DFlash2) where the registry
-            // serves it; without it every verify projection goes row by row.
-            const max_vrows: u32 = bill_mod.verifyRows(cfg);
-            const has_draft = cfg.mtpDepth() > 0 or cfg.dflashActive();
-            const verify_route = gpu and has_draft and trunk.registersVerify(max_vrows);
+            // The row-exact verify's projection at the widest active batch/verify width (`2..8`) where the registry
+            // serves it; without it every multi-row projection goes row by row.
+            const max_vrows: u32 = @max(bill_mod.verifyRows(cfg), cfg.maxSlots());
+            const has_multi = cfg.mtpDepth() > 0 or cfg.dflashActive() or cfg.maxSlots() > 1;
+            const verify_route = gpu and has_multi and trunk.registersVerify(max_vrows);
             // 3D batched multi-head `vqmv3d` for embed_q / unembed_out (1..8 rows, bit-exact to MLX 1-row quantizedMatmul).
             const vqmv3d_route = gpu and cfg.fusedDecode() and trunk.registersVerify3d(max_vrows);
             // Zero-copy Metal 4 NAX sparse MLA decode (`fused_attn` scalar opt-in; `exact_attn_nax` bit-exact NAX default).
             const fused_attn_route = gpu and dsa and cfg.fusedAttn() and trunk.registersAttn(model.n_heads, model.kv_lora_rank, model.qk_rope_head_dim);
             const exact_attn_nax_route = gpu and dsa and cfg.fusedDecode() and !fused_attn_route and trunk.registersAttn(model.n_heads, model.kv_lora_rank, model.qk_rope_head_dim) and model.index_topk == 2048;
             // Multi-row deduplicated resident fused MoE (`moe_plan` + `dec_gate_mr` + `dec_up_act_mr` + `dec_down_mr` + `dec_comb`) & MTP routed-only fused MoE.
-            const fused_mr_route = fused_route and (has_draft or cfg.expertMajor());
+            const fused_mr_route = fused_route and (has_multi or cfg.expertMajor());
             const mtp_fused_route = fused_route and cfg.mtpDepth() > 0 and mtp_kind == .affine;
             // Zero-sync GPU-resident prompt MoE (`moe_prep` + `gather_qmm_nax` + `prefill_combine`).
             const resident_prefill_route = gpu and cfg.residentPrefill() and fusedBank(self.math) and trunk.registersFused(model.n_experts_per_tok, model.hidden_size, model.moe_intermediate_size);
@@ -658,6 +746,10 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                     if (cfg.dflashPld()) "on" else "off",
                 });
             }
+            if (self.mtp == null and self.dflash == null and cfg.maxSlots() > 1) {
+                self.row_exact = .{ .bound = if (verify_route or vqmv3d_route) &self.trunk_set.?.bound else null };
+                self.routes.row_exact = &self.row_exact;
+            }
             self.file_backed_start = file_backed_start;
             if (env.named(wave_probe_env) != null) {
                 self.probe = try gpa.create(graph.WaveProbe);
@@ -676,6 +768,30 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                     if (comptime host_caps.gather_nax) @import("mlx_host").gather_qmm_nax.warmupAffine4(self.g.s);
                 }
                 log.info("glm_moe_dsa: resident prompt MoE mapped on {d} of {d} routed layers (nax_moe={s})\n", .{ self.ex.residentLayers(), self.ex.banks.len, if (cfg.prefillNaxMoe()) "on" else "off" });
+            }
+            if (cfg.maxSlots() > 1) {
+                const all_res_units = self.prompt_units == max_units and self.decode_units == max_units;
+                if (all_res_units) {
+                    self.multi_slot = true;
+                    self.max_slots = cfg.maxSlots();
+                    self.kv_pool_bytes = cfg.kvPoolBytes();
+                    // Keep lightweight 0-cap sentinel caches on `self` when unbound; live/parked KV lives in `self.pool`.
+                    self.cache.deinit(&self.g);
+                    self.cache = try graph.Cache.init(gpa, self.model, 0);
+                    if (self.mtp) |ln| {
+                        ln.cache.deinit(&self.g);
+                        ln.cache = try graph.Cache.init(gpa, &ln.cfg1, 0);
+                    }
+                    var prev_lim: usize = 0;
+                    _ = mlx.mlx_set_cache_limit(&prev_lim, self.cacheLimit(.decode));
+                    log.info("glm_moe_dsa: multi-slot pool active (max_slots={d}, kv_pool={d:.1} GiB, resident_fused={d}/{d}, batched_decode=on, solo_spec=on)\n", .{
+                        self.max_slots, @as(f64, @floatFromInt(self.kv_pool_bytes)) / @as(f64, @floatFromInt(@as(u64, 1) << 30)), self.ex.residentLayers(), self.ex.banks.len,
+                    });
+                } else {
+                    log.info("glm_moe_dsa: max_slots={d} requested but pack is not fully resident (units {d}/{d} of {d}): staying single-slot\n", .{
+                        cfg.maxSlots(), self.prompt_units, self.decode_units, max_units,
+                    });
+                }
             }
             self.phaseRecord("module constructed", self.billed.terms(.construction, self.prompt_units, self.prompt_units), null);
             return self;
@@ -832,6 +948,10 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
 
         pub fn deinit(self: *Self) void {
             _ = mlx.mlx_synchronize(self.g.s);
+            if (self.multi_slot) {
+                self.unbindCurrent();
+                for (self.pool[0..self.max_slots]) |*s| s.evict(self.gpa, &self.g);
+            }
             self.closeTally();
             self.hybrid.deinit(&self.g);
             if (self.dflash) |df| df.deinit(&self.g);
@@ -862,6 +982,446 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
 
         pub fn position(self: *const Self) u64 {
             return self.cache.len;
+        }
+
+        pub fn maxSlots(self: *const Self) u32 {
+            return if (self.multi_slot) self.max_slots else 1;
+        }
+
+        pub fn batchesDecode(self: *const Self) bool {
+            return self.multi_slot;
+        }
+
+        fn dfMaxKvBytes(self: *const Self) u64 {
+            const df = self.dflash orelse return 0;
+            const page = std.heap.pageSize();
+            const one = cache_mod.bufferBytes(@as(u64, df.cfg.n_kv_heads) * df.cfg.maxCtx() * df.cfg.head_dim * 2, page);
+            return @as(u64, df.cfg.n_layers) * 2 * one;
+        }
+
+        fn slotKvBytes(self: *const Self, idx: usize) u64 {
+            if (self.bound_idx != null and self.bound_idx.? == idx) return self.kvAllocated();
+            const df_cfg = if (self.dflash) |df| &df.cfg else null;
+            return self.pool[idx].allocatedBytes(std.heap.pageSize(), df_cfg);
+        }
+
+        fn totalKvBytes(self: *const Self) u64 {
+            var sum: u64 = 0;
+            for (0..self.max_slots) |i| sum += self.slotKvBytes(i);
+            return sum;
+        }
+
+        pub fn canAdmit(self: *const Self, prompt_tokens: usize) bool {
+            if (!self.multi_slot) return true;
+            var active_n: u32 = 0;
+            var active_bytes: u64 = 0;
+            for (0..self.max_slots) |i| {
+                if (!self.pool[i].active) continue;
+                active_n += 1;
+                active_bytes += self.slotKvBytes(i);
+            }
+            if (active_n >= self.max_slots) return false;
+            // Never deadlock when no slot is active (the single-request path must always proceed).
+            if (active_n == 0) return true;
+            const cap = slot_pool.kvCapFor(prompt_tokens, self.max_positions);
+            const est = slot_pool.estimateSlotKvBytes(self.model, cap, self.inputs.index_f32, self.mtp != null, self.dflash != null, self.dfMaxKvBytes());
+            return active_bytes + est <= self.kv_pool_bytes;
+        }
+
+        fn nextTick(self: *Self) u64 {
+            self.slot_tick += 1;
+            return self.slot_tick;
+        }
+
+        fn nextSlotId(self: *Self) u32 {
+            const id = self.next_slot_id;
+            self.next_slot_id +%= 1;
+            if (self.next_slot_id == 0) self.next_slot_id = 1;
+            return id;
+        }
+
+        fn findSlotIdx(self: *const Self, slot_id: u32) !usize {
+            for (0..self.max_slots) |i| {
+                if (self.pool[i].active and self.pool[i].slot_id == slot_id) return i;
+            }
+            return error.InvalidSlotId;
+        }
+
+        fn swapSlotFields(self: *Self, s: *slot_pool.SlotState) void {
+            std.mem.swap(graph.Cache, &self.cache, &s.cache);
+            std.mem.swap(std.ArrayList(u32), &self.history, &s.history);
+            std.mem.swap(bool, &self.decoding, &s.decoding);
+            std.mem.swap(u64, &self.decode_positions, &s.decode_positions);
+            std.mem.swap(hybrid_draft.State, &self.hybrid, &s.hybrid);
+            std.mem.swap(?acceptance_ext.Params, &self.sampler.pending, &s.sampler_pending);
+            std.mem.swap(?acceptance_ext.Params, &self.sampler.active, &s.sampler_active);
+            if (self.mtp) |ln| {
+                if (s.mtp_cache) |*mc| std.mem.swap(graph.Cache, &ln.cache, mc);
+                std.mem.swap(?G.T, &ln.pending, &s.mtp_pending);
+                std.mem.swap(u32, &ln.n_pending, &s.mtp_n_pending);
+                std.mem.swap(bool, &ln.untracked_logged, &s.mtp_untracked_logged);
+                std.mem.swap(mtp_mod.Counts, &ln.counts, &s.mtp_counts);
+            }
+            if (self.dflash) |df| {
+                std.mem.swap([dflash2_mod.max_layers]?G.T, &df.ctx_k, &s.df_ctx_k);
+                std.mem.swap([dflash2_mod.max_layers]?G.T, &df.ctx_v, &s.df_ctx_v);
+                std.mem.swap(u64, &df.base_pos, &s.df_base_pos);
+                std.mem.swap(u32, &df.kv_len, &s.df_kv_len);
+                std.mem.swap(mtp_mod.Counts, &df.counts, &s.df_counts);
+                const shared_calib = df.policy.calib;
+                std.mem.swap(dflash2_mod.Policy, &df.policy, &s.df_policy);
+                df.policy.calib = shared_calib;
+            }
+        }
+
+        fn unbindCurrent(self: *Self) void {
+            const idx = self.bound_idx orelse return;
+            self.swapSlotFields(&self.pool[idx]);
+            self.bound_idx = null;
+        }
+
+        fn bindSlot(self: *Self, idx: usize) void {
+            if (self.bound_idx != null and self.bound_idx.? == idx) return;
+            self.unbindCurrent();
+            self.swapSlotFields(&self.pool[idx]);
+            self.bound_idx = idx;
+        }
+
+        fn buildPoolMetas(self: *const Self, out: *[slot_pool.max_slots]slot_pool.EntryMeta) []const slot_pool.EntryMeta {
+            for (0..self.max_slots) |i| {
+                const is_bound = self.bound_idx != null and self.bound_idx.? == i;
+                out[i] = .{
+                    .active = self.pool[i].active,
+                    .allocated = self.pool[i].allocated,
+                    .last_used = self.pool[i].last_used,
+                    .keep_f32 = if (is_bound) self.cache.keep_f32 else if (self.pool[i].allocated) self.pool[i].cache.keep_f32 else false,
+                    .kv_bytes = self.slotKvBytes(i),
+                    .history = if (is_bound) self.history.items else self.pool[i].history.items,
+                };
+            }
+            return out[0..self.max_slots];
+        }
+
+        /// Reclaim memory from parked slots (`!active`, excluding `skip_idx`) until `totalKvBytes() + need_extra <= kv_pool_bytes`
+        /// or no parked slots remain. Drops f32 indexer keys first, then evicts LRU parked slots.
+        fn trimPoolFor(self: *Self, need_extra: u64, skip_idx: ?usize) void {
+            if (!self.multi_slot) return;
+            var trimmed = false;
+            while (self.totalKvBytes() + need_extra > self.kv_pool_bytes) {
+                var metas: [slot_pool.max_slots]slot_pool.EntryMeta = undefined;
+                const slice = self.buildPoolMetas(&metas);
+                const action = slot_pool.pickTrimAction(slice, skip_idx) orelse break;
+                switch (action) {
+                    .drop_f32 => |i| {
+                        std.debug.assert(self.bound_idx == null or self.bound_idx.? != i);
+                        self.pool[i].cache.dropF32(&self.g);
+                        trimmed = true;
+                    },
+                    .evict_slot => |i| {
+                        std.debug.assert(self.bound_idx == null or self.bound_idx.? != i);
+                        self.pool[i].evict(self.gpa, &self.g);
+                        trimmed = true;
+                    },
+                }
+            }
+            if (trimmed) self.g.clearCache();
+        }
+
+        /// Ensure the currently bound slot's KV lanes have capacity for `needed` positions (plus decode margin),
+        /// growing in `kv_grow_step` chunks and trimming parked slots first if needed.
+        fn ensureBoundKvCap(self: *Self, needed: u64) !void {
+            if (!self.multi_slot) return;
+            const cur_cap = self.cache.cap;
+            const next_cap = slot_pool.kvGrowCap(cur_cap, needed, self.max_positions);
+            if (next_cap <= cur_cap) return;
+            const had_f32 = self.cache.keep_f32;
+            const cur_est = self.kvAllocated();
+            const new_est = slot_pool.estimateSlotKvBytes(self.model, next_cap, false, self.mtp != null, self.dflash != null, self.dfMaxKvBytes());
+            self.trimPoolFor(new_est -| cur_est, self.bound_idx);
+            try self.resizeKv(next_cap);
+            if (had_f32 and self.inputs.index_f32) {
+                const f32_b = cache_mod.f32IndexBytesAt(self.model, next_cap, std.heap.pageSize());
+                self.trimPoolFor(f32_b, self.bound_idx);
+                if (self.totalKvBytes() + f32_b <= self.kv_pool_bytes) {
+                    try self.cache.keepF32(&self.g);
+                }
+            }
+            self.decode_positions = self.cache.cap;
+            self.g.clearCache();
+        }
+
+        pub const AcquireResult = struct { slot_id: u32, matched: u64 };
+
+        pub fn acquireSlot(self: *Self, prompt: []const u32, max_tokens: u32) !AcquireResult {
+            _ = max_tokens;
+            const prefix = prompt[0..prompt.len -| 1];
+            if (!self.multi_slot) {
+                self.sampler.pending = null;
+                const matched = self.restorePrefix(prefix);
+                return .{ .slot_id = 1, .matched = matched };
+            }
+            self.unbindCurrent();
+            var metas: [slot_pool.max_slots]slot_pool.EntryMeta = undefined;
+            const slice = self.buildPoolMetas(&metas);
+            const pick = slot_pool.pickSlotIndex(slice, prefix) orelse return error.NoFreeSlot;
+            const idx = pick.index;
+            const target_cap = slot_pool.kvCapFor(prompt.len, self.max_positions);
+            const target_est = slot_pool.estimateSlotKvBytes(self.model, target_cap, false, self.mtp != null, self.dflash != null, self.dfMaxKvBytes());
+            if (!self.pool[idx].allocated) {
+                self.trimPoolFor(target_est, idx);
+                self.pool[idx] = try slot_pool.SlotState.initAllocated(
+                    self.gpa,
+                    &self.g,
+                    self.model,
+                    target_cap,
+                    self.mtp != null,
+                    if (self.dflash) |df| df.bits else 4,
+                );
+            } else {
+                const cur_b = self.slotKvBytes(idx);
+                if (target_est > cur_b) self.trimPoolFor(target_est - cur_b, idx);
+            }
+            const slot_id = self.nextSlotId();
+            self.pool[idx].slot_id = slot_id;
+            self.pool[idx].active = true;
+            self.pool[idx].decoding = false;
+            self.pool[idx].last_used = self.nextTick();
+            self.pool[idx].sampler_pending = null;
+            self.pool[idx].sampler_active = null;
+            self.bindSlot(idx);
+            const matched = self.restorePrefix(prefix);
+            if (self.cache.cap < target_cap or (matched == 0 and self.cache.cap > target_cap * 2)) {
+                try self.resizeKv(target_cap);
+                self.g.clearCache();
+            }
+            return .{ .slot_id = slot_id, .matched = matched };
+        }
+
+        pub fn armSlot(self: *Self, slot_id: u32, req: sdk.ArmRequest) !void {
+            if (self.multi_slot) {
+                self.bindSlot(try self.findSlotIdx(slot_id));
+            }
+            self.sampler.arm(req);
+        }
+
+        pub fn prefillSlot(self: *Self, slot_id: u32, start: u64, ids: []const u32, lane: []const u8) !mlx.mlx_array {
+            if (self.multi_slot) {
+                const idx = try self.findSlotIdx(slot_id);
+                self.bindSlot(idx);
+                self.pool[idx].last_used = self.nextTick();
+            }
+            self.sampler.begin(lane);
+            return self.sampler.chosen(try self.prefillAt(start, ids), self.position());
+        }
+
+        pub fn handoverSlot(self: *Self, slot_id: u32, h: sdk.DecodeHandover) !void {
+            if (!self.multi_slot) {
+                try self.decodeHandover(h);
+                return;
+            }
+            const idx = try self.findSlotIdx(slot_id);
+            self.bindSlot(idx);
+            self.pool[idx].last_used = self.nextTick();
+            if (self.decoding) return;
+            try self.ensureBoundKvCap(@as(u64, self.cache.len) + slot_pool.kv_grow_margin);
+            if (self.inputs.index_f32) {
+                const f32_b = cache_mod.f32IndexBytesAt(self.model, self.cache.cap, std.heap.pageSize());
+                self.trimPoolFor(f32_b, self.bound_idx);
+                if (self.totalKvBytes() + f32_b <= self.kv_pool_bytes) {
+                    try self.cache.keepF32(&self.g);
+                }
+            }
+            self.decode_positions = self.cache.cap;
+            self.decoding = true;
+            if (self.mtp) |ln| ln.counts = .{};
+            if (self.dflash) |df| {
+                df.counts = .{};
+                df.policy.beginRequest(self.cache.len);
+            }
+            if (self.hybridActive()) self.hybrid.beginRequest(&self.g, self.cache.len);
+        }
+
+        pub fn stepSlot(self: *Self, slot_id: u32, ids: []const u32) !mlx.mlx_array {
+            if (self.multi_slot) {
+                const idx = try self.findSlotIdx(slot_id);
+                self.bindSlot(idx);
+                self.pool[idx].last_used = self.nextTick();
+                try self.ensureBoundKvCap(@as(u64, self.cache.len) + ids.len);
+            }
+            return self.sampler.chosen(try self.extend(ids), self.position());
+        }
+
+        pub fn stepBatchSlots(self: *Self, slot_ids: []const u32, ids: []const u32, out_logits: []mlx.mlx_array) !void {
+            std.debug.assert(self.multi_slot);
+            const n = slot_ids.len;
+            std.debug.assert(n >= 2 and n <= slot_pool.max_slots and ids.len == n and out_logits.len == n);
+            self.unbindCurrent();
+
+            var idxs: [slot_pool.max_slots]usize = undefined;
+            for (slot_ids, 0..) |sid, i| {
+                const idx = try self.findSlotIdx(sid);
+                for (idxs[0..i]) |prev| if (prev == idx) return error.DuplicateSlotId;
+                idxs[i] = idx;
+            }
+            for (idxs[0..n]) |idx| {
+                const need = @as(u64, self.pool[idx].cache.len) + 1;
+                if (slot_pool.kvGrowCap(self.pool[idx].cache.cap, need, self.max_positions) > self.pool[idx].cache.cap) {
+                    self.bindSlot(idx);
+                    try self.ensureBoundKvCap(need);
+                    self.unbindCurrent();
+                }
+                if (self.pool[idx].cache.len >= self.pool[idx].cache.cap) return error.ContextOverBill;
+            }
+
+            var caches: [slot_pool.max_slots]*graph.Cache = undefined;
+            var starts: [slot_pool.max_slots]u32 = undefined;
+            for (idxs[0..n], 0..) |idx, i| {
+                caches[i] = &self.pool[idx].cache;
+                starts[i] = self.pool[idx].cache.len;
+                self.pool[idx].last_used = self.nextTick();
+            }
+
+            const out = try graph.forwardBatchedSlots(
+                &self.g,
+                self.gpa,
+                self.model,
+                &self.w,
+                ids,
+                caches[0..n],
+                starts[0..n],
+                &self.ex,
+                self.routes,
+                .{
+                    .hidden = self.mtp != null,
+                    .capture_layers = if (self.dflash) |df| df.taps() else &.{},
+                },
+            );
+            defer self.g.release(out.logits);
+            defer if (out.hidden) |xh| self.g.release(xh);
+            defer for (out.captures[0..out.n_captures]) |co| if (co) |arr| self.g.release(arr);
+
+            var evals: [graph.max_captures + 2]mlx.mlx_array = undefined;
+            var ne: usize = 0;
+            evals[ne] = out.logits;
+            ne += 1;
+            if (out.hidden) |xh| {
+                evals[ne] = xh;
+                ne += 1;
+            }
+            for (out.captures[0..out.n_captures]) |co| {
+                evals[ne] = co.?;
+                ne += 1;
+            }
+            try self.g.evalAll(evals[0..ne]);
+            try self.ex.flush();
+
+            var filled: usize = 0;
+            errdefer for (out_logits[0..filled]) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+
+            const m0 = self.g.mark();
+            defer self.g.resetTo(m0);
+            for (idxs[0..n], 0..) |idx, i| {
+                const r: c_int = @intCast(i);
+                try self.pool[idx].history.append(self.gpa, ids[i]);
+                if (out.hidden) |xh| {
+                    const h_row = try graph.rowSlice(&self.g, xh, r, r + 1);
+                    self.pool[idx].hybrid.pending_hidden.stash(&self.g, h_row, starts[i], 1);
+                }
+                if (out.n_captures > 0) {
+                    var row_caps: [graph.max_captures]G.T = undefined;
+                    for (out.captures[0..out.n_captures], 0..) |co, ci| {
+                        row_caps[ci] = try graph.rowSlice(&self.g, co.?, r, r + 1);
+                    }
+                    self.pool[idx].hybrid.pending_caps.stash(&self.g, row_caps[0..out.n_captures], starts[i], 1);
+                }
+                const row_lg = self.g.keep(try graph.rowSlice(&self.g, out.logits, r, r + 1));
+                out_logits[i] = try self.sampler.chosenFor(self.pool[idx].sampler_active, row_lg, self.pool[idx].cache.len);
+                filled += 1;
+            }
+            try self.g.evalAll(out_logits[0..n]);
+
+            // Flush any slot whose lazy drafter stash reached capacity so long batched runs stay bounded and resumable.
+            for (idxs[0..n]) |idx| {
+                const flush_h = self.mtp != null and self.pool[idx].hybrid.pending_hidden.shouldFlush();
+                const flush_c = self.dflash != null and self.pool[idx].hybrid.pending_caps.shouldFlush();
+                if (!flush_h and !flush_c) continue;
+                self.bindSlot(idx);
+                defer self.unbindCurrent();
+                if (flush_h) try self.hybrid.pending_hidden.flush(&self.g, self.mtp.?, &self.w, self.history.items, true);
+                if (flush_c) try self.hybrid.pending_caps.flush(&self.g, self.dflash.?, false);
+            }
+        }
+
+        pub fn roundSlot(self: *Self, slot_id: u32, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams) !sdk.DraftRound {
+            if (self.multi_slot) {
+                const idx = try self.findSlotIdx(slot_id);
+                self.bindSlot(idx);
+                self.pool[idx].last_used = self.nextTick();
+                try self.ensureBoundKvCap(@as(u64, self.cache.len) + self.draftDepth() + 2);
+            }
+            return if (self.hybridActive())
+                self.hybridRound(a, t1, accepted_cap, sampling)
+            else if (self.dflash != null)
+                self.dflashRound(a, t1, accepted_cap, sampling)
+            else
+                self.mtpRound(a, t1, accepted_cap, sampling);
+        }
+
+        pub fn positionSlot(self: *const Self, slot_id: u32) u64 {
+            if (!self.multi_slot) return self.position();
+            for (0..self.max_slots) |i| {
+                if (self.pool[i].active and self.pool[i].slot_id == slot_id) {
+                    return if (self.bound_idx != null and self.bound_idx.? == i) self.cache.len else self.pool[i].cache.len;
+                }
+            }
+            return 0;
+        }
+
+        pub fn releaseSlot(self: *Self, slot_id: u32) void {
+            if (!self.multi_slot) {
+                self.requestEnd();
+                return;
+            }
+            const idx = self.findSlotIdx(slot_id) catch return;
+            self.bindSlot(idx);
+            if (self.hybridActive()) {
+                const mc = self.mtp.?.counts;
+                const dc = self.dflash.?.counts;
+                if (mc.rounds + dc.rounds > 0) {
+                    log.info("{f}\n", .{hybrid_draft.SummaryLine{
+                        .mtp_rounds = mc.rounds,
+                        .mtp_tokens = mc.generated,
+                        .mtp_ns = mc.wall_ns,
+                        .df_rounds = dc.rounds,
+                        .df_tokens = dc.generated,
+                        .df_ns = dc.wall_ns,
+                        .switches = self.hybrid.policy.switches,
+                        .final_mode = self.hybrid.policy.mode,
+                    }});
+                }
+            }
+            if (self.mtp) |ln| if (ln.counts.rounds > 0) {
+                log.info("{f}\n", .{ln.line()});
+                ln.counts = .{};
+            };
+            if (self.dflash) |df| if (df.counts.rounds > 0) {
+                log.info("{f}\n", .{df.line()});
+                df.counts = .{};
+            };
+            self.sampler.pending = null;
+            self.sampler.active = null;
+            self.decoding = false;
+            const empty = self.history.items.len == 0;
+            self.unbindCurrent();
+            self.pool[idx].active = false;
+            self.pool[idx].slot_id = 0;
+            self.pool[idx].last_used = self.nextTick();
+            if (empty) {
+                self.pool[idx].evict(self.gpa, &self.g);
+                self.g.clearCache();
+            }
         }
 
         fn nowNs(self: *const Self) u64 {
@@ -912,8 +1472,8 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
         /// an owned handle.
         pub fn prefillAt(self: *Self, start: u64, ids: []const u32) !mlx.mlx_array {
             if (ids.len == 0) return error.EmptyPrompt;
-            // A previous request whose end the host did not report gets its line here.
-            self.requestEnd();
+            // A previous request whose end the host did not report gets its line here (single-slot only).
+            if (!self.multi_slot) self.requestEnd();
             if (start != self.cache.len) return error.PrefixNotKept;
             if (start == 0) {
                 self.hybrid.pending_caps.clear(&self.g);
@@ -924,7 +1484,18 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                 log.warn("glm_moe_dsa: a {d}-token prompt is over the {d} tokens this load billed (ContextOverBill)\n", .{ start + ids.len, self.max_context });
                 return error.ContextOverBill;
             }
-            try self.reverse(@intCast(start + ids.len));
+            if (self.multi_slot) {
+                const need_cap = slot_pool.kvCapFor(start + ids.len, self.max_positions);
+                if (self.cache.cap < need_cap) {
+                    const cur_b = self.kvAllocated();
+                    const new_b = slot_pool.estimateSlotKvBytes(self.model, need_cap, false, self.mtp != null, self.dflash != null, self.dfMaxKvBytes());
+                    self.trimPoolFor(new_b -| cur_b, self.bound_idx);
+                    try self.resizeKv(need_cap);
+                }
+                self.cache.dropF32(&self.g);
+            } else {
+                try self.reverse(@intCast(start + ids.len));
+            }
             // The lanes the pass appends to are allocated before the allocator's size classes go on for its transients.
             try self.cache.preallocate(&self.g, self.model);
             self.stream.resetPromptCounts();
@@ -1347,6 +1918,9 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
 
         fn dflashRoundInner(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, outer_t0: ?u64) !RoundMetrics {
             const df = self.dflash orelse return error.NoDraftLane;
+            if (self.hybrid.pending_caps.hasPending()) {
+                try self.hybrid.pending_caps.flush(&self.g, df, true);
+            }
             if (comptime timeline.enabled) timeline.cycleBegin();
             const t0 = self.nowNs();
             const t_wall0 = outer_t0 orelse t0;
@@ -1495,6 +2069,9 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
 
         fn mtpRoundInner(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, probe: ?*Probe, outer_t0: ?u64) !RoundMetrics {
             const ln = self.mtp orelse return error.NoDraftLane;
+            if (self.hybrid.pending_hidden.hasPending()) {
+                try self.hybrid.pending_hidden.flush(&self.g, ln, &self.w, self.history.items, true);
+            }
             if (comptime timeline.enabled) timeline.cycleBegin();
             const t0 = self.nowNs();
             const t_wall0 = outer_t0 orelse t0;
@@ -1621,6 +2198,8 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
 
 test {
     _ = hybrid_draft;
+    _ = slot_pool;
+    _ = @import("batch_forward.zig");
 }
 
 /// MLX's allocator and this process's footprint at a boundary (MLX's counters, the kernel's ledgers:
@@ -2318,4 +2897,118 @@ test "glm residents: the constructed module holds every resident in its own MLX 
         n += 1;
     }
     try testing.expect(n > 0);
+}
+
+test "glm multi-slot: Served affine pool runs concurrent prefill, bit-exact stepBatchSlots vs serial, warm prefix reuse, and pool-full refusal" {
+    if (comptime !host_caps.glm) return error.SkipZigTest;
+    _ = env.get(.DSV41_PHASE0B_MLX) orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var model_disk = try bank_mod.tinyConfig(a);
+    defer model_disk.deinit(a);
+    const img = try bank_mod.writeSynth(a, testing.io, tmp.dir, &model_disk, .{ .finite = true });
+    defer a.free(img);
+    try glm.writeResidents(a, testing.io, tmp.dir, &model_disk);
+    var rbuf: [512]u8 = undefined;
+    const dir = try bank_mod.tmpRoot(&tmp, &rbuf);
+
+    // Three heterogeneous prompts: len 4 (below index_topk=8), len 11 (above topk), len 19 (above topk).
+    const prompts = [_][]const u32{
+        &.{ 3, 17, 9, 101 },
+        &.{ 5, 11, 23, 29, 31, 37, 41, 43, 47, 53, 59 },
+        &.{ 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38 },
+    };
+    const steps = [_][3]u32{
+        .{ 70, 71, 72 },
+        .{ 80, 81, 82 },
+        .{ 90, 91, 92 },
+        .{ 100, 101, 102 },
+    };
+
+    // 1. Collect serial reference logits for all 3 prompts independently on sv_ref (scoped so expert IO pool is freed).
+    var ref_bytes: [3][steps.len][256 * 2]u8 = undefined;
+    {
+        var w_ref = try sdk.loader.dir(testing.io, a, dir, .{});
+        defer w_ref.deinit();
+        var cfg_ref: settings.Config = .{ .model_dir = dir, .model = try bank_mod.tinyConfig(a), .max_context_tokens = 128, .expert_rows = 16, .expert_prefill_rows = 16, .max_slots = 1 };
+        defer cfg_ref.deinit(a);
+        const sv_ref = try Served.init(a, testing.io, &cfg_ref, &w_ref, s, .{ .ceiling = 64 << 30, .wired_margin = 0 });
+        defer sv_ref.deinit();
+        try testing.expectEqual(@as(u32, 1), sv_ref.maxSlots());
+        try testing.expect(!sv_ref.batchesDecode());
+
+        for (0..3) |i| {
+            const acq = try sv_ref.acquireSlot(prompts[i], 16);
+            try testing.expectEqual(@as(u64, 0), acq.matched);
+            const p_lg = try sv_ref.prefillSlot(acq.slot_id, 0, prompts[i], "serial");
+            _ = mlx.mlx_array_free(p_lg);
+            try sv_ref.handoverSlot(acq.slot_id, .{ .prompt_tokens = @intCast(prompts[i].len), .reserved_tokens = prompts[i].len + 16, .native_draft = false });
+            for (steps, 0..) |toks, si| {
+                const lg = try sv_ref.stepSlot(acq.slot_id, toks[i .. i + 1]);
+                defer _ = mlx.mlx_array_free(lg);
+                const raw = try sv_ref.affine.g.hostBytes(lg);
+                try testing.expectEqual(@as(usize, 256 * 2), raw.len);
+                @memcpy(&ref_bytes[i][si], raw);
+            }
+            sv_ref.releaseSlot(acq.slot_id);
+        }
+    }
+
+    // 2. Construct multi-slot pool (max_slots=3), prefill all 3 slots concurrently, verify pool-full refusal.
+    var w_bat = try sdk.loader.dir(testing.io, a, dir, .{});
+    defer w_bat.deinit();
+    var cfg_bat: settings.Config = .{ .model_dir = dir, .model = try bank_mod.tinyConfig(a), .max_context_tokens = 128, .expert_rows = 16, .expert_prefill_rows = 16, .max_slots = 3, .kv_pool_bytes = 1 << 30 };
+    defer cfg_bat.deinit(a);
+    const sv_bat = try Served.init(a, testing.io, &cfg_bat, &w_bat, s, .{ .ceiling = 64 << 30, .wired_margin = 0 });
+    defer sv_bat.deinit();
+    try testing.expectEqual(@as(u32, 3), sv_bat.maxSlots());
+    try testing.expect(sv_bat.batchesDecode());
+    try testing.expect(sv_bat.canAdmit(32));
+
+    var sids: [3]u32 = undefined;
+    for (0..3) |i| {
+        try testing.expect(sv_bat.canAdmit(prompts[i].len));
+        const acq = try sv_bat.acquireSlot(prompts[i], 16);
+        sids[i] = acq.slot_id;
+        try testing.expectEqual(@as(u64, 0), acq.matched);
+        const p_lg = try sv_bat.prefillSlot(acq.slot_id, 0, prompts[i], "serial");
+        _ = mlx.mlx_array_free(p_lg);
+        try sv_bat.handoverSlot(acq.slot_id, .{ .prompt_tokens = @intCast(prompts[i].len), .reserved_tokens = prompts[i].len + 16, .native_draft = false });
+    }
+    try testing.expect(!sv_bat.canAdmit(8));
+    try testing.expectError(error.NoFreeSlot, sv_bat.acquireSlot(&.{ 1, 2, 3 }, 8));
+
+    // 3. Run 4 batched decode steps across all 3 slots (dense + 4 sparse MoE layers + full/shared DSA) -> 0 bit diffs vs serial!
+    for (steps, 0..) |toks, si| {
+        var out_lg: [3]mlx.mlx_array = undefined;
+        try sv_bat.stepBatchSlots(&sids, &toks, &out_lg);
+        defer for (out_lg) |arr| {
+            _ = mlx.mlx_array_free(arr);
+        };
+        for (0..3) |i| {
+            const raw = try sv_bat.affine.g.hostBytes(out_lg[i]);
+            try testing.expectEqualSlices(u8, &ref_bytes[i][si], raw);
+            try testing.expectEqual(@as(u64, prompts[i].len + si + 1), sv_bat.positionSlot(sids[i]));
+        }
+    }
+
+    // 4. Release slot 1, continue slots 0 & 2 batched, then verify warm prefix hit when slot 1's conversation returns!
+    sv_bat.releaseSlot(sids[1]);
+    try testing.expect(sv_bat.canAdmit(prompts[1].len + 4));
+    const follow_prompt = [_]u32{ 5, 11, 23, 29, 31, 37, 41, 43, 47, 53, 59, 71, 81, 91, 101, 200 };
+    const re_acq = try sv_bat.acquireSlot(&follow_prompt, 8);
+    try testing.expectEqual(@as(u64, follow_prompt.len - 1), re_acq.matched);
+    const delta_lg = try sv_bat.prefillSlot(re_acq.slot_id, re_acq.matched, follow_prompt[re_acq.matched..], "serial");
+    _ = mlx.mlx_array_free(delta_lg);
+    try testing.expectEqual(@as(u64, follow_prompt.len), sv_bat.positionSlot(re_acq.slot_id));
+
+    sv_bat.releaseSlot(re_acq.slot_id);
+    sv_bat.releaseSlot(sids[0]);
+    sv_bat.releaseSlot(sids[2]);
+    try testing.expect(sv_bat.canAdmit(32));
 }

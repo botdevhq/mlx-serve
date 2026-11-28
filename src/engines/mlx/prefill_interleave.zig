@@ -27,6 +27,7 @@ const prefillAdmitted = @import("step.zig").prefillAdmitted;
 const AdmitOutcome = @import("step.zig").AdmitOutcome;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
+const mlx_stream = @import("modules/stream.zig");
 
 /// Allocate the slot's KVCache state (already done in Slot.init), construct
 /// the per-slot Generator via `Generator.initWithOptions(.{ .ctx = slot.ctx,
@@ -89,9 +90,16 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (gen.spec_disabled_runtime) continue;
         const mode = slotSpecMode(s, gen);
         // An exact-solo model batches no decode (`dspark_group.exactSolo`): its DSpark slots keep drafting beside company.
-        if (mode == .dspark) if (s.model.transformer) |t| if (dspark_group.exactSolo(t)) {
-            s.company_ticks = 0;
-            continue;
+        // A multi-slot mlx-stream model batches immediately via `batchVerdict` while preserving solo spec resume.
+        if (mode == .dspark) if (s.model.transformer) |t| {
+            if (dspark_group.exactSolo(t)) {
+                s.company_ticks = 0;
+                continue;
+            }
+            if (t.mlx_stream_ext) |m| if (mlx_stream.batchesDecode(m)) {
+                s.company_ticks = 0;
+                continue;
+            };
         };
         var company = modelCompany(active, s, groupRoundSlot);
         // More slots than a served drafter's group carries to each one's benefit decode plain in the batched group.

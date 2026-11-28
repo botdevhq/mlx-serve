@@ -44,21 +44,43 @@ fn Bound(comptime k: Kind) type {
     return struct { cfg: *A.Config, module: *A.Module };
 }
 
+pub const max_slots: usize = 8;
+
+const SlotReq = struct {
+    slot_id: u32 = 0,
+    request: sdk.RequestShape = .{ .prompt_tokens = 0, .max_tokens = 0, .host_context = 0 },
+    prompt_due: bool = false,
+    handover_due: bool = false,
+    drafting: bool = false,
+    sampling: sdk.SamplingParams = .{},
+};
+
 pub const Model = struct {
     gpa: std.mem.Allocator,
     /// The arch's config and module (it keeps references into `weights`).
     arch: union(Kind) { glm: Bound(.glm) },
     /// The trunk the module binds.
     weights: sdk.Weights,
-    /// The request `begin` started: its prompt pass's shape, then its decode handover.
-    request: ?sdk.RequestShape = null,
-    /// The next forward is the request's prompt pass (the generator hands it the whole remaining prompt).
-    prompt_due: bool = false,
-    handover_due: bool = false,
-    /// The draft lane is armed for this request (`arm`), under this sampling.
-    drafting: bool = false,
-    sampling: sdk.SamplingParams = .{},
+    /// Per-slot request state (up to `max_slots`; single-slot uses index 0 with `slot_id == 1`).
+    slots: [max_slots]SlotReq = @splat(.{}),
 };
+
+fn findSlot(m: *Model, slot_id: u32) ?*SlotReq {
+    if (slot_id == 0 or slot_id == std.math.maxInt(u32)) {
+        return if (m.slots[0].slot_id != 0) &m.slots[0] else null;
+    }
+    for (&m.slots) |*s| if (s.slot_id == slot_id) return s;
+    return null;
+}
+
+fn allocSlotEntry(m: *Model, slot_id: u32) !*SlotReq {
+    for (&m.slots) |*s| if (s.slot_id == slot_id) return s;
+    for (&m.slots) |*s| if (s.slot_id == 0) {
+        s.* = .{ .slot_id = slot_id };
+        return s;
+    };
+    return error.NoFreeSlot;
+}
 
 /// The context the load bills: the model's `ctx_size`, else the auto context this pack's preflight chose
 /// (`resolveContext`), else the arch's standard request (a pack no load has billed yet).
@@ -281,10 +303,27 @@ pub fn close(m: *Model) void {
     m.gpa.destroy(m);
 }
 
-/// A request's start: how many leading positions of `prompt` the module's kept state already holds (the rest, at
-/// least the last token, runs through `forward`), and the shape its prompt pass bills. A prompt past the context
-/// the load billed is refused before any work (a 400).
-pub fn begin(m: *Model, prompt: []const u32, max_tokens: u32, context: u64) !u64 {
+pub fn maxSlots(m: *const Model) u32 {
+    return switch (m.arch) {
+        inline else => |b, k| if (comptime @hasDecl(Side(k).arch, "maxSlots")) Side(k).arch.maxSlots(b.module) else 1,
+    };
+}
+
+pub fn batchesDecode(m: *const Model) bool {
+    return switch (m.arch) {
+        inline else => |b, k| if (comptime @hasDecl(Side(k).arch, "batchesDecode")) Side(k).arch.batchesDecode(b.module) else false,
+    };
+}
+
+pub fn canAdmit(m: *const Model, prompt_tokens: usize) bool {
+    return switch (m.arch) {
+        inline else => |b, k| if (comptime @hasDecl(Side(k).arch, "canAdmit")) Side(k).arch.canAdmit(b.module, prompt_tokens) else true,
+    };
+}
+
+/// A request's start: acquires a slot (matching the longest warm parked prefix when multi-slot), writes its id to
+/// `slot_id_out`, and returns how many leading positions of `prompt` the slot already holds.
+pub fn begin(m: *Model, prompt: []const u32, max_tokens: u32, context: u64, slot_id_out: *u32) !u64 {
     switch (m.arch) {
         inline else => |b, k| {
             const A = Side(k).arch;
@@ -293,29 +332,29 @@ pub fn begin(m: *Model, prompt: []const u32, max_tokens: u32, context: u64) !u64
                 log.warn("[mlx-stream] a {d}-token prompt is over the {d} tokens this load billed (raise the model's ctx_size)\n", .{ prompt.len, bound });
                 return error.PrefillDoesNotFit;
             }
-            m.request = .{ .prompt_tokens = prompt.len, .max_tokens = max_tokens, .host_context = context };
-            m.prompt_due = true;
-            m.handover_due = true;
-            m.drafting = false;
-            return if (comptime @hasDecl(A, "restorePrefix")) A.restorePrefix(b.module, prompt[0..prompt.len -| 1]) else 0;
+            const acq = if (comptime @hasDecl(A, "acquireSlot"))
+                try A.acquireSlot(b.module, prompt, max_tokens)
+            else blk: {
+                const matched = if (comptime @hasDecl(A, "restorePrefix")) A.restorePrefix(b.module, prompt[0..prompt.len -| 1]) else 0;
+                break :blk .{ .slot_id = @as(u32, 1), .matched = matched };
+            };
+            errdefer if (comptime @hasDecl(A, "releaseSlot")) A.releaseSlot(b.module, acq.slot_id);
+            const entry = try allocSlotEntry(m, acq.slot_id);
+            entry.* = .{
+                .slot_id = acq.slot_id,
+                .request = .{ .prompt_tokens = prompt.len, .max_tokens = max_tokens, .host_context = context },
+                .prompt_due = true,
+                .handover_due = true,
+                .drafting = false,
+                .sampling = .{},
+            };
+            slot_id_out.* = acq.slot_id;
+            return acq.matched;
         },
     }
 }
 
-/// The request's prompt pass first, decode after it: the last row's logits, f32 `[1, 1, vocab]`. The decode
-/// handover runs before the first decode forward.
-pub fn forward(m: *Model, ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
-    const logits = switch (m.arch) {
-        inline else => |b, k| blk: {
-            const A = Side(k).arch;
-            if (m.prompt_due) {
-                m.prompt_due = false;
-                break :blk try A.prefill(b.module, ids, m.request.?);
-            }
-            try handover(m);
-            break :blk try A.step(b.module, ids);
-        },
-    };
+fn toHostLogits(logits: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     defer _ = mlx.mlx_array_free(logits);
     var f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f);
@@ -326,29 +365,99 @@ pub fn forward(m: *Model, ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
     return out;
 }
 
-/// The request's end (the scheduler's finish, on the inference thread): the arch's `requestEnd`, where it declares one.
-pub fn end(m: *Model) void {
-    switch (m.arch) {
-        inline else => |b, k| if (comptime @hasDecl(Side(k).arch, "requestEnd")) Side(k).arch.requestEnd(b.module),
-    }
+/// The request's prompt pass first, decode after it: the last row's logits, f32 `[1, 1, vocab]`. The decode
+/// handover runs before the first decode forward.
+pub fn forward(m: *Model, slot_id: u32, ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const entry = findSlot(m, slot_id) orelse return error.InvalidSlotId;
+    const sid = entry.slot_id;
+    const logits = switch (m.arch) {
+        inline else => |b, k| blk: {
+            const A = Side(k).arch;
+            if (entry.prompt_due) {
+                entry.prompt_due = false;
+                if (comptime @hasDecl(A, "prefillSlot"))
+                    break :blk try A.prefillSlot(b.module, sid, ids, entry.request);
+                break :blk try A.prefill(b.module, ids, entry.request);
+            }
+            try handover(m, entry);
+            if (comptime @hasDecl(A, "stepSlot"))
+                break :blk try A.stepSlot(b.module, sid, ids);
+            break :blk try A.step(b.module, ids);
+        },
+    };
+    return toHostLogits(logits, s);
 }
 
-fn handover(m: *Model) !void {
-    if (!m.handover_due) return;
-    m.handover_due = false;
-    const req = m.request orelse return;
+/// One batched decode step across `2..max_slots` active slots: returns one owned f32 `[1, 1, vocab]` array per slot.
+pub fn stepBatch(m: *Model, slot_ids: []const u32, ids: []const u32, s: mlx.mlx_stream, out_logits: []mlx.mlx_array) !void {
+    std.debug.assert(slot_ids.len >= 2 and slot_ids.len <= max_slots and ids.len == slot_ids.len and out_logits.len == slot_ids.len);
+    var resolved: [max_slots]u32 = undefined;
+    for (slot_ids, 0..) |sid, i| {
+        const entry = findSlot(m, sid) orelse return error.InvalidSlotId;
+        if (entry.prompt_due) return error.SlotNotPrefilled;
+        try handover(m, entry);
+        resolved[i] = entry.slot_id;
+    }
+    var raw: [max_slots]mlx.mlx_array = undefined;
     switch (m.arch) {
         inline else => |b, k| {
             const A = Side(k).arch;
-            if (comptime @hasDecl(A, "handover"))
-                try A.handover(b.module, .{ .prompt_tokens = @intCast(req.prompt_tokens), .reserved_tokens = req.prompt_tokens + req.max_tokens, .native_draft = m.drafting });
+            if (comptime @hasDecl(A, "stepBatchSlots")) {
+                try A.stepBatchSlots(b.module, resolved[0..slot_ids.len], ids, raw[0..slot_ids.len]);
+            } else {
+                return error.BatchDecodeUnsupported;
+            }
+        },
+    }
+    var converted: usize = 0;
+    errdefer {
+        for (out_logits[0..converted]) |a| _ = mlx.mlx_array_free(a);
+        for (raw[converted..slot_ids.len]) |a| _ = mlx.mlx_array_free(a);
+    }
+    for (0..slot_ids.len) |i| {
+        out_logits[i] = try toHostLogits(raw[i], s);
+        converted += 1;
+    }
+}
+
+/// The request's end (the scheduler's finish / cancel, on the inference thread): parks the slot warm for prefix reuse.
+pub fn end(m: *Model, slot_id: u32) void {
+    const entry = findSlot(m, slot_id) orelse return;
+    const sid = entry.slot_id;
+    entry.* = .{};
+    switch (m.arch) {
+        inline else => |b, k| {
+            const A = Side(k).arch;
+            if (comptime @hasDecl(A, "releaseSlot"))
+                A.releaseSlot(b.module, sid)
+            else if (comptime @hasDecl(A, "requestEnd"))
+                A.requestEnd(b.module);
         },
     }
 }
 
-pub fn position(m: *const Model) u64 {
+fn handover(m: *Model, entry: *SlotReq) !void {
+    if (!entry.handover_due) return;
+    entry.handover_due = false;
+    const req = entry.request;
+    switch (m.arch) {
+        inline else => |b, k| {
+            const A = Side(k).arch;
+            const h: sdk.DecodeHandover = .{ .prompt_tokens = @intCast(req.prompt_tokens), .reserved_tokens = req.prompt_tokens + req.max_tokens, .native_draft = entry.drafting };
+            if (comptime @hasDecl(A, "handoverSlot"))
+                try A.handoverSlot(b.module, entry.slot_id, h)
+            else if (comptime @hasDecl(A, "handover"))
+                try A.handover(b.module, h);
+        },
+    }
+}
+
+pub fn position(m: *const Model, slot_id: u32) u64 {
     return switch (m.arch) {
-        inline else => |b, k| Side(k).arch.position(b.module),
+        inline else => |b, k| if (comptime @hasDecl(Side(k).arch, "positionSlot"))
+            Side(k).arch.positionSlot(b.module, slot_id)
+        else
+            Side(k).arch.position(b.module),
     };
 }
 
@@ -369,23 +478,47 @@ pub const SamplingParams = sdk.SamplingParams;
 
 /// Arms the draft lane for a request with nothing that shapes its logits (null: serial). The plugin samples a sampled
 /// request itself, from `sampling`, which every `round` of the request receives.
-pub fn arm(m: *Model, sampling: ?SamplingParams) bool {
+pub fn arm(m: *Model, slot_id: u32, sampling: ?SamplingParams) bool {
+    const entry = findSlot(m, slot_id) orelse return false;
     const sp = sampling orelse {
-        m.drafting = false;
+        entry.drafting = false;
+        switch (m.arch) {
+            inline else => |b, k| {
+                const A = Side(k).arch;
+                if (comptime @hasDecl(A, "armSlot")) {
+                    _ = A.armSlot(b.module, entry.slot_id, .{ .greedy = true, .clean = false, .sampling = .{} }) catch {};
+                }
+            },
+        }
         return false;
     };
-    m.sampling = sp;
-    m.drafting = switch (m.arch) {
-        inline else => |b, k| blockSize(m) > 0 and Side(k).arch.draft_lane.arm(b.module, .{ .greedy = sp.greedy(), .clean = true, .sampling = sp }) != .off,
+    entry.sampling = sp;
+    entry.drafting = switch (m.arch) {
+        inline else => |b, k| blk: {
+            const A = Side(k).arch;
+            if (blockSize(m) == 0) break :blk false;
+            const req: sdk.ArmRequest = .{ .greedy = sp.greedy(), .clean = true, .sampling = sp };
+            if (comptime @hasDecl(A, "armSlot")) {
+                const res = A.armSlot(b.module, entry.slot_id, req) catch break :blk false;
+                break :blk res != .off;
+            }
+            break :blk A.draft_lane.arm(b.module, req) != .off;
+        },
     };
-    return m.drafting;
+    return entry.drafting;
 }
 
 /// One draft round from `t1`: the committed tokens (`t1` first) and the next round's token.
-pub fn round(m: *Model, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32) !sdk.DraftRound {
-    try handover(m);
+pub fn round(m: *Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32) !sdk.DraftRound {
+    const entry = findSlot(m, slot_id) orelse return error.InvalidSlotId;
+    try handover(m, entry);
     return switch (m.arch) {
-        inline else => |b, k| Side(k).arch.draft_lane.round(b.module, gpa, t1, accepted_cap, m.sampling),
+        inline else => |b, k| {
+            const A = Side(k).arch;
+            if (comptime @hasDecl(A, "roundSlot"))
+                return A.roundSlot(b.module, entry.slot_id, gpa, t1, accepted_cap, entry.sampling);
+            return A.draft_lane.round(b.module, gpa, t1, accepted_cap, entry.sampling);
+        },
     };
 }
 

@@ -1271,6 +1271,15 @@ fn batchable(self: *const Scheduler, slot: *const Slot) bool {
 pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     _ = self;
     if (slot.legacy_gen != null and slot.legacy_gen.?.speech != null) return .speech;
+    // Multi-slot mlx-stream (GLM-5.3) keeps solo hybrid spec armed for N=1 while batching clean slots directly at N>=2.
+    if (slot.model.transformer) |t| if (t.mlx_stream_ext) |m| {
+        if (@import("modules/stream.zig").batchesDecode(m)) {
+            if (slot.sampling.constraint != null) return .grammar;
+            if (slot.logprobs_n > 0) return .logprobs;
+            if (slot.sampling.penalized()) return .penalty;
+            return .ok;
+        }
+    };
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;

@@ -185,6 +185,79 @@ pub fn requestEnd(m: *Module) void {
     }
 }
 
+pub fn maxSlots(m: *const Module) u32 {
+    if (comptime !host_caps.glm) unreachable;
+    return m.maxSlots();
+}
+
+pub fn batchesDecode(m: *const Module) bool {
+    if (comptime !host_caps.glm) unreachable;
+    return m.batchesDecode();
+}
+
+pub fn canAdmit(m: *const Module, prompt_tokens: usize) bool {
+    if (comptime !host_caps.glm) unreachable;
+    return m.canAdmit(prompt_tokens);
+}
+
+pub const AcquireResult = module.Served.AcquireResult;
+
+pub fn acquireSlot(m: *Module, prompt: []const u32, max_tokens: u32) !AcquireResult {
+    if (comptime !host_caps.glm) unreachable;
+    return m.acquireSlot(prompt, max_tokens);
+}
+
+pub fn armSlot(m: *Module, slot_id: u32, req: sdk.ArmRequest) !sdk.DraftArm {
+    if (comptime !host_caps.glm) unreachable;
+    try m.armSlot(slot_id, req);
+    const mode = switch (m.*) {
+        inline else => |x| blk: {
+            if (x.dflash) |df| break :blk df.mode;
+            break :blk (x.mtp orelse return .off).mode;
+        },
+    };
+    if (!req.clean) return .off;
+    return switch (mode) {
+        .typical => .typical,
+        else => if (req.greedy) .greedy else .stochastic,
+    };
+}
+
+pub fn prefillSlot(m: *Module, slot_id: u32, ids: []const u32, req: sdk.RequestShape) !sdk.mlx.mlx_array {
+    if (comptime !host_caps.glm) unreachable;
+    return m.prefillSlot(slot_id, req.prompt_tokens - ids.len, ids, draft_lane.laneName(m));
+}
+
+pub fn handoverSlot(m: *Module, slot_id: u32, h: sdk.DecodeHandover) !void {
+    if (comptime !host_caps.glm) unreachable;
+    return m.handoverSlot(slot_id, h);
+}
+
+pub fn stepSlot(m: *Module, slot_id: u32, ids: []const u32) !sdk.mlx.mlx_array {
+    if (comptime !host_caps.glm) unreachable;
+    return m.stepSlot(slot_id, ids);
+}
+
+pub fn stepBatchSlots(m: *Module, slot_ids: []const u32, ids: []const u32, out_logits: []sdk.mlx.mlx_array) !void {
+    if (comptime !host_caps.glm) unreachable;
+    return m.stepBatchSlots(slot_ids, ids, out_logits);
+}
+
+pub fn roundSlot(m: *Module, slot_id: u32, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams) !sdk.DraftRound {
+    if (comptime !host_caps.glm) unreachable;
+    return m.roundSlot(slot_id, a, t1, accepted_cap, sampling);
+}
+
+pub fn positionSlot(m: *const Module, slot_id: u32) u64 {
+    if (comptime !host_caps.glm) unreachable;
+    return m.positionSlot(slot_id);
+}
+
+pub fn releaseSlot(m: *Module, slot_id: u32) void {
+    if (comptime !host_caps.glm) unreachable;
+    m.releaseSlot(slot_id);
+}
+
 /// The MTP layer's lane (`mtp_depth` drafts a round; 0 = serial). Acceptance is the model's setting: exact (greedy
 /// requests: the argmax; sampled ones: the drafts accepted with the tempered, filtered target's probability) unless it
 /// names typical (with its delta). Logprobs, grammar and penalties consume logits the lane never shapes and stay serial.

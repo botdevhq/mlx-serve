@@ -20,6 +20,18 @@ const mlx_stream = @import("modules/stream.zig");
 pub fn releasePluginSlot(slot: *Slot) void {
     const xfm = slot.model.transformer orelse return;
     if (!xfm.ownsModuleDecodeState()) return;
+    if (xfm.mlx_stream_ext) |m| {
+        const id = if (slot.legacy_gen) |*g|
+            (if (g.ctx.plugin_slot != 0) g.ctx.plugin_slot else slot.ctx.plugin_slot)
+        else
+            slot.ctx.plugin_slot;
+        if (id != 0) {
+            mlx_stream.end(m, id);
+            if (slot.legacy_gen) |*g| g.ctx.plugin_slot = 0;
+            slot.ctx.plugin_slot = 0;
+        }
+        return;
+    }
     if (slot.legacy_gen) |*g| {
         xfm.discardDeferredPle(&g.ctx);
         const id = g.ctx.plugin_slot;
@@ -205,7 +217,6 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
-    if (slot.model.transformer) |x| if (x.mlx_stream_ext) |m| mlx_stream.end(m);
     commitSlotIfApplicable(sch, slot);
     releasePluginSlot(slot);
     publishHotCacheResidency(sch);

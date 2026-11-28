@@ -51,7 +51,13 @@ pub fn SamplerOf(comptime G: type) type {
         /// `pos`. Bound and sampled: a new owned f32 [1, vocab], 0 at the drawn token and -inf elsewhere (`logits`
         /// freed). Otherwise `logits` itself.
         pub fn chosen(self: *Self, logits: mlx.mlx_array, pos: u64) !mlx.mlx_array {
-            const sm = self.active orelse return logits;
+            return self.chosenFor(self.active, logits, pos);
+        }
+
+        /// `chosen` for an explicit sampling binding `sm_opt` (used by multi-slot batched decode where each slot
+        /// carries its own sampling state).
+        pub fn chosenFor(self: *Self, sm_opt: ?acc.Params, logits: mlx.mlx_array, pos: u64) !mlx.mlx_array {
+            const sm = sm_opt orelse return logits;
             const g = &self.g;
             defer g.reset();
             const sh = g.shapeOf(logits);

@@ -142,7 +142,8 @@ pub fn initWithOptions(
             .min_p = sampling.min_p,
             .seed = sampling.seed orelse 0,
         };
-        const lane_arms = if (xfm.mlx_stream_ext) |m| mlx_stream.arm(m, lane_sampling) else true;
+        const stream_slot: u32 = if (options.ctx) |c| c.plugin_slot else 0;
+        const lane_arms = if (xfm.mlx_stream_ext) |m| mlx_stream.arm(m, stream_slot, lane_sampling) else true;
         if (xfm.dsparkStages() > 0 and !dspark_env_off and arm != .off and lane_arms) {
             dspark_active = true;
             dspark_stochastic = arm == .stochastic;

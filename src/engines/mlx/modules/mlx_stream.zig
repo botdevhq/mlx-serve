@@ -13,7 +13,7 @@ const moduleShell = @import("shell.zig").moduleShell;
 pub fn forwardMlxStream(self: *Transformer, ctx: *ForwardCtx, token_ids: mlx.mlx_array, m: *mlx_stream_mod.Model) !mlx.mlx_array {
     const ids = try hostIds(self, token_ids);
     defer self.allocator.free(ids);
-    const logits = try mlx_stream_mod.forward(m, ids, self.s);
+    const logits = try mlx_stream_mod.forward(m, ctx.plugin_slot, ids, self.s);
     ctx.cache.step += ids.len;
     return logits;
 }

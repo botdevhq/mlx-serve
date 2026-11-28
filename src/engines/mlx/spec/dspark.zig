@@ -122,8 +122,8 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
     if (self.xfm.mlx_stream_ext) |m| {
         const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
-        const r = try mlx_stream.round(m, allocator, self.next_token_id, cap);
-        return self.commitDsparkRound(allocator, .{ .tokens = r.tokens, .accepted = r.accepted, .next_token = r.next_token }, mlx_stream.position(m));
+        const r = try mlx_stream.round(m, self.ctx.plugin_slot, allocator, self.next_token_id, cap);
+        return self.commitDsparkRound(allocator, .{ .tokens = r.tokens, .accepted = r.accepted, .next_token = r.next_token }, mlx_stream.position(m, self.ctx.plugin_slot));
     }
     if (plugin_driver.nativeDrafter(self.xfm) != null) return nativeRound(self, allocator);
     return modules.call("dspark_round", .{ self, allocator });

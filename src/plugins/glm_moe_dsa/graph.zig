@@ -40,6 +40,12 @@ const rowexact = @import("rowexact.zig");
 /// otherwise. A forward runs on one thread, and the module runs one forward at a time.
 var row_exact: ?*const rowexact.RowExact = null;
 
+pub fn setRowExact(re: ?*const rowexact.RowExact) void {
+    row_exact = re;
+}
+
+pub const forwardBatchedSlots = @import("batch_forward.zig").forwardBatchedSlots;
+
 pub const G = ops.MlxOps;
 pub const T = G.T;
 pub const Cache = cache_mod.Cache(G);
@@ -203,7 +209,7 @@ pub fn qlinear(g: *G, x: T, q: QLinear) !T {
     return g.quantizedMatmul(x, q.w, q.s, q.b, true, q.bits, glm.group_size, .affine);
 }
 
-fn qlinearAdd(g: *G, x: T, res: ?T, q: QLinear) !T {
+pub fn qlinearAdd(g: *G, x: T, res: ?T, q: QLinear) !T {
     if (res) |r| {
         if (row_exact) |re| if (rowexact.RowExact.multiRow(g, x)) return re.projectAdd(g, x, r, q.w, q.s, q.b, q.bits, true);
         return g.add(r, try qlinear(g, x, q));
@@ -232,7 +238,7 @@ pub fn ixLinear(g: *G, x: T, q: QLinear) !T {
 }
 
 /// `x[..., lo:hi]` along the last axis.
-fn lastSlice(g: *G, x: T, lo: c_int, hi: c_int) !T {
+pub fn lastSlice(g: *G, x: T, lo: c_int, hi: c_int) !T {
     const s = g.shapeOf(x);
     var start: [ops.max_dims]c_int = @splat(0);
     var stop: [ops.max_dims]c_int = undefined;
@@ -810,7 +816,7 @@ pub fn absorbedRowFast(g: *G, c: *const glm.Config, lw: *const Layer, q_nope: T,
 
 /// `absorbedRow` in the latent: the row's query already through embed_q (`q_lat`, `[1, heads, 1, kv_lora_rank]`), the
 /// output before unembed_out (`[1, heads, 1, kv_lora_rank]`).
-fn absorbedLatent(g: *G, c: *const glm.Config, q_lat: T, q_pe: T, kv: T, pe: T, topk: ?T) !T {
+pub fn absorbedLatent(g: *G, c: *const glm.Config, q_lat: T, q_pe: T, kv: T, pe: T, topk: ?T) !T {
     const scale64: f64 = 1.0 / @sqrt(@as(f64, @floatFromInt(c.qHeadDim())));
     var kv_sel = kv;
     var pe_sel = pe;
@@ -1105,7 +1111,7 @@ pub fn mlp(g: *G, m: Mlp, x: T) !T {
     return qlinear(g, try g.mul(try g.silu(try qlinear(g, x, m.gate)), try qlinear(g, x, m.up)), m.down);
 }
 
-fn mlpAdd(g: *G, m: Mlp, x: T, res: T) !T {
+pub fn mlpAdd(g: *G, m: Mlp, x: T, res: T) !T {
     return qlinearAdd(g, try g.mul(try g.silu(try qlinear(g, x, m.gate)), try qlinear(g, x, m.up)), res, m.down);
 }
 
@@ -1263,17 +1269,17 @@ pub const Routes = struct {
 
 extern "c" fn dsv41_command_buffer_limits(ops_: c_int, mb: c_int, prev_ops: *c_int, prev_mb: *c_int) c_int;
 
-const BufferLimits = struct {
+pub const BufferLimits = struct {
     prev: ?[2]c_int = null,
 
-    fn set(rt: Routes) BufferLimits {
+    pub fn set(rt: Routes) BufferLimits {
         if (rt.buffer_ops <= 0 and rt.buffer_mb <= 0) return .{};
         var p: [2]c_int = .{ 0, 0 };
         if (dsv41_command_buffer_limits(rt.buffer_ops, rt.buffer_mb, &p[0], &p[1]) != 0) return .{};
         return .{ .prev = p };
     }
 
-    fn restore(bl: BufferLimits) void {
+    pub fn restore(bl: BufferLimits) void {
         const p = bl.prev orelse return;
         var q: [2]c_int = undefined;
         _ = dsv41_command_buffer_limits(p[0], p[1], &q[0], &q[1]);
@@ -1563,9 +1569,9 @@ pub fn forwardRows(g: *G, a: std.mem.Allocator, c: *const glm.Config, w: *const 
 /// (bit-exact multi-row fused router) and executes expert-deduplicated multi-row `dec_up_mr` + `dec_down_mr` (0 host
 /// barriers, shared expert and colliding routed experts read ONCE, 100% bit-identical to serial 1-row). Falls back
 /// row-by-row on non-resident layers.
-const MoeRowsResult = struct { y: T, added_res: bool };
+pub const MoeRowsResult = struct { y: T, added_res: bool };
 
-fn moeRows(g: *G, c: *const glm.Config, lw: *const Layer, x2: T, rows: u32, ex: anytype, rt: Routes, h1: T) !MoeRowsResult {
+pub fn moeRows(g: *G, c: *const glm.Config, lw: *const Layer, x2: T, rows: u32, ex: anytype, rt: Routes, h1: T) !MoeRowsResult {
     if (comptime @hasDecl(ExOf(@TypeOf(ex)), "fusedRowsRes")) {
         if (rows >= 2 and rows <= 8) {
             const r_mr = if (rt.router != null)

@@ -19,6 +19,7 @@ const batchedTickAction = @import("../spec/mtp_groups.zig").batchedTickAction;
 const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
+const mlx_stream = @import("../modules/stream.zig");
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
@@ -120,6 +121,11 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
     if (live_n == 0) return;
     const batch = live[0..live_n];
+
+    if (xfm_ptr.mlx_stream_ext) |m| {
+        try runMlxStreamBatchedTick(sch, xfm_ptr, m, batch);
+        return;
+    }
 
     // Build inputs.
     const next_tokens = try allocator.alloc(u32, live_n);
@@ -274,5 +280,100 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const emitted: [Planner.MAX_ROWS]u32 = @splat(1);
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
         _ = xfm_ptr.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);
+    }
+}
+
+/// Multi-slot batched decode tick for `mlx_stream_ext` (GLM-5.3): runs `2..max_slots` active slots in one
+/// `forwardBatchedSlots` pass while keeping each slot's drafter stashes contiguous for instant solo spec resume.
+fn runMlxStreamBatchedTick(sch: *Scheduler, xfm_ptr: *Transformer, m: *mlx_stream.Model, batch: []*Slot) !void {
+    var ready: [MAX_BATCH_GROUP]*Slot = undefined;
+    var ready_n: usize = 0;
+    for (batch) |slot| {
+        const gen = &slot.legacy_gen.?;
+        if (gen.done or try gen.checkStop()) {
+            slot.completion_tokens = gen.completion_tokens;
+            finishSlot(sch, slot, gen.finish_reason);
+            continue;
+        }
+        ready[ready_n] = slot;
+        ready_n += 1;
+    }
+    if (ready_n == 0) return;
+    if (ready_n == 1) {
+        try runSingleDecodeTick(sch, ready[0]);
+        return;
+    }
+
+    const max_b: usize = @min(@as(usize, mlx_stream.maxSlots(m)), MAX_BATCH_GROUP);
+    var slot_ids: [MAX_BATCH_GROUP]u32 = undefined;
+    var next_toks: [MAX_BATCH_GROUP]u32 = undefined;
+    var out_logits: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
+    var sample_params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
+    var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
+
+    var off: usize = 0;
+    while (off < ready_n) {
+        const chunk_n = @min(max_b, ready_n - off);
+        const sub = ready[off .. off + chunk_n];
+        if (chunk_n == 1) {
+            try runSingleDecodeTick(sch, sub[0]);
+            off += 1;
+            continue;
+        }
+        for (sub, 0..) |slot, i| {
+            const gen = &slot.legacy_gen.?;
+            slot_ids[i] = gen.ctx.plugin_slot;
+            next_toks[i] = gen.next_token_id;
+        }
+        try mlx_stream.stepBatch(m, slot_ids[0..chunk_n], next_toks[0..chunk_n], xfm_ptr.s, out_logits[0..chunk_n]);
+        defer for (out_logits[0..chunk_n]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (sub) |slot| {
+            const pos = mlx_stream.position(m, slot.ctx.plugin_slot);
+            slot.cache.step = pos;
+            slot.legacy_gen.?.ctx.cache.step = pos;
+        }
+        for (sub, 0..) |slot, i| sample_params[i] = slot.legacy_gen.?.sampling;
+        try generate_mod.sampleRows(sample_ids[0..chunk_n], out_logits[0..chunk_n], sample_params[0..chunk_n], xfm_ptr.s);
+        for (sub, 0..) |slot, i| slot.legacy_gen.?.sampling.draw = sample_params[i].draw;
+
+        for (sub, 0..) |slot, i| {
+            const gen = &slot.legacy_gen.?;
+            const act = batchedTickAction(slot.cancelled.load(.acquire));
+            const sampled: ?i32 = if (act.publish) sample_ids[i] else null;
+
+            const emit = gen.next_token_id;
+            gen.generated_ids.append(slot.allocator, emit) catch |err| {
+                slot.markError(@errorName(err));
+                continue;
+            };
+            gen.advanceStep(1);
+            if (emit != 0) slot.was_pad_only = false;
+            const val = sampled orelse continue;
+            gen.next_token_id = @intCast(val);
+
+            slot.pushToken(emit);
+            slot.completion_tokens = gen.completion_tokens;
+
+            if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
+                finishSlot(sch, slot, "stop");
+                continue;
+            }
+            if (gen.next_token_id == 0) {
+                gen.consecutive_pad += 1;
+                if (gen.consecutive_pad >= 3) {
+                    finishSlot(sch, slot, "stop");
+                    continue;
+                }
+            } else {
+                gen.consecutive_pad = 0;
+            }
+            if (slot.completion_tokens >= slot.max_tokens) {
+                finishSlot(sch, slot, "length");
+                continue;
+            }
+        }
+        off += chunk_n;
     }
 }

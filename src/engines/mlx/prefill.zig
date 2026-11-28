@@ -305,7 +305,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const module_binding = prefix_cache_mod.ModuleBinding.forVariant(xfm_ptr, slot.cache_variant);
     // A cancelled prefill keeps its state for `finishSlot`, which commits what was forwarded and then releases it.
     var cancelled_prefill = false;
-    errdefer if (module_binding != null and !cancelled_prefill) {
+    errdefer if ((module_binding != null or xfm_ptr.mlx_stream_ext != null) and !cancelled_prefill) {
         @import("finish.zig").releasePluginSlot(slot);
         publishHotCacheResidency(sch);
     };
@@ -319,7 +319,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         const resumed: u64 = if (resume_at) |n|
             n
         else if (xfm_ptr.mlx_stream_ext) |m|
-            try mlx_stream.begin(m, slot.full_prompt, slot.max_tokens, mlx_stream.contextLength(&xfm_ptr.config))
+            try mlx_stream.begin(m, slot.full_prompt, slot.max_tokens, mlx_stream.contextLength(&xfm_ptr.config), &slot.ctx.plugin_slot)
         else
             0;
         if (resumed > 0) {

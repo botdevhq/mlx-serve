@@ -15,9 +15,13 @@ const table: host.Table = .{
     .note_max_output = glue.noteMaxOutput,
     .open = open,
     .close = close,
+    .max_slots = maxSlots,
+    .batches_decode = batchesDecode,
+    .can_admit = canAdmit,
     .begin = begin,
     .end = end,
     .forward = forward,
+    .step_batch = stepBatch,
     .position = position,
     .block_size = blockSize,
     .lane_name = laneName,
@@ -56,22 +60,39 @@ fn close(m: *host.Model) void {
     glue.close(of(m));
 }
 
-fn begin(m: *host.Model, prompt: []const u32, max_tokens: u32, context: u64, out: *u64) ?[]const u8 {
-    out.* = glue.begin(of(m), prompt, max_tokens, context) catch |e| return @errorName(e);
+fn maxSlots(m: *const host.Model) u32 {
+    return glue.maxSlots(ofConst(m));
+}
+
+fn batchesDecode(m: *const host.Model) bool {
+    return glue.batchesDecode(ofConst(m));
+}
+
+fn canAdmit(m: *const host.Model, prompt_tokens: usize) bool {
+    return glue.canAdmit(ofConst(m), prompt_tokens);
+}
+
+fn begin(m: *host.Model, prompt: []const u32, max_tokens: u32, context: u64, slot_id_out: *u32, out: *u64) ?[]const u8 {
+    out.* = glue.begin(of(m), prompt, max_tokens, context, slot_id_out) catch |e| return @errorName(e);
     return null;
 }
 
-fn end(m: *host.Model) void {
-    glue.end(of(m));
+fn end(m: *host.Model, slot_id: u32) void {
+    glue.end(of(m), slot_id);
 }
 
-fn forward(m: *host.Model, ids: []const u32, s: mlx.mlx_stream, out: *mlx.mlx_array) ?[]const u8 {
-    out.* = glue.forward(of(m), ids, s) catch |e| return @errorName(e);
+fn forward(m: *host.Model, slot_id: u32, ids: []const u32, s: mlx.mlx_stream, out: *mlx.mlx_array) ?[]const u8 {
+    out.* = glue.forward(of(m), slot_id, ids, s) catch |e| return @errorName(e);
     return null;
 }
 
-fn position(m: *const host.Model) u64 {
-    return glue.position(ofConst(m));
+fn stepBatch(m: *host.Model, slot_ids: []const u32, ids: []const u32, s: mlx.mlx_stream, out_logits: []mlx.mlx_array) ?[]const u8 {
+    glue.stepBatch(of(m), slot_ids, ids, s, out_logits) catch |e| return @errorName(e);
+    return null;
+}
+
+fn position(m: *const host.Model, slot_id: u32) u64 {
+    return glue.position(ofConst(m), slot_id);
 }
 
 fn blockSize(m: *const host.Model) u32 {
@@ -82,13 +103,13 @@ fn laneName(m: *const host.Model) []const u8 {
     return glue.laneName(ofConst(m));
 }
 
-fn arm(m: *host.Model, sampling: ?host.SamplingParams) bool {
-    const sp = sampling orelse return glue.arm(of(m), null);
-    return glue.arm(of(m), .{ .temperature = sp.temperature, .top_p = sp.top_p, .top_k = sp.top_k, .min_p = sp.min_p, .seed = sp.seed });
+fn arm(m: *host.Model, slot_id: u32, sampling: ?host.SamplingParams) bool {
+    const sp = sampling orelse return glue.arm(of(m), slot_id, null);
+    return glue.arm(of(m), slot_id, .{ .temperature = sp.temperature, .top_p = sp.top_p, .top_k = sp.top_k, .min_p = sp.min_p, .seed = sp.seed });
 }
 
-fn round(m: *host.Model, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32, out: *host.Model.DraftRound) ?[]const u8 {
-    const r = glue.round(of(m), gpa, t1, accepted_cap) catch |e| return @errorName(e);
+fn round(m: *host.Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32, out: *host.Model.DraftRound) ?[]const u8 {
+    const r = glue.round(of(m), slot_id, gpa, t1, accepted_cap) catch |e| return @errorName(e);
     out.* = .{ .tokens = r.tokens, .accepted = r.accepted, .next_token = r.next_token };
     return null;
 }

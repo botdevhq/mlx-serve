@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const transformer_mod = @import("../transformer.zig");
+const mlx_stream_mod = @import("../modules/stream.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -105,6 +106,9 @@ pub fn groupCtxMax(caches: []const *const KVCache) u32 {
 /// Does the batched forward pad every slot's KV to the group's longest? GLM-5-Next attends per
 /// slot at any length, so it has no padding to cap.
 pub fn groupPadsKv(slot: *const Slot) bool {
+    if (slot.model.transformer) |t| if (t.mlx_stream_ext) |m| {
+        if (mlx_stream_mod.batchesDecode(m)) return false;
+    };
     const cfg = slot.model.config orelse return true;
     return cfg.caps().batch_pads_kv;
 }
@@ -182,6 +186,7 @@ fn modelExclusiveDecode(model: *const model_registry_mod.LoadedModel) bool {
         if (p.parsed.caps.streamed_weights) return true;
         if (p.parsed.caps.slot_state) return false;
     }
+    if (t.mlx_stream_ext) |m| return mlx_stream_mod.maxSlots(m) <= 1;
     return t.ownsModuleDecodeState();
 }
 
@@ -682,6 +687,8 @@ test "a streamed bank's slot is exclusive on GLM and Ling; unstreamed, or a plug
     const xfm = try testing.allocator.create(transformer_mod.Transformer);
     defer testing.allocator.destroy(xfm);
     xfm.plugin = null;
+    xfm.mlx_stream_ext = null;
+    xfm.rht = null;
     const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
     defer testing.allocator.destroy(lm);
     lm.transformer = xfm;
@@ -710,6 +717,8 @@ test "a streamed bank's slot stays exclusive when its plugin also keeps per-slot
     const xfm = try testing.allocator.create(transformer_mod.Transformer);
     defer testing.allocator.destroy(xfm);
     xfm.plugin = null;
+    xfm.mlx_stream_ext = null;
+    xfm.rht = null;
     xfm.config = .{ .plugin = &binding };
     const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
     defer testing.allocator.destroy(lm);
