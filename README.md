@@ -1,3 +1,15 @@
+## bot.dev Unified Fork (`v26.11.4`)
+
+This is [bot.dev Labs](https://bot.dev)' unified fork of [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve) (`e80d4baa`), sponsored by [bot.dev](https://bot.dev) and [Chatlio](https://chatlio.com). One single-box Apple Silicon binary runs all three verified M5 Ultra setups with bit-exact greedy output (`0` diffs vs plain serial decode):
+
+- **DeepSeek-V4.1-Flash Lossless (512 GB M5 Ultra):** `136–167 tok/s` code/edit (`61` plain), `5,575 tok/s` cold prefill @ 32K (`5,510` @ 131K, `5,167` with 100% resident Engram cap), `8-stream 152 tok/s`.
+- **DeepSeek-V4.1-Flash `twig` Hybrid (256 GB M5 Ultra):** `149–187 tok/s` code/edit (`70` plain), `3,923 tok/s` cold prefill @ 32K (`3,965` @ 128K), `0.50s` cached TTFT, `98.2%` top-1 / `0.007` KL. Weights: [huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash).
+- **Full 744B GLM-5.3 4-bit (512 GB M5 Ultra):** `47–49 tok/s` (`52.6` int DFlash2, `256K` ctx), **`1,030 tok/s` cold prefill @ 8K** (`961` @ 32K via `ml-explore/mlx#4802` INT8 NAX QMM).
+
+See **[BOTDEV.md](BOTDEV.md)** for full build steps (including `scripts/build-mlx-patches.txt`), exact launch commands (`./scripts/serve-twig.sh`, 512 GB lossless, and Full GLM-5.3), and **[UPSTREAM-CREDITS.md](UPSTREAM-CREDITS.md)** for full attributions. Upstream `ddalcu/mlx-serve` documentation follows below.
+
+---
+
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
 
 # MLX-Serve
