@@ -2438,9 +2438,10 @@ test "renderChatTemplate: GLM-5.3's own template renders requested reasoning eff
     const cfg = ChatConfig{ .chat_template = @embedFile("../../fixtures/glm53_chat_template.jinja"), .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
     const messages = [_]Message{ .{ .role = "system", .content = "Be brief." }, .{ .role = "user", .content = "hi" } };
     const cases = [_]struct { effort: ?[]const u8, line: []const u8 }{
-        .{ .effort = null, .line = "Reasoning Effort: Max" },
+        .{ .effort = null, .line = "Reasoning Effort: High" },
         .{ .effort = "max", .line = "Reasoning Effort: Max" },
         .{ .effort = "xhigh", .line = "Reasoning Effort: Max" },
+        .{ .effort = "ultra", .line = "Reasoning Effort: Max" },
         .{ .effort = "high", .line = "Reasoning Effort: High" },
         .{ .effort = "medium", .line = "Reasoning Effort: High" },
         .{ .effort = "low", .line = "Reasoning Effort: Low" },
@@ -2456,8 +2457,9 @@ test "renderChatTemplate: GLM-5.3's own template renders requested reasoning eff
         try testing.expect(std.mem.endsWith(u8, out, "<|user|>hi<|assistant|><think>"));
     }
     {
-        const off = try renderChatTemplate(testing.allocator, &messages, &cfg, null, null, false, "high", false);
+        const off = try renderChatTemplate(testing.allocator, &messages, &cfg, null, null, false, null, false);
         defer testing.allocator.free(off);
+        try testing.expect(std.mem.indexOf(u8, off, "<|system|>Reasoning Effort: Low") != null);
         try testing.expect(std.mem.endsWith(u8, off, "<|assistant|><think></think>"));
     }
     const calls = [_]ToolCall{.{ .id = "a", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}" }};
