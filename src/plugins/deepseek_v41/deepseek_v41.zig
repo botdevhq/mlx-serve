@@ -806,6 +806,7 @@ pub const Dec = struct {
     ds_bw: ?dkern.moe_fp4.Kernels = null,
     ds_bw_attn: ?mlx.mlx_fast_metal_kernel = null,
     ds_bw_in_proj: ?mlx.mlx_fast_metal_kernel = null,
+    ds_bw_in_proj_slim: ?mlx.mlx_fast_metal_kernel = null,
     ds_bw_head_norm: ?mlx.mlx_fast_metal_kernel = null,
     moe_down: ?mlx.mlx_fast_metal_kernel = null,
     /// `dkern.moe_down.probe`'s output rows a threadgroup on this GPU.
@@ -821,6 +822,7 @@ pub const Dec = struct {
             d.ds_bw = try dkern.moe_fp4.buildVariant(cfg.dsv4_swiglu_limit, true);
             d.ds_bw_attn = try buildKernel("dsv41_stage_bw_attention", &ATTN_DEC_INS, &.{"out"}, ATTN_DEC_SOURCE, UNROPE_HEADER ++ "\n#define DSPARK_FULL_WINDOW 1\n");
             d.ds_bw_in_proj = try dkern.in_proj.buildDraftProjection();
+            d.ds_bw_in_proj_slim = try dkern.in_proj.buildDraftProjectionSlim();
             d.ds_bw_head_norm = try dkern.in_proj.buildHeadNorm();
         }
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
@@ -842,7 +844,7 @@ pub const Dec = struct {
         if (d.ds_fp4) |k| k.deinit();
         if (d.ds_bw) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
-        inline for (.{ d.ds_bw_attn, d.ds_bw_in_proj, d.ds_bw_head_norm, d.wq_b, d.attn, d.attn_cur, d.wo_a, d.wo_a_fast, d.moe_down }) |k| if (k) |kern| {
+        inline for (.{ d.ds_bw_attn, d.ds_bw_in_proj, d.ds_bw_in_proj_slim, d.ds_bw_head_norm, d.wq_b, d.attn, d.attn_cur, d.wo_a, d.wo_a_fast, d.moe_down }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
@@ -1074,9 +1076,9 @@ fn outputHead(sc: *Scope, m: *const Dsv41Model, h: A, exact: bool, fused: bool) 
 
 pub const exact_group_max_slots: usize = 4;
 
-/// The M5 verify probe covers at most eight total rows. A wider kernel alone does not extend that proof.
+/// Maximum total rows in an `--exact-group-verify` pass (`6` at `--dec-rows 6`, up to `16` at `--dec-rows 8`).
 pub fn exactGroupRows() usize {
-    return @min(8, dkern.rowsCap());
+    return dkern.exactBatchRowsCap();
 }
 
 /// End a group's verify span before a later row wraps onto physical row zero.
@@ -7650,8 +7652,8 @@ fn engramApplyRows(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A
         var parts: [exact_batch_max_slots]A = undefined;
         for (0..L) |r| parts[r] = try e.wkv.apply(sc, try row1(sc, inp, r));
         break :blk try sc.concat(parts[0..L], 0);
-    } else if (vexact.on(.engram, L) and L <= dkern.max_rows) blk: {
-        var parts: [dkern.max_rows]A = undefined;
+    } else if (vexact.on(.engram, L) and L <= exact_batch_max_slots) blk: {
+        var parts: [exact_batch_max_slots]A = undefined;
         for (0..L) |r| parts[r] = try e.wkv.apply(sc, try row1(sc, inp, r));
         break :blk try sc.concat(parts[0..L], 0);
     } else try e.wkv.apply(sc, inp);
@@ -10912,7 +10914,12 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         // ffnfast selects different router math above two rows. Keep the solo FFN in that mode.
         if (all_wo_a and !(sp.L > 2 and dkern.ffn_in.fusionListed("ffnfast"))) if (try ffnInFused(sc, m, ly, try sc.concat(oa[0..n], 0), x, &w.sa)) |f| {
             if (m.hybrid) |hy| try hybridCount(sc, m, hy, li, f.idx);
-            const y = if (m.hybrid) |hy| try hybridFused(sc, m, hy, li, f.h2, f.idx, f.wts, f.x1, &f.sf) else null;
+            const y = if (m.hybrid) |hy|
+                try hybridFused(sc, m, hy, li, f.h2, f.idx, f.wts, f.x1, &f.sf)
+            else if (sp.L <= dkern.rowsCap())
+                try ffnDecode(sc, m, ly, f.h2, f.idx, f.wts, f.x1, &f.sf)
+            else
+                null;
             if (y != null) {
                 vexact.put("L{d}.batch.routes", .{li}, f.idx);
                 if (states[0].verify == null and !m.exact_batch_logged[n - 2]) {
@@ -11210,32 +11217,39 @@ fn draftRead(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, t1: u32, 
 /// its own window of committed main rows, and the Markov chain steps every state's row at once. `keep_logits` also
 /// copies the Markov-biased rows to the host (a sharded draft has no whole row to copy).
 pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
+    return dsparkDraftBatchedWithBlock(m, gpa, states, gens, t1s, m.draftBlock(), keep_logits, out);
+}
+
+/// Like `dsparkDraftBatched`, capping each slot's draft width to `block` (1..`m.draftBlock()`) so batched
+/// group drafting stays inside the fused stage kernels (`N * B <= exactBatchRowsCap()`).
+pub fn dsparkDraftBatchedWithBlock(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, draft_block: usize, keep_logits: bool, out: []DsparkDraft) !void {
     if (states.len == 0 or gens.len != states.len or t1s.len != states.len) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
     for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
-    if (agreed(states)) return draftBatchedUnder(m, gpa, states, gens, t1s, keep_logits, out, states[0].ablation);
+    const B = if (m.draft_shard) m.draftBlock() else std.math.clamp(draft_block, 1, m.draftBlock());
+    if (agreed(states)) return draftBatchedUnder(m, gpa, states, gens, t1s, B, keep_logits, out, states[0].ablation);
     // States under different ablations draft one at a time, each under its own.
     var made: usize = 0;
     errdefer for (out[0..made]) |*o| o.deinit(gpa);
     for (0..states.len) |k| {
-        try draftBatchedUnder(m, gpa, states[k..][0..1], gens[k..][0..1], t1s[k..][0..1], keep_logits, out[k..][0..1], states[k].ablation);
+        try draftBatchedUnder(m, gpa, states[k..][0..1], gens[k..][0..1], t1s[k..][0..1], B, keep_logits, out[k..][0..1], states[k].ablation);
         made += 1;
     }
 }
 
 /// `dsparkDraftBatched` of states that ablate alike, under their `ablation`.
-fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft, ablation: ?abl.Ablation) !void {
+fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, B: usize, keep_logits: bool, out: []DsparkDraft, ablation: ?abl.Ablation) !void {
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
     if (m.draft_shard) try tpDraft(m, states, gens, t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const g = try batchGraph(&sc, m, gpa, states, t1s, keep_logits);
+    const g = try batchGraphWithBlock(&sc, m, gpa, states, t1s, B, keep_logits);
     var ev = [_]A{ g.ids, g.conf, g.logits };
     try evalAll(&ev);
-    try readDrafts(m, gpa, g, t1s, keep_logits, out);
+    try readDraftsWithBlock(m, gpa, g, t1s, B, keep_logits, out);
 }
 
 /// Rank 0 of a sharded draft: the states it drafts and their first tokens to every other rank, before its first sum.
@@ -11272,8 +11286,11 @@ fn wantsConfidence(m: *const Dsv41Model) bool {
 }
 
 pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, t1s: []const u32, keep_logits: bool) !BatchGraph {
+    return batchGraphWithBlock(sc, m, gpa, states, t1s, m.draftBlock(), keep_logits);
+}
+
+fn batchGraphWithBlock(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, t1s: []const u32, B: usize, keep_logits: bool) !BatchGraph {
     const c = &m.cfg;
-    const B = m.draftBlock();
     const N = states.len;
     const ids = try gpa.alloc(i32, N * B);
     defer gpa.free(ids);
@@ -11290,11 +11307,10 @@ pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []
     const firsts = try gpa.alloc(i32, N);
     defer gpa.free(firsts);
     for (firsts, t1s) |*f, t| f.* = @intCast(t);
-    return draftTail(sc, m, x, pre, try sc.ints(firsts, &.{ci(N)}), wantsConfidence(m), keep_logits);
+    return draftTailWithBlock(sc, m, x, pre, try sc.ints(firsts, &.{ci(N)}), B, wantsConfidence(m), keep_logits);
 }
 
-fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: []const u32, keep_logits: bool, out: []DsparkDraft) !void {
-    const B = m.draftBlock();
+fn readDraftsWithBlock(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: []const u32, B: usize, keep_logits: bool, out: []DsparkDraft) !void {
     const N = t1s.len;
     const want_conf = wantsConfidence(m);
     const data = mlx.mlx_array_data_int32(g.ids) orelse return error.NoData;
@@ -11330,11 +11346,14 @@ fn readDrafts(m: *const Dsv41Model, gpa: std.mem.Allocator, g: BatchGraph, t1s: 
 /// (greedy), and the confidence head's logit per position when asked. A sharded draft projects this rank's rows of
 /// the head and the Markov head, and each step's token is the best of every rank's (`vocabArgmax`).
 pub fn draftTail(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, want_conf: bool, keep_logits: bool) !BatchGraph {
+    return draftTailWithBlock(sc, m, x, pre, firsts, m.draftBlock(), want_conf, keep_logits);
+}
+
+fn draftTailWithBlock(sc: *Scope, m: *const Dsv41Model, x: A, pre: A, firsts: A, B: usize, want_conf: bool, keep_logits: bool) !BatchGraph {
     const ds = &m.dspark.?;
-    const B = m.draftBlock();
     const N = dim(x, 0) / B;
     const d = m.cfg.hidden_size;
-    const head_rows = if (N == 1 and dkern.ffn_in.fusionListed("stagebw") and m.dec.ds_bw_head_norm != null)
+    const head_rows = if (dkern.ffn_in.fusionListed("stagebw") and m.dec.ds_bw_head_norm != null)
         try dkern.in_proj.headNorm(sc, m.dec.ds_bw_head_norm.?, x, pre, ds.norm, try hcEps(sc, m))
     else null;
     const flat = if (head_rows) |v| v[1] else try hcCollapse(sc, x, pre);
@@ -11415,26 +11434,41 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
 
 const StageAttention = struct { heads: A, sp: Split };
 
-fn stageInputFused(sc: *Scope, m: *Dsv41Model, ly: *const Layer, li: usize, x: A, pre: A, p0: usize) !?dkern.wq_b.Out {
+fn stageInputFused(sc: *Scope, m: *Dsv41Model, ly: *const Layer, li: usize, x: A, pre: A, states: []const *State, B: usize) !?dkern.wq_b.Out {
     const rows = dim(x, 0);
-    if (m.qat_off or m.act != .bfloat16 or rows > dkern.rowsCap() or m.cfg.dsv4_q_lora_rank != 1280 or m.cfg.head_dim != 512) return null;
+    if (m.qat_off or m.act != .bfloat16 or rows > dkern.exactBatchRowsCap() or rows > region_rows or m.cfg.dsv4_q_lora_rank != 1280 or m.cfg.head_dim != 512) return null;
     const main = m.dec.ds_bw_in_proj orelse return null;
+    const slim = m.dec.ds_bw_in_proj_slim orelse return null;
     const ip = m.dec.in_proj orelse return null;
     const wqb = m.dec.wq_b orelse return null;
-    const stage = dkern.in_proj.Kernels{ .main = main, .stage = ip.stage, .tiled = ip.tiled };
+    const stage = dkern.in_proj.Kernels{ .main = main, .stage = ip.stage, .tiled = slim };
     const out = (try dkern.in_proj.draftProjection(sc, stage, m, ly, x, pre)) orelse return null;
-    return dkern.wq_b.run(sc, m, wqb, ly, li, out.qa, out.kv, out.z, try dkern.wq_b.rowsAt(sc, p0, rows));
+    const pos = if (states.len == 1)
+        try dkern.wq_b.rowsAt(sc, states[0].n, rows)
+    else blk: {
+        var buf: [region_rows]i32 = undefined;
+        for (states, 0..) |st, k| {
+            for (0..B) |r| buf[k * B + r] = @intCast(st.n + r);
+        }
+        break :blk try sc.ints(buf[0..rows], &.{ci(rows)});
+    };
+    return dkern.wq_b.run(sc, m, wqb, ly, li, out.qa, out.kv, out.z, pos);
 }
 
 fn stageAttention(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: A, pre: A, B: usize) !StageAttention {
-    if (states.len == 1 and dkern.ffn_in.fusionListed("stagebw")) {
-        const st = states[0];
+    if (dkern.ffn_in.fusionListed("stagebw")) {
         const layer = &m.layers[li];
-        if (try stageInputFused(sc, m, layer, li, x, pre, st.n)) |wq| {
-            const window = @min(m.cfg.sliding_window, st.n);
-            const keys = try st.ds[li - m.n_layers].read(sc, st.n - window, st.n);
-            const heads = try dsparkRopedHeads(sc, m, layer, .{ .q = wq.q, .kv = wq.kv_row, .qr = none }, keys, st.n, try sc.i(ci(st.n)));
-            return .{ .heads = heads, .sp = wq.sa };
+        if (try stageInputFused(sc, m, layer, li, x, pre, states, B)) |wq| {
+            const heads = try m.gpa.alloc(A, states.len);
+            defer m.gpa.free(heads);
+            for (states, heads, 0..) |st, *o, k| {
+                const window = @min(m.cfg.sliding_window, st.n);
+                const keys = try st.ds[li - m.n_layers].read(sc, st.n - window, st.n);
+                const q_k = if (states.len == 1) wq.q else try sc.slice(wq.q, 0, k * B, (k + 1) * B);
+                const kv_k = if (states.len == 1) wq.kv_row else try sc.slice(wq.kv_row, 0, k * B, (k + 1) * B);
+                o.* = try dsparkRopedHeads(sc, m, layer, .{ .q = q_k, .kv = kv_k, .qr = none }, keys, st.n, try sc.i(ci(st.n)));
+            }
+            return .{ .heads = if (states.len == 1) heads[0] else try sc.concat(heads, 0), .sp = wq.sa };
         }
     }
     const si = li - m.n_layers;
@@ -11455,7 +11489,7 @@ fn stageAttention(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize,
 pub fn stageMoeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, x1: A, sp: *const Split) !?A {
     const bw = dkern.ffn_in.fusionListed("stagebw");
     if (!bw and !dkern.ffn_in.fusionListed("stagefp4")) return null;
-    if (dim(h, 0) > dkern.rowsCap() or !mlx.streamIsGpu(sc.s)) return null;
+    if (dim(h, 0) > dkern.exactBatchRowsCap() or !mlx.streamIsGpu(sc.s)) return null;
     const r = try route(sc, m, ly, h, none);
     const uidx = try sc.astype(r.idx, .uint32);
     const kf = (if (bw and dkern.moe_fp4.bwShapeActive(dim(h, 0), dim(uidx, 1))) m.dec.ds_bw else m.dec.ds_fp4) orelse return null;
@@ -11575,6 +11609,59 @@ pub fn benchVerify(m: *Dsv41Model, gpa: std.mem.Allocator, ctx_len: usize, chunk
         out.verify_ms[r - 1] = medianMs(times);
     }
     return out;
+}
+
+/// Pre-compile exact-group verify (`R = 2..exactGroupRows()`) and batched stage draft (`N = 2..exact_group_max_slots`)
+/// Metal pipelines at startup (`--dspark-warm --exact-group-verify`) so the first concurrent batch pays no JIT stall.
+pub fn warmExactGroup(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
+    if (!exactGroupVerify(m)) return;
+    const row_cap = exactGroupRows();
+    if (row_cap < 2) return;
+    const max_n = @min(exact_group_max_slots, row_cap);
+    var sts: [exact_group_max_slots]State = undefined;
+    var inited: usize = 0;
+    defer for (sts[0..inited]) |*st| st.deinit();
+    var ids: [64]u32 = undefined;
+    const hi: u64 = @min(m.vocab, 100_000);
+    const lo: u64 = @min(1000, hi / 2);
+    var rng: u64 = 0x517CC1B727220A95;
+    for (&ids) |*t| {
+        rng = rng *% 6364136223846793005 +% 1442695040888963407;
+        t.* = @intCast(lo + (rng >> 33) % (hi - lo));
+    }
+    for (0..max_n) |k| {
+        sts[k] = try initState(m, gpa);
+        inited += 1;
+        const l = try extend(m, gpa, &sts[k], ids[0..64], .last);
+        defer _ = mlx.mlx_array_free(l);
+        try mlx.check(mlx.mlx_array_eval(l));
+    }
+    var ptrs: [exact_group_max_slots]*State = undefined;
+    var gens: [exact_group_max_slots]u64 = undefined;
+    var t1s: [exact_group_max_slots]u32 = undefined;
+    for (0..max_n) |k| {
+        ptrs[k] = &sts[k];
+        gens[k] = @as(u64, k) + 1;
+        t1s[k] = ids[k];
+    }
+    if (m.n_mtp > 0) {
+        for (2..max_n + 1) |n| {
+            const draft_block = @min(m.draftBlock(), @max(@as(usize, 1), row_cap / n));
+            var out: [exact_group_max_slots]DsparkDraft = undefined;
+            try dsparkDraftBatchedWithBlock(m, gpa, ptrs[0..n], gens[0..n], t1s[0..n], draft_block, false, out[0..n]);
+            for (out[0..n]) |*d| d.deinit(gpa);
+        }
+    }
+    const zero_acc = [_]u32{ 0, 0 };
+    for (2..row_cap + 1) |R| {
+        const c0 = R / 2;
+        const c1 = R - c0;
+        const chunks = [_][]const u32{ ids[0..c0], ids[c0 .. c0 + c1] };
+        const logits = try extendBatched(m, gpa, ptrs[0..2], gens[0..2], &chunks, true);
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_array_eval(logits));
+        try finishGroupVerify(m, gpa, ptrs[0..2], &zero_acc);
+    }
 }
 
 pub fn benchJson(gpa: std.mem.Allocator, r: *const BenchResult) ![]u8 {

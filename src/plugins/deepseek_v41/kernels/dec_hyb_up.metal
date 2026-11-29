@@ -32,11 +32,12 @@ const bool is_hot = (bank[e] == 0u);
 #endif
 if constexpr (DEDUP != 0) {
   if (is_hot) {
-    uint picks[R];
+    constexpr int MAX_G = R < 8 ? R : 8;
+    uint picks[MAX_G];
 #ifdef DEC_HYB_HOT_ONLY
-    const uint count = dec_hyb_ballot_hot<TOPK * R, R>(inds, rowof, u, uint(row), lane, picks);
+    const uint count = dec_hyb_ballot_hot<TOPK * R, MAX_G>(inds, rowof, u, uint(row), lane, picks);
 #else
-    const uint count = dec_hyb_ballot_mixed<TOPK * R, R>(inds, bank, rowof, u, uint(row), lane, picks);
+    const uint count = dec_hyb_ballot_mixed<TOPK * R, MAX_G>(inds, bank, rowof, u, uint(row), lane, picks);
 #endif
     if (count == 0u) return;
     if (count == 1u) {
@@ -46,7 +47,7 @@ if constexpr (DEDUP != 0) {
       if (lane == 0) out[(r * (TOPK + 1) + u % TOPK) * N + n_col] = dec_up_act<T>(acc[0], acc[1], lim[0], wts[u]);
       return;
     }
-    dec_hyb_dedup_up_dispatch<K, N, TOPK, R, T>(wg, sg, wu, su, row_g, row_u, x, picks, count, n_col, lane, wts, lim[0], out);
+    dec_hyb_dedup_up_dispatch<K, N, TOPK, MAX_G, T>(wg, sg, wu, su, row_g, row_u, x, picks, count, n_col, lane, wts, lim[0], out);
     return;
   }
 }

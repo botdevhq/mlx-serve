@@ -1495,7 +1495,7 @@ fn runExactGroupStreams(p: *Served, sampled: bool) !void {
             if (sampled and n > 1) try testing.expectEqual(end + 1, gens[k].sampling.draw);
             if (n > 1 and end < limits[k] and refs[k][end] != gens[k].next_token_id) return error.GroupNextTokenDiffers;
         }
-        if (n > 1) try testing.expect(kept <= 8);
+        if (n > 1) try testing.expect(kept <= @import("../deepseek_v41/deepseek_v41.zig").exactGroupRows());
     }
     for (seen[2..5]) |yes| try testing.expect(yes);
     try testing.expect(gens[0].dspark_copies > 0 and gens[0].dspark_copy_accepted > 0);

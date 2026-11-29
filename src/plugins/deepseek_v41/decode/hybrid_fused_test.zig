@@ -467,7 +467,7 @@ fn routesUpTo8(sc: *dsv41.Scope, rnd: std.Random, R: usize, mode: RoutePat, idx_
             for (0..R * TOPK) |i| idx_out[i] = @intCast(i % E);
         },
     }
-    var w: [8 * TOPK]f32 = undefined;
+    var w: [16 * TOPK]f32 = undefined;
     for (w[0 .. R * TOPK]) |*v| v.* = 0.05 + rnd.float(f32) * 0.4;
     return .{
         .idx = try u32s(sc, idx_out[0 .. R * TOPK], &.{ @intCast(R), TOPK }),
@@ -475,13 +475,17 @@ fn routesUpTo8(sc: *dsv41.Scope, rnd: std.Random, R: usize, mode: RoutePat, idx_
     };
 }
 
-test "dsv41 dec-hyb-dedup: bit-identical across R=1..8, all-hot/mixed/all-cold, BW 0/1, aliased rowof, permuted overlap, same-row duplicates, and 1-row independence" {
+test "dsv41 dec-hyb-dedup: bit-identical across R=1..16, all-hot/mixed/all-cold, BW 0/1, aliased rowof, permuted overlap, same-row duplicates, and 1-row independence" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const env = @import("../../../env.zig");
     const ov_bw = env.override(.MLX_SERVE_DSV41_DEC_BW, null);
     defer ov_bw.restore();
     const ov_dd = env.override(.MLX_SERVE_DSV41_DEC_HYB_DEDUP, null);
     defer ov_dd.restore();
+    const ov_eg = env.override(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY, "1");
+    defer ov_eg.restore();
+    const ov_dr = env.override(.MLX_SERVE_DSV41_DEC_ROWS, "8");
+    defer ov_dr.restore();
 
     // Parser and R=1 / bounds guards
     try testing.expectEqual(@as(u8, 0), try hf.parseDedup("off"));
@@ -498,12 +502,12 @@ test "dsv41 dec-hyb-dedup: bit-identical across R=1..8, all-hot/mixed/all-cold, 
     env.set(.MLX_SERVE_DSV41_DEC_HYB_DEDUP, "1");
     try testing.expect(!hf.dedupUp(1, TOPK));
     try testing.expect(!hf.dedupDown(1, TOPK));
-    for (2..9) |R| {
+    for (2..17) |R| {
         try testing.expect(hf.dedupUp(R, TOPK));
         try testing.expect(hf.dedupDown(R, TOPK));
     }
-    try testing.expect(!hf.dedupUp(8, 9)); // 72 > 64 falls back safely
-    try testing.expect(!hf.dedupDown(8, 9));
+    try testing.expect(!hf.dedupUp(16, 9)); // 144 > 128 falls back safely
+    try testing.expect(!hf.dedupDown(16, 9));
     env.unset(.MLX_SERVE_DSV41_DEC_HYB_DEDUP);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -542,7 +546,7 @@ test "dsv41 dec-hyb-dedup: bit-identical across R=1..8, all-hot/mixed/all-cold, 
         .{ .name = "all-cold", .b = b_cold },
     };
 
-    for (1..9) |R| {
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 }) |R| {
         const x = try floats(&sc, a, rnd, &.{ @intCast(R), K }, 0.5, .bfloat16);
         const x1 = try floats(&sc, a, rnd, &.{ @intCast(R), HC, K }, 0.5, .bfloat16);
         const sp: dsv41.Split = .{
@@ -556,7 +560,7 @@ test "dsv41 dec-hyb-dedup: bit-identical across R=1..8, all-hot/mixed/all-cold, 
             &.{ .random, .same_permuted, .same_all };
 
         for (patterns) |pat| {
-            var ids: [8 * TOPK]u32 = undefined;
+            var ids: [16 * TOPK]u32 = undefined;
             const rt = try routesUpTo8(&sc, rnd, R, pat, &ids);
             for (bank_cases) |bc| {
                 for ([_]?[*:0]const u8{ null, "1" }) |bw_val| {

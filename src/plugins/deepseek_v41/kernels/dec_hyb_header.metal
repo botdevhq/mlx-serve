@@ -82,32 +82,73 @@ inline float dec_hyb_fp4_down_bw(const device uint32_t* w, const device uint8_t*
   return acc;
 }
 
-// 64-bit ballot over PICKS <= 64 slots for colliding hot-bank physical rows.
+// 128-bit ballot helpers for PICKS <= 128 slots (`R = 2..16`, `TOPK = 6` -> 96 picks).
+inline uint dec_hyb_pop128(ulong lo, ulong hi) {
+  return popcount(uint(lo)) + popcount(uint(lo >> 32)) + popcount(uint(hi)) + popcount(uint(hi >> 32));
+}
+
+inline uint dec_hyb_ctz128(ulong lo, ulong hi) {
+  if (lo != 0ul) {
+    const uint w = uint(lo);
+    return w != 0u ? ctz(w) : (32u + ctz(uint(lo >> 32)));
+  }
+  const uint w = uint(hi);
+  return 64u + (w != 0u ? ctz(w) : (32u + ctz(uint(hi >> 32))));
+}
+
+inline void dec_hyb_clear_lsb128(thread ulong& lo, thread ulong& hi) {
+  if (lo != 0ul) lo &= lo - 1ul;
+  else hi &= hi - 1ul;
+}
+
+inline void dec_hyb_prev_mask128(ulong m_lo, ulong m_hi, uint pick, thread ulong& p_lo, thread ulong& p_hi) {
+  if (pick < 64u) {
+    p_lo = m_lo & ((1ul << pick) - 1ul);
+    p_hi = 0ul;
+  } else {
+    p_lo = m_lo;
+    p_hi = m_hi & ((1ul << (pick - 64u)) - 1ul);
+  }
+}
+
+// 128-bit ballot over PICKS <= 128 slots for colliding hot-bank physical rows.
 // The first slot of each group of up to MAX_G occurrences returns count > 0 and fills picks[0..count-1];
 // every non-leader returns 0. Handles aliased expert IDs (same physical rowof) and repeated picks (> MAX_G
 // splits cleanly into disjoint MAX_G-sized groups).
 template <int PICKS, int MAX_G>
 inline uint dec_hyb_ballot_hot(const device uint32_t* inds, const device uint32_t* rowof,
                                uint pick, uint target_row, uint lane, thread uint (&picks)[MAX_G]) {
-  const uint m_lo = uint(static_cast<simd_vote::vote_t>(
+  const uint m0 = uint(static_cast<simd_vote::vote_t>(
       simd_ballot(lane < uint(PICKS) && rowof[inds[lane]] == target_row)));
-  uint m_hi = 0u;
+  uint m1 = 0u, m2 = 0u, m3 = 0u;
   if constexpr (PICKS > 32) {
     const uint p = lane + 32u;
-    m_hi = uint(static_cast<simd_vote::vote_t>(
+    m1 = uint(static_cast<simd_vote::vote_t>(
         simd_ballot(p < uint(PICKS) && rowof[inds[p]] == target_row)));
   }
-  const ulong mask = ulong(m_lo) | (ulong(m_hi) << 32);
-  const ulong previous = mask & ((1ul << pick) - 1ul);
-  const uint prev_count = popcount(uint(previous)) + popcount(uint(previous >> 32));
+  if constexpr (PICKS > 64) {
+    const uint p = lane + 64u;
+    m2 = uint(static_cast<simd_vote::vote_t>(
+        simd_ballot(p < uint(PICKS) && rowof[inds[p]] == target_row)));
+  }
+  if constexpr (PICKS > 96) {
+    const uint p = lane + 96u;
+    m3 = uint(static_cast<simd_vote::vote_t>(
+        simd_ballot(p < uint(PICKS) && rowof[inds[p]] == target_row)));
+  }
+  const ulong mask_lo = ulong(m0) | (ulong(m1) << 32);
+  const ulong mask_hi = ulong(m2) | (ulong(m3) << 32);
+  ulong prev_lo, prev_hi;
+  dec_hyb_prev_mask128(mask_lo, mask_hi, pick, prev_lo, prev_hi);
+  const uint prev_count = dec_hyb_pop128(prev_lo, prev_hi);
   if (prev_count % uint(MAX_G) != 0u) return 0u;
-  ulong rest = mask & ~previous;
-  const uint rest_count = popcount(uint(rest)) + popcount(uint(rest >> 32));
+  ulong rest_lo = mask_lo & ~prev_lo;
+  ulong rest_hi = mask_hi & ~prev_hi;
+  const uint rest_count = dec_hyb_pop128(rest_lo, rest_hi);
   const uint count = min(uint(MAX_G), rest_count);
   for (uint i = 0u; i < count; ++i) {
-    const uint lo = uint(rest);
-    picks[i] = lo != 0u ? ctz(lo) : (32u + ctz(uint(rest >> 32)));
-    rest &= rest - 1ul;
+    picks[i] = dec_hyb_ctz128(rest_lo, rest_hi);
+    dec_hyb_clear_lsb128(rest_lo, rest_hi);
   }
   return count;
 }
@@ -115,57 +156,67 @@ inline uint dec_hyb_ballot_hot(const device uint32_t* inds, const device uint32_
 template <int PICKS, int MAX_G>
 inline uint dec_hyb_ballot_mixed(const device uint32_t* inds, const device uint32_t* bank, const device uint32_t* rowof,
                                  uint pick, uint target_row, uint lane, thread uint (&picks)[MAX_G]) {
-  const uint m_lo = uint(static_cast<simd_vote::vote_t>(
+  const uint m0 = uint(static_cast<simd_vote::vote_t>(
       simd_ballot(lane < uint(PICKS) && bank[inds[lane]] == 0u && rowof[inds[lane]] == target_row)));
-  uint m_hi = 0u;
+  uint m1 = 0u, m2 = 0u, m3 = 0u;
   if constexpr (PICKS > 32) {
     const uint p = lane + 32u;
-    m_hi = uint(static_cast<simd_vote::vote_t>(
+    m1 = uint(static_cast<simd_vote::vote_t>(
         simd_ballot(p < uint(PICKS) && bank[inds[p]] == 0u && rowof[inds[p]] == target_row)));
   }
-  const ulong mask = ulong(m_lo) | (ulong(m_hi) << 32);
-  const ulong previous = mask & ((1ul << pick) - 1ul);
-  const uint prev_count = popcount(uint(previous)) + popcount(uint(previous >> 32));
+  if constexpr (PICKS > 64) {
+    const uint p = lane + 64u;
+    m2 = uint(static_cast<simd_vote::vote_t>(
+        simd_ballot(p < uint(PICKS) && bank[inds[p]] == 0u && rowof[inds[p]] == target_row)));
+  }
+  if constexpr (PICKS > 96) {
+    const uint p = lane + 96u;
+    m3 = uint(static_cast<simd_vote::vote_t>(
+        simd_ballot(p < uint(PICKS) && bank[inds[p]] == 0u && rowof[inds[p]] == target_row)));
+  }
+  const ulong mask_lo = ulong(m0) | (ulong(m1) << 32);
+  const ulong mask_hi = ulong(m2) | (ulong(m3) << 32);
+  ulong prev_lo, prev_hi;
+  dec_hyb_prev_mask128(mask_lo, mask_hi, pick, prev_lo, prev_hi);
+  const uint prev_count = dec_hyb_pop128(prev_lo, prev_hi);
   if (prev_count % uint(MAX_G) != 0u) return 0u;
-  ulong rest = mask & ~previous;
-  const uint rest_count = popcount(uint(rest)) + popcount(uint(rest >> 32));
+  ulong rest_lo = mask_lo & ~prev_lo;
+  ulong rest_hi = mask_hi & ~prev_hi;
+  const uint rest_count = dec_hyb_pop128(rest_lo, rest_hi);
   const uint count = min(uint(MAX_G), rest_count);
   for (uint i = 0u; i < count; ++i) {
-    const uint lo = uint(rest);
-    picks[i] = lo != 0u ? ctz(lo) : (32u + ctz(uint(rest >> 32)));
-    rest &= rest - 1ul;
+    picks[i] = dec_hyb_ctz128(rest_lo, rest_hi);
+    dec_hyb_clear_lsb128(rest_lo, rest_hi);
   }
   return count;
 }
 
-// Register-slim MXFP8 shared gate/up over R rows: bit-identical to `dec_up_shared` (exact same unit, word,
-// FMA, scale, and simd_sum order) while doing gate then up sequentially so peak registers stay low for all
-// routed simdgroups sharing this PSO.
-template <int R, int K, int N, typename T>
-inline void dec_hyb_up_shared_slim(const device uint32_t* sw, const device uint8_t* ss, uint n,
-                                   const device T* x, uint lane, thread float (&acc)[R][2]) {
+// Register-slim MXFP8 shared gate/up over a chunk of NR <= 8 rows starting at r_base: bit-identical to `dec_up_shared`.
+template <int NR, int R, int K, int N, typename T>
+inline void dec_hyb_up_shared_chunk(const device uint32_t* sw, const device uint8_t* ss, uint n,
+                                    const device T* x, uint lane, int r_base, thread float (&acc)[R][2]) {
   constexpr uint KWS = K / 4, KGS = K / 32, UPL = K / 1024;
   for (int wr = 0; wr < 2; ++wr) {
     const size_t wbase = size_t(n + uint(wr) * uint(N)) * KWS + lane * 8;
     const size_t sbase = size_t(n + uint(wr) * uint(N)) * KGS + lane;
-    float a[R];
+    float a[NR];
 #pragma unroll
-    for (int r = 0; r < R; ++r) a[r] = 0.0f;
+    for (int r = 0; r < NR; ++r) a[r] = 0.0f;
 #pragma unroll
     for (uint k = 0; k < UPL; ++k) {
       const uint e = uint(ss[sbase + 32 * k]);
       const float f = as_type<float>(e == 0u ? 0x400000u : (e << 23)) * 256.0f;
       const device uint2* qp = (const device uint2*)(sw + wbase + size_t(k) * 256);
-      float dq[R];
+      float dq[NR];
 #pragma unroll
-      for (int r = 0; r < R; ++r) dq[r] = 0.0f;
+      for (int r = 0; r < NR; ++r) dq[r] = 0.0f;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
         const uint2 q = qp[c];
         const float4 w0 = dec_up_e4m3x4(q.x), w1 = dec_up_e4m3x4(q.y);
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-          const uint4 xq = ((const device uint4*)(x + size_t(r) * K))[(32 * k + lane) * 4 + c];
+        for (int r = 0; r < NR; ++r) {
+          const uint4 xq = ((const device uint4*)(x + size_t(r_base + r) * K))[(32 * k + lane) * 4 + c];
           const float xf[8] = {
               dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1),
               dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)
@@ -180,10 +231,22 @@ inline void dec_hyb_up_shared_slim(const device uint32_t* sw, const device uint8
         }
       }
 #pragma unroll
-      for (int r = 0; r < R; ++r) a[r] = fma(f, dq[r], a[r]);
+      for (int r = 0; r < NR; ++r) a[r] = fma(f, dq[r], a[r]);
     }
 #pragma unroll
-    for (int r = 0; r < R; ++r) acc[r][wr] = simd_sum(a[r]);
+    for (int r = 0; r < NR; ++r) acc[r_base + r][wr] = simd_sum(a[r]);
+  }
+}
+
+// Register-slim MXFP8 shared gate/up over R rows: chunks into <= 8 rows so peak PSO registers stay low up to R=16.
+template <int R, int K, int N, typename T>
+inline void dec_hyb_up_shared_slim(const device uint32_t* sw, const device uint8_t* ss, uint n,
+                                   const device T* x, uint lane, thread float (&acc)[R][2]) {
+  if constexpr (R <= 8) {
+    dec_hyb_up_shared_chunk<R, R, K, N, T>(sw, ss, n, x, lane, 0, acc);
+  } else {
+    dec_hyb_up_shared_chunk<8, R, K, N, T>(sw, ss, n, x, lane, 0, acc);
+    dec_hyb_up_shared_chunk<R - 8, R, K, N, T>(sw, ss, n, x, lane, 8, acc);
   }
 }
 
@@ -327,12 +390,11 @@ inline void dec_hyb_dedup_up_dispatch(const device uint32_t* wg, const device ui
   }
 }
 
-// One hot MXFP4 down column across M colliding picks (lowest M bits of `rest`): reads and decodes each unit once,
-// reduces each pick in exact `dec_hyb_down` lane order, and scatters to `part`. Keeps only `xoff[M]` live in the
-// hot loop (re-extracting row/pick from `rest` at epilogue) to minimize register pressure and maximize occupancy.
+// One hot MXFP4 down column across M colliding picks (lowest M bits of `(rest_lo, rest_hi)`): reads and decodes each
+// unit once, reduces each pick in exact `dec_hyb_down` lane order, and scatters to `part`.
 template <int K, int TOPK, int NC, int M, typename T>
 inline void dec_hyb_dedup_down_task(const device uint32_t* wd, const device uint8_t* sd, size_t row,
-                                    const device T* x, ulong rest, uint lane,
+                                    const device T* x, ulong rest_lo, ulong rest_hi, uint lane,
                                     threadgroup float* part) {
   constexpr uint NU = K / 32;
   const device uint4* wp = (const device uint4*)(wd + row * (K / 8));
@@ -341,12 +403,11 @@ inline void dec_hyb_dedup_down_task(const device uint32_t* wd, const device uint
   const uint step = 32u / uint(NC);
   uint xoff[M];
   {
-    ulong tmp = rest;
+    ulong t_lo = rest_lo, t_hi = rest_hi;
 #pragma unroll
     for (int i = 0; i < M; ++i) {
-      const uint lo = uint(tmp);
-      const uint s = lo != 0u ? ctz(lo) : (32u + ctz(uint(tmp >> 32)));
-      tmp &= tmp - 1ul;
+      const uint s = dec_hyb_ctz128(t_lo, t_hi);
+      dec_hyb_clear_lsb128(t_lo, t_hi);
       xoff[i] = ((s / uint(TOPK)) * uint(TOPK + 1) + (s % uint(TOPK))) * uint(K / 8);
     }
   }
@@ -377,12 +438,11 @@ inline void dec_hyb_dedup_down_task(const device uint32_t* wd, const device uint
 #pragma unroll
     for (int i = 0; i < M; ++i) acc[i] = fma(sc, d[i], acc[i]);
   }
-  ulong tmp = rest;
+  ulong t_lo = rest_lo, t_hi = rest_hi;
 #pragma unroll
   for (int i = 0; i < M; ++i) {
-    const uint lo = uint(tmp);
-    const uint s = lo != 0u ? ctz(lo) : (32u + ctz(uint(tmp >> 32)));
-    tmp &= tmp - 1ul;
+    const uint s = dec_hyb_ctz128(t_lo, t_hi);
+    dec_hyb_clear_lsb128(t_lo, t_hi);
     float a = acc[i];
 #pragma unroll
     for (uint sh = 16u; sh >= uint(NC); sh >>= 1) a += simd_shuffle_xor(a, sh);
@@ -392,50 +452,50 @@ inline void dec_hyb_dedup_down_task(const device uint32_t* wd, const device uint
 
 template <int K, int TOPK, int NC, int MAX_G, typename T>
 inline void dec_hyb_dedup_down_dispatch(const device uint32_t* wd, const device uint8_t* sd, size_t row,
-                                        const device T* x, ulong rest, uint count, uint lane,
+                                        const device T* x, ulong rest_lo, ulong rest_hi, uint count, uint lane,
                                         threadgroup float* part) {
   if (count == 2u) {
-    if constexpr (MAX_G >= 2) dec_hyb_dedup_down_task<K, TOPK, NC, 2, T>(wd, sd, row, x, rest, lane, part);
+    if constexpr (MAX_G >= 2) dec_hyb_dedup_down_task<K, TOPK, NC, 2, T>(wd, sd, row, x, rest_lo, rest_hi, lane, part);
   } else if (count == 3u) {
-    if constexpr (MAX_G >= 3) dec_hyb_dedup_down_task<K, TOPK, NC, 3, T>(wd, sd, row, x, rest, lane, part);
+    if constexpr (MAX_G >= 3) dec_hyb_dedup_down_task<K, TOPK, NC, 3, T>(wd, sd, row, x, rest_lo, rest_hi, lane, part);
   } else if (count == 4u) {
-    if constexpr (MAX_G >= 4) dec_hyb_dedup_down_task<K, TOPK, NC, 4, T>(wd, sd, row, x, rest, lane, part);
+    if constexpr (MAX_G >= 4) dec_hyb_dedup_down_task<K, TOPK, NC, 4, T>(wd, sd, row, x, rest_lo, rest_hi, lane, part);
   } else if (count == 5u) {
-    if constexpr (MAX_G >= 5) dec_hyb_dedup_down_task<K, TOPK, NC, 5, T>(wd, sd, row, x, rest, lane, part);
+    if constexpr (MAX_G >= 5) dec_hyb_dedup_down_task<K, TOPK, NC, 5, T>(wd, sd, row, x, rest_lo, rest_hi, lane, part);
   } else if (count == 6u) {
-    if constexpr (MAX_G >= 6) dec_hyb_dedup_down_task<K, TOPK, NC, 6, T>(wd, sd, row, x, rest, lane, part);
+    if constexpr (MAX_G >= 6) dec_hyb_dedup_down_task<K, TOPK, NC, 6, T>(wd, sd, row, x, rest_lo, rest_hi, lane, part);
   } else if (count == 7u) {
-    if constexpr (MAX_G >= 7) dec_hyb_dedup_down_task<K, TOPK, NC, 7, T>(wd, sd, row, x, rest, lane, part);
+    if constexpr (MAX_G >= 7) dec_hyb_dedup_down_task<K, TOPK, NC, 7, T>(wd, sd, row, x, rest_lo, rest_hi, lane, part);
   } else if (count == 8u) {
-    if constexpr (MAX_G >= 8) dec_hyb_dedup_down_task<K, TOPK, NC, 8, T>(wd, sd, row, x, rest, lane, part);
+    if constexpr (MAX_G >= 8) dec_hyb_dedup_down_task<K, TOPK, NC, 8, T>(wd, sd, row, x, rest_lo, rest_hi, lane, part);
   }
 }
 
-// MXFP8 shared-down over all R rows in one weight read & decode pass: exact same unit, interleaved word,
-// FMA, scale, and simd_shuffle_xor order as `dec_fp4_down_shared`.
-template <int R, int K, int TOPK, int NC, typename T>
-inline void dec_hyb_down_shared_rows(const device uint32_t* sw, const device uint8_t* ss, size_t row,
-                                     const device T* x, uint lane, threadgroup float* part) {
+// MXFP8 shared-down over NR <= 8 rows starting at r_base: exact same unit, interleaved word, FMA, scale, and
+// simd_shuffle_xor order as `dec_fp4_down_shared`.
+template <int NR, int K, int TOPK, int NC, typename T>
+inline void dec_hyb_down_shared_chunk(const device uint32_t* sw, const device uint8_t* ss, size_t row,
+                                      const device T* x, uint lane, int r_base, threadgroup float* part) {
   constexpr uint NU = K / 32;
   const device uint4* wp = (const device uint4*)(sw + row * (K / 4));
   const device uint8_t* sp = ss + row * (K / 32);
   const uint first = lane / uint(NC);
   const uint step = 32u / uint(NC);
-  float acc[R];
+  float acc[NR];
 #pragma unroll
-  for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+  for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
   for (uint u = first; u < NU; u += step) {
     const uint4 q0 = wp[2 * u], q1 = wp[2 * u + 1];
     const uint qs[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-    float d[R];
+    float d[NR];
 #pragma unroll
-    for (int r = 0; r < R; ++r) d[r] = 0.0f;
+    for (int r = 0; r < NR; ++r) d[r] = 0.0f;
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       const float4 a = dec_up_e4m3x4(qs[2 * c]), b = dec_up_e4m3x4(qs[2 * c + 1]);
 #pragma unroll
-      for (int r = 0; r < R; ++r) {
-        const uint xoff = (uint(r) * uint(TOPK + 1) + uint(TOPK)) * uint(K / 8);
+      for (int r = 0; r < NR; ++r) {
+        const uint xoff = (uint(r_base + r) * uint(TOPK + 1) + uint(TOPK)) * uint(K / 8);
         const uint4 xq = ((const device uint4*)x)[xoff + u * 4 + c];
         const float xf[8] = {
             dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1),
@@ -453,13 +513,25 @@ inline void dec_hyb_down_shared_rows(const device uint32_t* sw, const device uin
     const uint e = uint(sp[u]);
     const float sc = as_type<float>(e == 0u ? 0x400000u : (e << 23)) * 256.0f;
 #pragma unroll
-    for (int r = 0; r < R; ++r) acc[r] = fma(sc, d[r], acc[r]);
+    for (int r = 0; r < NR; ++r) acc[r] = fma(sc, d[r], acc[r]);
   }
 #pragma unroll
-  for (int r = 0; r < R; ++r) {
+  for (int r = 0; r < NR; ++r) {
     float v = acc[r];
 #pragma unroll
     for (uint sh = 16u; sh >= uint(NC); sh >>= 1) v += simd_shuffle_xor(v, sh);
-    if (lane < uint(NC)) part[(uint(r) * uint(NC) + lane) * uint(TOPK + 1) + uint(TOPK)] = v;
+    if (lane < uint(NC)) part[(uint(r_base + r) * uint(NC) + lane) * uint(TOPK + 1) + uint(TOPK)] = v;
+  }
+}
+
+// MXFP8 shared-down over all R rows: chunks into <= 8 rows so PSO register count stays low up to R=16.
+template <int R, int K, int TOPK, int NC, typename T>
+inline void dec_hyb_down_shared_rows(const device uint32_t* sw, const device uint8_t* ss, size_t row,
+                                     const device T* x, uint lane, threadgroup float* part) {
+  if constexpr (R <= 8) {
+    dec_hyb_down_shared_chunk<R, K, TOPK, NC, T>(sw, ss, row, x, lane, 0, part);
+  } else {
+    dec_hyb_down_shared_chunk<8, K, TOPK, NC, T>(sw, ss, row, x, lane, 0, part);
+    dec_hyb_down_shared_chunk<R - 8, K, TOPK, NC, T>(sw, ss, row, x, lane, 8, part);
   }
 }

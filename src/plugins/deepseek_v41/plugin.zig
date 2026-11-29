@@ -363,6 +363,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
             defer m.mdl.ds_draft_block = 0;
             _ = try dsv41.benchVerify(m.mdl, gpa, 256, 256, 1, 1);
         }
+        try dsv41.warmExactGroup(m.mdl, gpa);
         const ms = w.read() / std.time.ns_per_ms;
         std.log.info("deepseek_v41: DSpark shapes warmed in {d} ms", .{ms});
     }

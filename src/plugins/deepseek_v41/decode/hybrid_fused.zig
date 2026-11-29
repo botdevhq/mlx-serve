@@ -67,13 +67,13 @@ pub fn dedupMask() u8 {
     return parseDedup(v) catch 0;
 }
 
-/// Dedup engages strictly for R = 2..8 with R * topk <= 64 (R = 1 untouched).
+/// Dedup engages strictly for R = 2..exactBatchRowsCap() (up to 16) with R * topk <= 128 (R = 1 untouched).
 pub fn dedupUp(R: usize, topk: usize) bool {
-    return R >= 2 and R <= decode.max_rows and R * topk <= 64 and (dedupMask() & dedup_up_bit) != 0;
+    return R >= 2 and R <= decode.exactBatchRowsCap() and R * topk <= 128 and (dedupMask() & dedup_up_bit) != 0;
 }
 
 pub fn dedupDown(R: usize, topk: usize) bool {
-    return R >= 2 and R <= decode.max_rows and R * topk <= 64 and (dedupMask() & dedup_down_bit) != 0;
+    return R >= 2 and R <= decode.exactBatchRowsCap() and R * topk <= 128 and (dedupMask() & dedup_down_bit) != 0;
 }
 
 /// Simdgroups per threadgroup for dedup `dec_hyb_down` (R = 2..8): 1 MXFP8 shared-down SG + routed SGs.

@@ -195,18 +195,33 @@ pub const GroupCost = struct {
     const PER_ROW: f32 = 4.4;
 
     scale: f32 = 1,
+    row_scale: f32 = 1,
+    seen_plain: bool = false,
+
+    fn basePrior(states: usize) f32 {
+        return BASE + PER_STATE * @as(f32, @floatFromInt(states));
+    }
 
     fn prior(states: usize, rows: usize) f32 {
-        return BASE + PER_STATE * @as(f32, @floatFromInt(states)) + PER_ROW * @as(f32, @floatFromInt(rows -| states));
+        return basePrior(states) + PER_ROW * @as(f32, @floatFromInt(rows -| states));
+    }
+
+    /// Seed the plain-step scale once from a measured 1-row `plain_ms`, before any group plain step runs.
+    /// Per-row cost starts at 0.75 * scale (~3.3 ms/row at 16.5 ms plain, ~2.4 ms/row at 12.2 ms plain) and adapts online.
+    pub fn seedPlain(self: *GroupCost, plain_ms: f32) void {
+        if (self.seen_plain or !std.math.isFinite(plain_ms) or plain_ms <= 0) return;
+        self.scale = plain_ms / basePrior(1);
+        self.row_scale = self.scale * 0.75;
+        self.seen_plain = true;
     }
 
     pub fn ms(self: *const GroupCost, states: usize, rows: usize) f32 {
-        return self.scale * prior(states, rows);
+        return self.scale * basePrior(states) + self.row_scale * PER_ROW * @as(f32, @floatFromInt(rows -| states));
     }
 
     /// What one more verify row costs.
     pub fn rowMs(self: *const GroupCost) f32 {
-        return self.scale * PER_ROW;
+        return self.row_scale * PER_ROW;
     }
 
     /// The verify's ms by rows for a group of `states` slots (index = rows, below `states` unused).
@@ -219,8 +234,27 @@ pub const GroupCost = struct {
     /// A verify of `rows` rows over `states` slots took `took` ms.
     pub fn sample(self: *GroupCost, states: usize, rows: usize, took: f32) void {
         if (!std.math.isFinite(took) or took <= 0) return;
-        const want = took / prior(states, rows);
-        self.scale += 0.1 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
+        // Ignore one-time Metal PSO compilation spikes once the machine's plain step is established.
+        if (self.seen_plain and took > self.ms(states, rows) * 2.5) return;
+        const extra = rows -| states;
+        if (extra == 0) {
+            const want = took / basePrior(states);
+            self.scale += 0.1 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
+            if (!self.seen_plain) self.row_scale = self.scale;
+            self.seen_plain = true;
+            return;
+        }
+        if (!self.seen_plain) {
+            const want = took / prior(states, rows);
+            self.scale += 0.1 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
+            self.row_scale = self.scale;
+            return;
+        }
+        const base_ms = self.scale * basePrior(states);
+        const rem = took - base_ms;
+        const raw_rs = if (rem > 0) rem / (PER_ROW * @as(f32, @floatFromInt(extra))) else 0.20 * self.scale;
+        const target_rs = std.math.clamp(raw_rs, 0.20 * self.scale, 1.5 * self.scale);
+        self.row_scale += 0.15 * (std.math.clamp(target_rs, self.row_scale * 0.8, self.row_scale * 1.25) - self.row_scale);
     }
 };
 
@@ -774,6 +808,17 @@ test "GroupCost: rows and states cost more, and a slower machine's rounds scale 
     cost.sample(2, 4, std.math.nan(f32));
     cost.sample(2, 4, 1e9);
     try testing.expect(cost.scale <= 2.5);
+
+    // Once seeded with the machine's plain step, extra-row rounds adapt rowMs independently and ignore compile spikes.
+    var fp4: GroupCost = .{};
+    fp4.seedPlain(14.5);
+    const base2 = fp4.ms(2, 2);
+    for (0..80) |_| fp4.sample(2, 10, base2 + 8 * 2.0);
+    const before_spike = fp4.rowMs();
+    try testing.expectApproxEqAbs(@as(f32, 2.0), before_spike, 0.15);
+    try testing.expectApproxEqAbs(base2, fp4.ms(2, 2), 1e-4);
+    fp4.sample(3, 12, 650.0); // cold shader compile spike must not shift rowMs
+    try testing.expectEqual(before_spike, fp4.rowMs());
 }
 
 test "dsv41Costs: live 512 and dec-proj-fast verify ladders scale monotonically with plain_ms" {

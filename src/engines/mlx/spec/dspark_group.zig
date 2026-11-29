@@ -220,7 +220,8 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             t1s[i] = gens[k].next_token_id;
         }
         var blocks: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
-        try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
+        const draft_block = if (exact) @min(mdl.draftBlock(), @max(@as(usize, 1), row_limit / n_stage)) else mdl.draftBlock();
+        try dsv41_mod.dsparkDraftBatchedWithBlock(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], draft_block, false, blocks[0..n_stage]);
         for (staged[0..n_stage], blocks[0..n_stage]) |k, b| {
             drafts[k].deinit(gpa);
             drafts[k] = b;
@@ -241,7 +242,16 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;
-    const costs = cost.costs(n);
+    for (gens) |gen| if (gen.dspark_pol) |*pol| if (pol.plain.seed < 3) {
+        cost.seedPlain(pol.plain.ms);
+        break;
+    };
+    var costs = cost.costs(n);
+    if (n_stage > 0 and std.math.isFinite(draft_ms) and draft_ms > 0) {
+        // Drafting is already paid for this round; price verify widths against the true round time (draft + verify).
+        const capped_draft = @min(draft_ms, cost.ms(n, n));
+        for (n..row_limit + 1) |r| costs[r] += capped_draft;
+    }
     var rows_k: [MAX_SLOTS]u32 = undefined;
     _ = dflash_policy.chooseGroupRowsLimited(p[0..n], &costs, rows_k[0..n], row_limit);
     var chunks: [MAX_SLOTS][]const u32 = undefined;
@@ -338,9 +348,9 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         gen.dspark_group_rounds += 1;
     }
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
-    for (gens, kinds[0..n], accepted[0..n], rows_k[0..n]) |gen, kind, a, b| if (kind == .stage) if (gen.dspark_pol) |*pol| {
-        const spent = draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * cost.rowMs();
-        pol.drafting.record(@as(f32, @floatFromInt(a)) * token_ms, spent);
+    for (gens, kinds[0..n], accepted[0..n], rows_k[0..n]) |gen, kind, a, b| if (kind == .stage and b > 0) if (gen.dspark_pol) |*pol| {
+        const spent = token_ms + draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * cost.rowMs();
+        pol.drafting.record(@as(f32, @floatFromInt(a + 1)) * token_ms, spent);
     };
 }
 

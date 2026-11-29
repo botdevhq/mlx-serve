@@ -21,83 +21,66 @@ threadgroup uint tg_row[TG_PICKS];
 threadgroup uchar tg_hot[TG_PICKS];
 #endif
 threadgroup uchar tg_lead[TG_PICKS];
-threadgroup ulong tg_rest[TG_PICKS];
+threadgroup ulong tg_rest_lo[TG_PICKS];
+threadgroup ulong tg_rest_hi[TG_PICKS];
 threadgroup uint tg_n_lead;
 
 if constexpr (DEDUP != 0) {
   constexpr uint PICKS = uint(TOPK * R);
   constexpr int MAX_G = R < 4 ? R : 4;
+  constexpr uint N_CHUNKS = (PICKS + 31u) / 32u;
   const uint d0 = threadgroup_position_in_grid.x * NC;
   const uint col = d0 + c;
   const uint tid = sgi * 32u + lane;
-  if (tid < PICKS) {
-    const uint e = inds[tid];
-    tg_row[tid] = rowof[e];
+  for (uint t = tid; t < PICKS; t += uint(NSG * 32)) {
+    const uint e = inds[t];
+    tg_row[t] = rowof[e];
 #ifndef DEC_HYB_HOT_ONLY
-    tg_hot[tid] = uchar(bank[e] == 0u);
+    tg_hot[t] = uchar(bank[e] == 0u);
 #endif
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (sgi == 0u) {
-    const uint p0 = lane;
-    const bool v0 = p0 < PICKS;
-    const uint r0 = v0 ? tg_row[p0] : 0u;
+    uint total = 0u;
+    for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+      const uint p = lane + ch * 32u;
+      const bool vp = p < PICKS;
+      const uint rp = vp ? tg_row[p] : 0u;
 #ifdef DEC_HYB_HOT_ONLY
-    const bool h0 = v0;
+      const bool hp = vp;
 #else
-    const bool h0 = v0 && (tg_hot[p0] != 0u);
+      const bool hp = vp && (tg_hot[p] != 0u);
 #endif
-    ulong m0 = v0 ? (1ul << p0) : 0ul;
-    if (h0) {
-      m0 = 0ul;
-      for (uint q = 0u; q < PICKS; ++q) {
+      ulong m_lo = 0ul, m_hi = 0ul;
+      if (vp) {
+        if (hp) {
+          for (uint q = 0u; q < PICKS; ++q) {
 #ifdef DEC_HYB_HOT_ONLY
-        if (tg_row[q] == r0) m0 |= (1ul << q);
+            const bool match = (tg_row[q] == rp);
 #else
-        if (tg_hot[q] != 0u && tg_row[q] == r0) m0 |= (1ul << q);
+            const bool match = (tg_hot[q] != 0u && tg_row[q] == rp);
 #endif
-      }
-    }
-    const ulong prev0 = m0 & ((1ul << p0) - 1ul);
-    const uint pc0 = popcount(uint(prev0)) + popcount(uint(prev0 >> 32));
-    const bool lead0 = v0 && (!h0 || (pc0 % uint(MAX_G) == 0u));
-    const uint idx0 = simd_prefix_exclusive_sum(uint(lead0));
-    const uint n0 = simd_sum(uint(lead0));
-    if (lead0) {
-      tg_lead[idx0] = uchar(p0);
-      tg_rest[idx0] = m0 & ~prev0;
-    }
-
-    uint total = n0;
-    if constexpr (PICKS > 32) {
-      const uint p1 = lane + 32u;
-      const bool v1 = p1 < PICKS;
-      const uint r1 = v1 ? tg_row[p1] : 0u;
-#ifdef DEC_HYB_HOT_ONLY
-      const bool h1 = v1;
-#else
-      const bool h1 = v1 && (tg_hot[p1] != 0u);
-#endif
-      ulong m1 = v1 ? (1ul << p1) : 0ul;
-      if (h1) {
-        m1 = 0ul;
-        for (uint q = 0u; q < PICKS; ++q) {
-#ifdef DEC_HYB_HOT_ONLY
-          if (tg_row[q] == r1) m1 |= (1ul << q);
-#else
-          if (tg_hot[q] != 0u && tg_row[q] == r1) m1 |= (1ul << q);
-#endif
+            if (match) {
+              if (q < 64u) m_lo |= (1ul << q);
+              else m_hi |= (1ul << (q - 64u));
+            }
+          }
+        } else {
+          if (p < 64u) m_lo = (1ul << p);
+          else m_hi = (1ul << (p - 64u));
         }
       }
-      const ulong prev1 = m1 & ((1ul << p1) - 1ul);
-      const uint pc1 = popcount(uint(prev1)) + popcount(uint(prev1 >> 32));
-      const bool lead1 = v1 && (!h1 || (pc1 % uint(MAX_G) == 0u));
-      const uint idx1 = n0 + simd_prefix_exclusive_sum(uint(lead1));
-      total = n0 + simd_sum(uint(lead1));
-      if (lead1) {
-        tg_lead[idx1] = uchar(p1);
-        tg_rest[idx1] = m1 & ~prev1;
+      ulong prev_lo, prev_hi;
+      dec_hyb_prev_mask128(m_lo, m_hi, p, prev_lo, prev_hi);
+      const uint pc = dec_hyb_pop128(prev_lo, prev_hi);
+      const bool lead = vp && (!hp || (pc % uint(MAX_G) == 0u));
+      const uint idx = total + simd_prefix_exclusive_sum(uint(lead));
+      total += simd_sum(uint(lead));
+      if (lead) {
+        tg_lead[idx] = uchar(p);
+        tg_rest_lo[idx] = m_lo & ~prev_lo;
+        tg_rest_hi[idx] = m_hi & ~prev_hi;
       }
     }
     if (lane == 0u) tg_n_lead = total;
@@ -117,8 +100,9 @@ if constexpr (DEDUP != 0) {
       const bool is_hot = (tg_hot[pick] != 0u);
 #endif
       if (is_hot) {
-        const ulong rest = tg_rest[k];
-        const uint rest_count = popcount(uint(rest)) + popcount(uint(rest >> 32));
+        const ulong rest_lo = tg_rest_lo[k];
+        const ulong rest_hi = tg_rest_hi[k];
+        const uint rest_count = dec_hyb_pop128(rest_lo, rest_hi);
         const uint count = min(uint(MAX_G), rest_count);
         if (count == 1u) {
           const uint rr = pick / uint(TOPK);
@@ -129,7 +113,7 @@ if constexpr (DEDUP != 0) {
           for (uint sh = 16; sh >= uint(NC); sh >>= 1) acc += simd_shuffle_xor(acc, sh);
           if (lane < uint(NC)) part[(rr * uint(NC) + lane) * uint(TOPK + 1) + pp] = acc;
         } else {
-          dec_hyb_dedup_down_dispatch<K, TOPK, NC, MAX_G, T>(wd, sd, row * N + col, x, rest, count, lane, part);
+          dec_hyb_dedup_down_dispatch<K, TOPK, NC, MAX_G, T>(wd, sd, row * N + col, x, rest_lo, rest_hi, count, lane, part);
         }
       }
 #ifndef DEC_HYB_HOT_ONLY

@@ -33,13 +33,15 @@ pub const max_rows = 8;
 pub const exact_batch_max_rows = 16;
 
 /// Effective row cap for exact-batch-capable decode kernels: identical to `rowsCap()` unless
-/// `--exact-batch` + `--exact-batch-max 9..16` is active alongside `--dec-rows 8` (or in tests).
+/// `--exact-batch` + `--exact-batch-max 9..16` or `--exact-group-verify` is active alongside `--dec-rows 8` (or in tests).
 pub fn exactBatchRowsCap() usize {
     const cap = rowsCap();
     if (cap < max_rows) return cap;
-    if (!env.one(.MLX_SERVE_DSV41_EXACT_BATCH)) return cap;
-    const v = env.span(.MLX_SERVE_DSV41_EXACT_BATCH_MAX) orelse return cap;
-    const n = std.fmt.parseInt(usize, v, 10) catch return cap;
+    const grp = env.one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY);
+    if (!grp and !env.one(.MLX_SERVE_DSV41_EXACT_BATCH)) return cap;
+    const fallback = if (grp) exact_batch_max_rows else cap;
+    const v = env.span(.MLX_SERVE_DSV41_EXACT_BATCH_MAX) orelse return fallback;
+    const n = std.fmt.parseInt(usize, v, 10) catch return fallback;
     return std.math.clamp(n, cap, exact_batch_max_rows);
 }
 

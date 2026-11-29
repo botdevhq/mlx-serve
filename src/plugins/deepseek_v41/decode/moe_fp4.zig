@@ -91,7 +91,8 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
     const k = dims(h2, 1);
     const topk = dims(idx, 1);
     const n2 = dims(gu.w, 1);
-    if (rows < 1 or rows > decode.rowsCap() or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
+    const row_cap = if (kern.bw) decode.rowsCap() else decode.exactBatchRowsCap();
+    if (rows < 1 or rows > row_cap or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
     if (kern.bw and !bwShapeActive(rows, topk)) return null;
     if (dims(idx, 0) != rows or !std.mem.eql(c_int, mlx.getShape(idx), mlx.getShape(wts))) return null;
     if (gu.qp.mode != .mxfp4 or gu.qp.bits != 4 or gu.qp.group_size != 32 or dims(gu.w, 2) != k / 8 or dims(gu.s, 1) != n2 or dims(gu.s, 2) != k / 32) return null;
@@ -151,7 +152,8 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
     const N = dims(x1, 2);
     const hc = dims(x1, 1);
     const topk = dims(idx, 1);
-    if (R < 1 or R > decode.rowsCap() or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
+    const row_cap = if (kern.bw) decode.rowsCap() else decode.exactBatchRowsCap();
+    if (R < 1 or R > row_cap or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
     if (kern.bw and !bwShapeActive(R, topk)) return null;
     if (K == 0 or K % 32 != 0 or sp.post.ctx == null or sp.comb.ctx == null) return null;
     if (down.qp.mode != .mxfp4 or down.qp.bits != 4 or down.qp.group_size != 32 or down.s.ctx == null or down.b.ctx != null) return null;

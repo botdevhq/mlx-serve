@@ -155,7 +155,7 @@ fn projectionPlan(m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, comptime
     if (device.deviceGeneration().gen < first_gen) return null;
     const c = &m.cfg;
     const sh = dims(x);
-    const row_cap = if (draft) decode.rowsCap() else decode.exactBatchRowsCap();
+    const row_cap = decode.exactBatchRowsCap();
     if (sh.len != 3 or mlx.mlx_array_dtype(x) != .bfloat16 or sh[0] < 1 or sh[0] > row_cap) return null;
     const d: usize = c.hidden_size;
     if (sh[1] != hc or sh[2] != d or c.dsv4_hc_mult != hc or d % 256 != 0 or d > 8192) return null;
@@ -191,7 +191,7 @@ fn projectionPlan(m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, comptime
     //   All layers (plain + idx/comp): SLIM RT=4 at R>=7 (496 TGs = 6.2/core, 1x DRAM weight read
     //   replacing DSV41_ROW_TILES 2x read: 1.15x/1.08x plain & 1.09x/1.05x non-plain at R=7/8;
     //   RT=8 launched only 248 TGs = 3.1/core and regressed 0.86-0.96x on 80-core M5 Ultra).
-    if (!draft and !fused and (p.rows > decode.max_rows or (proj.decProjFastInproj() and p.rows >= 7))) {
+    if (!fused and (p.rows > decode.max_rows or (!draft and proj.decProjFastInproj() and p.rows >= 7))) {
         p.slim = true;
         p.tiled = false;
         p.rt_eff = rt;
@@ -354,7 +354,13 @@ pub fn buildDraftProjection() !mlx.mlx_fast_metal_kernel {
     return v41.buildKernel("dsv41_stage_bw_in_proj", &ins, &MAIN_OUTS, MAIN_SOURCE, HEADER ++ "\n#define DSPARK_SEPARATE_KV 1\n");
 }
 
+pub fn buildDraftProjectionSlim() !mlx.mlx_fast_metal_kernel {
+    const ins = MAIN_INS ++ [_][*:0]const u8{ "wkv", "skv" };
+    return v41.buildKernel("dsv41_stage_bw_in_proj_slim", &ins, &MAIN_OUTS, MAIN_SOURCE, HEADER ++ "\n#define DSV41_SLIM 1\n#define DSPARK_SEPARATE_KV 1\n");
+}
+
 /// The stages keep wkv separate because committing a token also reads that bank alone.
+/// `k.tiled` carries the slim (`DSV41_SLIM`) stage kernel used for `rows > decode.max_rows` (9..16).
 pub fn draftProjection(sc: *v41.Scope, k: Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, pre: A) !?Out {
     const p = projectionPlan(m, ly, x, true) orelse return null;
     var args = argsOf(ly, x, pre, try v41.hcEps(sc, m));
@@ -370,7 +376,7 @@ fn project(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args, hin: ?A) !Out {
     const ins = [_]A{ a.x, a.cpre, a.attn_w, a.eps, hin orelse a.x, a.fn_w, a.scale, a.base, a.wq, a.wsc, a.wp orelse a.x, a.cw orelse a.x };
     if (a.stage_kv) |kv| {
         const stage_ins = ins ++ [_]A{ kv.w, kv.s };
-        try dispatch(sc, k.main, launchGeometry(p), &stage_ins, &o);
+        try dispatch(sc, if (p.slim) k.tiled else k.main, launchGeometry(p), &stage_ins, &o);
     } else if (p.slim) {
         try dispatch(sc, try slimKernel(), launchGeometry(p), &ins, &o);
         dec_proj_inproj_calls += 1;
