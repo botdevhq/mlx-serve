@@ -54,11 +54,15 @@ export MLXS_API_KEY="$(openssl rand -hex 32)"
 
 ### 1. DeepSeek-V4.1-Flash `twig` Hybrid (256 GB Mac Studio)
 
-Place the standalone pack and both Engram tables on the internal SSD. Raise the GPU wired memory ceiling to 224 GiB (resets on reboot):
+Place the standalone pack (209.38 GiB) and both original Engram shards (189.1 GiB) on the internal SSD, verify checksums, raise the GPU wired memory ceiling to 224 GiB (resets on reboot), and launch with the `256` profile:
 
 ```bash
-sudo sysctl iogpu.wired_limit_mb=229376
 hf download botdevhq/twig-DeepSeek-V4.1-Flash --local-dir ./pack
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
+  model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
+  --revision 08c8657f02291e11b6f6b63e0e16014f8e748518 --local-dir ./pack/engram
+(cd ./pack && shasum -a 256 -c SHA256SUMS)
+sudo sysctl iogpu.wired_limit_mb=229376
 ./scripts/serve-twig.sh 256 ./pack
 ```
 
@@ -80,50 +84,57 @@ Both `serve-twig.sh` profiles warm DSpark shapes at startup and serve OpenAI, An
 
 ### 3. Full 744B GLM-5.3 4-bit (512 GB Mac Studio)
 
-Build a snapshot-backed `mlx-stream` pack from a 4-bit GLM-5.3 MLX checkpoint, and either download our pre-extracted 4-bit affine MTP layer ([botdevhq/GLM-5.3-mtp-affine4](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4)) or extract it yourself from the release shards:
+Download the base 4-bit checkpoint, our pre-extracted 4-bit affine MTP head ([botdevhq/GLM-5.3-mtp-affine4](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4)), and (optionally) Inco AI's DFlash2 drafter, then build a zero-copy snapshot-backed `mlx-stream` pack:
 
 ```bash
 sudo sysctl iogpu.wired_limit_mb=458752
-python3 scripts/glm53_pack.py snapshot --src ./GLM-5.3-4bit --dst ./glm53-pack --bits 4
+hf download mlx-community/GLM-5.3-4bit \
+  --revision 81ad9b73c6188f808737dbb52458f082d249dcbe --local-dir ./GLM-5.3-4bit
 hf download botdevhq/GLM-5.3-mtp-affine4 --local-dir ./glm53-mtp
-# Or extract from zai-org/GLM-5.3 release shards:
+hf download incoai/GLM-5.3-DFlash2 --local-dir ./GLM-5.3-DFlash2
+python3 scripts/glm53_pack.py snapshot --src ./GLM-5.3-4bit --dst ./glm53-pack --bits 4
+# Or extract the MTP head directly from zai-org/GLM-5.3 release shards:
 # python3 scripts/glm53_mtp_affine.py --src ./GLM-5.3-release --dst ./glm53-mtp
 ```
 
-Place a `model-settings.json` file inside `./glm53-pack` (adjust `mtp_pack` and `dflash_pack` to your absolute paths, or omit either key to run without that drafter). Setting `max_slots: 4` and `kv_pool_gib: 24` enables the multi-slot concurrent decode pool (solo traffic runs full hybrid DFlash2 + MTP drafting; 2–4 overlapping streams automatically run bit-exact batched speculative decoding via shared MTP `draftBatch` + `R<=10` verify, and up to 4 chats retain warm KV prefixes):
+Add an entry keyed by the **resolved absolute path** of `./glm53-pack` to `~/.mlx-serve/model-settings.json` (adjust `mtp_pack` and `dflash_pack` to your absolute paths, or omit either key to run without that drafter). Setting `max_slots: 4` and `kv_pool_gib: 24` enables the multi-slot concurrent decode pool (solo traffic runs full hybrid DFlash2 + MTP drafting; 2–4 overlapping streams automatically run bit-exact batched speculative decoding via shared MTP `draftBatch` + `R<=10` verify, and up to 4 chats retain warm KV prefixes):
 
 ```json
 {
-  "max_output": 32768,
-  "prompt_cache_gib": 8,
-  "fused_router": true,
-  "decode_expert_major": true,
-  "decode_commit_stride": 12,
-  "prefill_call_rows": 16384,
-  "resident_prefill": true,
-  "prefill_nax_moe": true,
-  "prefill_deq_mla": true,
-  "mtp_depth": 3,
-  "mtp_pack": "/abs/path/to/glm53-mtp",
-  "mtp_quant4": true,
-  "mtp_adaptive_p": 0.72,
-  "mtp_adaptive_cum_p": 0.9,
-  "dflash_pack": "/abs/path/to/GLM-5.3-DFlash2",
-  "dflash_bits": 4,
-  "dflash_block_size": 8,
-  "dflash_adaptive": true,
-  "dflash_pld": false,
-  "hybrid_drafter": true,
-  "max_slots": 4,
-  "kv_pool_gib": 24
+  "/abs/path/to/glm53-pack": {
+    "ctx_size": 262144,
+    "max_output": 32768,
+    "prompt_cache_gib": 8,
+    "resident_scratch": true,
+    "fused_router": true,
+    "decode_expert_major": true,
+    "decode_commit_stride": 12,
+    "prefill_call_rows": 16384,
+    "resident_prefill": true,
+    "prefill_nax_moe": true,
+    "prefill_deq_mla": true,
+    "mtp_depth": 3,
+    "mtp_pack": "/abs/path/to/glm53-mtp",
+    "mtp_quant4": true,
+    "mtp_adaptive_p": 0.72,
+    "mtp_adaptive_cum_p": 0.9,
+    "dflash_pack": "/abs/path/to/GLM-5.3-DFlash2",
+    "dflash_bits": 4,
+    "dflash_block_size": 8,
+    "dflash_adaptive": true,
+    "dflash_pld": false,
+    "hybrid_drafter": true,
+    "max_slots": 4,
+    "kv_pool_gib": 24
+  }
 }
 ```
 
-Launch with `MLX_ENABLE_INT8_QMM=1` (for the `ml-explore/mlx#4802` INT8 NAX affine prefill path) and `--max-concurrent 4` to match `max_slots`:
+Launch with `MLX_ENABLE_INT8_QMM=1` (for the `ml-explore/mlx#4802` INT8 NAX affine prefill path) and `--max-concurrent 4` to match `max_slots` (passing the same resolved absolute path used in `~/.mlx-serve/model-settings.json`):
 
 ```bash
 MLX_ENABLE_INT8_QMM=1 ./zig-out/bin/mlx-serve \
-  --model ./glm53-pack \
+  --model /abs/path/to/glm53-pack \
   --serve \
   --host 127.0.0.1 \
   --port 8080 \
