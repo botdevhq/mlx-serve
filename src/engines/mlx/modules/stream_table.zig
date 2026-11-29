@@ -30,6 +30,7 @@ pub const Table = struct {
     close: *const fn (*Model) void,
     max_slots: *const fn (*const Model) u32,
     batches_decode: *const fn (*const Model) bool,
+    batches_spec: *const fn (*const Model) bool,
     can_admit: *const fn (*const Model, usize) bool,
     begin: *const fn (*Model, []const u32, u32, u64, *u32, *u64) Err,
     end: *const fn (*Model, u32) void,
@@ -40,6 +41,7 @@ pub const Table = struct {
     lane_name: *const fn (*const Model) []const u8,
     arm: *const fn (*Model, u32, ?SamplingParams) bool,
     round: *const fn (*Model, u32, std.mem.Allocator, u32, u32, *Model.DraftRound) Err,
+    round_batch: *const fn (*Model, []const u32, []const std.mem.Allocator, []const u32, []const u32, []Model.DraftRound) Err,
     lane_receipt: *const fn (*Model, []u8) ?[]const u8,
 };
 
@@ -83,6 +85,10 @@ pub fn maxSlots(m: *const Model) u32 {
 
 pub fn batchesDecode(m: *const Model) bool {
     return api().batches_decode(m);
+}
+
+pub fn batchesSpec(m: *const Model) bool {
+    return api().batches_spec(m);
 }
 
 pub fn canAdmit(m: *const Model, prompt_tokens: usize) bool {
@@ -129,6 +135,10 @@ pub fn round(m: *Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_
     var out: Model.DraftRound = undefined;
     try err_name.check(api().round(m, slot_id, gpa, t1, accepted_cap, &out));
     return out;
+}
+
+pub fn roundBatch(m: *Model, slot_ids: []const u32, allocs: []const std.mem.Allocator, t1s: []const u32, accepted_caps: []const u32, out_rounds: []Model.DraftRound) !void {
+    try err_name.check(api().round_batch(m, slot_ids, allocs, t1s, accepted_caps, out_rounds));
 }
 
 pub fn laneReceipt(m: *Model, buf: []u8) ?[]const u8 {

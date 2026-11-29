@@ -135,6 +135,12 @@ pub const Served = union(enum) {
         };
     }
 
+    pub fn batchesSpec(self: *const Served) bool {
+        return switch (self.*) {
+            inline else => |m| m.batchesSpec(),
+        };
+    }
+
     pub fn canAdmit(self: *const Served, prompt_tokens: usize) bool {
         return switch (self.*) {
             inline else => |m| m.canAdmit(prompt_tokens),
@@ -186,6 +192,20 @@ pub const Served = union(enum) {
         return switch (self.*) {
             inline else => |m| m.roundSlot(slot_id, a, t1, accepted_cap, sampling),
         };
+    }
+
+    pub fn roundBatchSlots(
+        self: *Served,
+        slot_ids: []const u32,
+        allocs: []const std.mem.Allocator,
+        t1s: []const u32,
+        accepted_caps: []const u32,
+        samplings: []const sdk.SamplingParams,
+        out_rounds: []sdk.DraftRound,
+    ) !void {
+        switch (self.*) {
+            inline else => |m| try m.roundBatchSlots(slot_ids, allocs, t1s, accepted_caps, samplings, out_rounds),
+        }
     }
 
     pub fn positionSlot(self: *const Served, slot_id: u32) u64 {
@@ -784,8 +804,8 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                     }
                     var prev_lim: usize = 0;
                     _ = mlx.mlx_set_cache_limit(&prev_lim, self.cacheLimit(.decode));
-                    log.info("glm_moe_dsa: multi-slot pool active (max_slots={d}, kv_pool={d:.1} GiB, resident_fused={d}/{d}, batched_decode=on, solo_spec=on)\n", .{
-                        self.max_slots, @as(f64, @floatFromInt(self.kv_pool_bytes)) / @as(f64, @floatFromInt(@as(u64, 1) << 30)), self.ex.residentLayers(), self.ex.banks.len,
+                    log.info("glm_moe_dsa: multi-slot pool active (max_slots={d}, kv_pool={d:.1} GiB, resident_fused={d}/{d}, batched_decode=on, batched_spec={s}, solo_spec=on)\n", .{
+                        self.max_slots, @as(f64, @floatFromInt(self.kv_pool_bytes)) / @as(f64, @floatFromInt(@as(u64, 1) << 30)), self.ex.residentLayers(), self.ex.banks.len, if (self.batchesSpec()) "on" else "off",
                     });
                 } else {
                     log.info("glm_moe_dsa: max_slots={d} requested but pack is not fully resident (units {d}/{d} of {d}): staying single-slot\n", .{
@@ -990,6 +1010,10 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
 
         pub fn batchesDecode(self: *const Self) bool {
             return self.multi_slot;
+        }
+
+        pub fn batchesSpec(self: *const Self) bool {
+            return self.multi_slot and self.cfg.batchSpec() and self.mtp != null;
         }
 
         fn dfMaxKvBytes(self: *const Self) u64 {
@@ -1367,6 +1391,206 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                 self.dflashRound(a, t1, accepted_cap, sampling)
             else
                 self.mtpRound(a, t1, accepted_cap, sampling);
+        }
+
+        /// One batched speculative decode round across `2..max_slots` active slots (`total_rows <= 8`): drafts per
+        /// slot via its Q4 MTP lane (round-robin allocating the `8 - n` spare verify rows across slots, e.g. `4+4` at
+        /// N=2, `3+3+2` at N=3, `2+2+2+2` at N=4), verifies all slots together in ONE row-exact `forwardBatchedSpans`
+        /// pass and ONE `evalAll`, truncates each slot's KV cache to accepted rows, and keeps both MTP and DFlash2
+        /// states contiguous for instant N=1 <-> N>=2 transitions.
+        pub fn roundBatchSlots(
+            self: *Self,
+            slot_ids: []const u32,
+            allocs: []const std.mem.Allocator,
+            t1s: []const u32,
+            accepted_caps: []const u32,
+            samplings: []const sdk.SamplingParams,
+            out_rounds: []sdk.DraftRound,
+        ) !void {
+            std.debug.assert(self.multi_slot);
+            const n = slot_ids.len;
+            std.debug.assert(n >= 2 and n <= slot_pool.max_slots and n <= graph.max_batch_rows);
+            std.debug.assert(allocs.len == n and t1s.len == n and accepted_caps.len == n and samplings.len == n and out_rounds.len == n);
+            const ln_mode = (self.mtp orelse return error.NoDraftLane).mode;
+            self.unbindCurrent();
+            defer self.unbindCurrent();
+
+            var idxs: [slot_pool.max_slots]usize = undefined;
+            for (slot_ids, 0..) |sid, i| {
+                const idx = try self.findSlotIdx(sid);
+                for (idxs[0..i]) |prev| if (prev == idx) return error.DuplicateSlotId;
+                idxs[i] = idx;
+            }
+
+            // 1. Flush any deferred hidden states, ensure KV capacity, and compute per-slot draft headroom.
+            var slot_max: [slot_pool.max_slots]u32 = @splat(0);
+            for (idxs[0..n], 0..) |idx, i| {
+                self.bindSlot(idx);
+                self.pool[idx].last_used = self.nextTick();
+                const ln = self.mtp.?;
+                if (self.hybrid.pending_hidden.hasPending()) {
+                    try self.hybrid.pending_hidden.flush(&self.g, ln, &self.w, self.history.items, true);
+                }
+                if (ln.n_pending > 6 and ln.tracked() == self.cache.len) {
+                    try ln.append(&self.g, &self.w, self.history.items[ln.cache.len + 1 ..]);
+                }
+                try self.ensureBoundKvCap(@as(u64, self.cache.len) + ln.depth + 2);
+                if (self.cache.len >= self.cache.cap) return error.ContextOverBill;
+                const tracked = ln.tracked() == self.cache.len and ln.n_pending >= 1;
+                slot_max[i] = if (tracked) @min(ln.depth, accepted_caps[i], self.cache.cap - self.cache.len - 1) else 0;
+            }
+            self.unbindCurrent();
+
+            // 2. Reserve 1 anchor row per slot and round-robin allocate the remaining `8 - n` rows.
+            var target_d: [slot_pool.max_slots]u32 = @splat(0);
+            var spare: u32 = @intCast(graph.max_batch_rows - n);
+            var progressed = true;
+            while (spare > 0 and progressed) {
+                progressed = false;
+                for (0..n) |i| {
+                    if (spare == 0) break;
+                    if (target_d[i] < slot_max[i]) {
+                        target_d[i] += 1;
+                        spare -= 1;
+                        progressed = true;
+                    }
+                }
+            }
+
+            // 3. Per-slot MTP / PLD drafting; redistribute any unused adaptive rows to later slots.
+            var ids: [slot_pool.max_slots][mtp_mod.max_depth + 1]u32 = undefined;
+            var depths: [slot_pool.max_slots]u32 = @splat(0);
+            var slot_draft_ns: [slot_pool.max_slots]u64 = @splat(0);
+            var leftover: u32 = spare;
+            for (idxs[0..n], 0..) |idx, i| {
+                const t_d0 = self.nowNs();
+                ids[i][0] = t1s[i];
+                const bud = @min(slot_max[i], target_d[i] + leftover);
+                if (bud > 0) {
+                    self.bindSlot(idx);
+                    const ln = self.mtp.?;
+                    const pld_n: u32 = if (self.cfg.mtpPld() and bud >= 2 and ln.n_pending + bud + 2 < mtp_mod.max_pending)
+                        mtp_mod.pldDraft(self.history.items, t1s[i], bud, ids[i][1..][0..bud])
+                    else
+                        0;
+                    if (pld_n >= 2) {
+                        depths[i] = pld_n;
+                        for (ln.top_p[0..pld_n]) |*tp| tp.* = 1.0;
+                    } else {
+                        depths[i] = try ln.draft(&self.g, allocs[i], &self.w, self.history.items[ln.cache.len + 1 .. self.cache.len], t1s[i], bud, ids[i][1..][0..bud], &.{}, null);
+                    }
+                }
+                if (depths[i] > target_d[i]) {
+                    leftover -= depths[i] - target_d[i];
+                } else {
+                    leftover += target_d[i] - depths[i];
+                }
+                slot_draft_ns[i] = self.nowNs() - t_d0;
+            }
+            self.unbindCurrent();
+
+            // 4. ONE shared row-exact batched verify pass across all slots (`R <= 8` rows).
+            var spans: [slot_pool.max_slots][]const u32 = undefined;
+            var caches: [slot_pool.max_slots]*graph.Cache = undefined;
+            var starts: [slot_pool.max_slots]u32 = undefined;
+            var row_off: [slot_pool.max_slots]u32 = undefined;
+            var total_rows: u32 = 0;
+            for (idxs[0..n], 0..) |idx, i| {
+                spans[i] = ids[i][0 .. depths[i] + 1];
+                caches[i] = &self.pool[idx].cache;
+                starts[i] = self.pool[idx].cache.len;
+                row_off[i] = total_rows;
+                total_rows += depths[i] + 1;
+            }
+
+            const t_v0 = self.nowNs();
+            const m0 = self.g.mark();
+            defer self.g.resetTo(m0);
+            self.ex.row_bytes = @splat(0);
+            const out = try graph.forwardBatchedSpans(
+                &self.g,
+                self.gpa,
+                self.model,
+                &self.w,
+                spans[0..n],
+                caches[0..n],
+                starts[0..n],
+                &self.ex,
+                self.routes,
+                .{
+                    .verify = true,
+                    .hidden = true,
+                    .capture_layers = if (self.dflash) |df| df.taps() else &.{},
+                },
+            );
+            defer self.g.release(out.logits);
+            defer self.g.release(out.hidden.?);
+            defer for (out.captures[0..out.n_captures]) |co| if (co) |arr| self.g.release(arr);
+
+            // 5. Prepare every slot's acceptance graph and evaluate all verdicts + hidden + captures in ONE sync.
+            var dps: [slot_pool.max_slots]mtp_mod.DecisionArrays = undefined;
+            var evals: [graph.max_captures + 2 * slot_pool.max_slots + 1]mlx.mlx_array = undefined;
+            var ne: usize = 0;
+            evals[ne] = out.hidden.?;
+            ne += 1;
+            for (out.captures[0..out.n_captures]) |co| {
+                evals[ne] = co.?;
+                ne += 1;
+            }
+            for (0..n) |i| {
+                const lo: c_int = @intCast(row_off[i]);
+                const hi: c_int = @intCast(row_off[i] + depths[i] + 1);
+                const lg_i = try graph.rowSlice(&self.g, out.logits, lo, hi);
+                dps[i] = try mtp_mod.prepare(&self.g, lg_i, ids[i][1..][0..depths[i]], ln_mode, samplings[i], starts[i]);
+                evals[ne] = dps[i].tok;
+                ne += 1;
+                if (dps[i].flags) |fl| {
+                    evals[ne] = fl;
+                    ne += 1;
+                }
+            }
+            try self.g.evalAll(evals[0..ne]);
+            try self.ex.flush();
+            const verify_ns = self.nowNs() - t_v0;
+
+            // 6. Commit each slot's accepted prefix, keep MTP & DFlash2 states contiguous, and hand out rounds.
+            var filled: usize = 0;
+            errdefer for (0..filled) |j| allocs[j].free(out_rounds[j].tokens);
+
+            for (idxs[0..n], 0..) |idx, i| {
+                const d = try dps[i].read(&self.g);
+                const rows = d.accepted + 1;
+                const lo: c_int = @intCast(row_off[i]);
+                const hi_acc: c_int = @intCast(row_off[i] + rows);
+                self.bindSlot(idx);
+                self.cache.truncateTo(starts[i] + rows);
+                try self.history.appendSlice(self.gpa, ids[i][0..rows]);
+                const h_acc = try graph.rowSlice(&self.g, out.hidden.?, lo, hi_acc);
+                try self.mtp.?.pend(&self.g, self.cache.len, h_acc, rows, depths[i] == 0);
+                if (self.dflash != null and out.n_captures > 0) {
+                    var caps: [graph.max_captures]G.T = undefined;
+                    for (out.captures[0..out.n_captures], 0..) |co, ci| {
+                        caps[ci] = try graph.rowSlice(&self.g, co.?, lo, hi_acc);
+                    }
+                    self.hybrid.pending_caps.stash(&self.g, caps[0..out.n_captures], starts[i], rows);
+                    if (self.hybrid.pending_caps.shouldFlush()) {
+                        try self.hybrid.pending_caps.flush(&self.g, self.dflash.?, false);
+                    }
+                }
+                const ln = self.mtp.?;
+                ln.counts.rounds += 1;
+                ln.counts.drafted += depths[i];
+                ln.counts.accepted += d.accepted;
+                ln.counts.generated += rows;
+                ln.counts.serial += @intFromBool(depths[i] == 0);
+                ln.counts.draft_ns += slot_draft_ns[i];
+                ln.counts.verify_ns += verify_ns;
+                ln.counts.wall_ns += slot_draft_ns[i] + verify_ns;
+
+                const tokens = try allocs[i].dupe(u32, ids[i][0..rows]);
+                out_rounds[i] = .{ .tokens = tokens, .accepted = d.accepted, .next_token = d.next };
+                filled += 1;
+            }
         }
 
         pub fn positionSlot(self: *const Self, slot_id: u32) u64 {
@@ -3011,4 +3235,197 @@ test "glm multi-slot: Served affine pool runs concurrent prefill, bit-exact step
     sv_bat.releaseSlot(sids[0]);
     sv_bat.releaseSlot(sids[2]);
     try testing.expect(sv_bat.canAdmit(32));
+}
+
+fn bf16FromF32(v: f32) u16 {
+    return @truncate(@as(u32, @bitCast(v)) >> 16);
+}
+
+fn writeTestAffineMtp(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, c: *const glm.Config, seed: u64) !void {
+    try dir.createDirPath(io, mtp_mod.dir_name);
+    var sub = try dir.openDir(io, mtp_mod.dir_name, .{});
+    defer sub.close(io);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const spec = try mtp_mod.residentSpec(arena.allocator(), c, .affine);
+    const st = sdk.testing;
+    const ts = try arena.allocator().alloc(st.StTensor, spec.len);
+    const scale: f32 = 0.08 / 15.0;
+    for (spec, ts) |*p, *t| {
+        var n: u64 = p.dtypes[0].size();
+        for (p.shapeOf()) |d| n *= d;
+        const bytes = try arena.allocator().alloc(u8, @intCast(n));
+        if (p.dtypes[0] == .U32) {
+            r.bytes(bytes);
+        } else {
+            const f32s = p.dtypes[0] == .F32;
+            const width: usize = if (f32s) 4 else 2;
+            for (0..bytes.len / width) |i| {
+                const v: f32 = if (std.mem.endsWith(u8, p.name, ".scales"))
+                    scale * (0.75 + 0.5 * r.float(f32))
+                else if (std.mem.endsWith(u8, p.name, ".biases"))
+                    -7.5 * scale * (0.75 + 0.5 * r.float(f32))
+                else if (std.mem.indexOf(u8, p.name, "norm") != null)
+                    0.75 + 0.5 * r.float(f32)
+                else
+                    (r.float(f32) * 2 - 1) * 0.02;
+                if (f32s) std.mem.writeInt(u32, bytes[4 * i ..][0..4], @bitCast(v), .little) else std.mem.writeInt(u16, bytes[2 * i ..][0..2], bf16FromF32(v), .little);
+            }
+        }
+        t.* = .{ .name = p.name, .dtype = @tagName(p.dtypes[0]), .shape = p.shapeOf(), .len = n, .bytes = bytes };
+    }
+    const file = try st.safetensors(a, ts, .{ .metadata = true, .pad = true });
+    defer a.free(file);
+    try sub.writeFile(io, .{ .sub_path = mtp_mod.residents_file, .data = file });
+}
+
+test "glm multi-slot batched spec: roundBatchSlots matches serial 1-row generation bit-for-bit across N=2 and N=4" {
+    if (comptime !host_caps.glm) return error.SkipZigTest;
+    _ = env.get(.DSV41_PHASE0B_MLX) orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_text = try glm.tinyConfigJson(a, glm.tiny_quant);
+    defer a.free(base_text);
+    const mtp_text = try std.mem.concat(a, u8, &.{ "{\"num_nextn_predict_layers\":1,\"index_share_for_mtp_iteration\":true,", base_text[1..] });
+    defer a.free(mtp_text);
+    var model_disk = try glm.Config.parse(a, mtp_text, null, null);
+    defer model_disk.deinit(a);
+    const img = try bank_mod.writeSynth(a, testing.io, tmp.dir, &model_disk, .{ .finite = true });
+    defer a.free(img);
+    try glm.writeResidents(a, testing.io, tmp.dir, &model_disk);
+    try writeTestAffineMtp(a, testing.io, tmp.dir, &model_disk, 0x51a7);
+    var rbuf: [512]u8 = undefined;
+    const dir = try bank_mod.tmpRoot(&tmp, &rbuf);
+
+    // 4 heterogeneous prompts: crossing and above index_topk=8.
+    const prompts = [_][]const u32{
+        &.{ 3, 17, 9, 101, 22, 44 },
+        &.{ 5, 11, 23, 29, 31, 37, 41, 43, 47, 53, 59 },
+        &.{ 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 },
+        &.{ 7, 14, 21, 28 },
+    };
+    const gen_len: usize = 12;
+
+    // 1. Collect serial 1-row greedy oracle for all 4 prompts on a single-slot module.
+    var oracle: [4][gen_len]u32 = undefined;
+    {
+        var w_ref = try sdk.loader.dir(testing.io, a, dir, .{});
+        defer w_ref.deinit();
+        var cfg_ref: settings.Config = .{ .model_dir = dir, .model = try glm.Config.parse(a, mtp_text, null, null), .max_context_tokens = 128, .expert_rows = 16, .expert_prefill_rows = 16, .max_slots = 1 };
+        defer cfg_ref.deinit(a);
+        const sv_ref = try Served.init(a, testing.io, &cfg_ref, &w_ref, s, .{ .ceiling = 64 << 30, .wired_margin = 0 });
+        defer sv_ref.deinit();
+        for (0..4) |i| {
+            const acq = try sv_ref.acquireSlot(prompts[i], 32);
+            const p_lg = try sv_ref.prefillSlot(acq.slot_id, 0, prompts[i], "serial");
+            var next_t = try sv_ref.affine.g.hostArgmax(p_lg);
+            _ = mlx.mlx_array_free(p_lg);
+            try sv_ref.handoverSlot(acq.slot_id, .{ .prompt_tokens = @intCast(prompts[i].len), .reserved_tokens = prompts[i].len + 32, .native_draft = false });
+            for (0..gen_len) |step| {
+                oracle[i][step] = next_t;
+                const lg = try sv_ref.stepSlot(acq.slot_id, &.{next_t});
+                next_t = try sv_ref.affine.g.hostArgmax(lg);
+                _ = mlx.mlx_array_free(lg);
+            }
+            sv_ref.releaseSlot(acq.slot_id);
+        }
+    }
+
+    // 2. Run multi-slot Served with mtp_depth=3, max_slots=4, batch_spec=true across N=2 (4+4 rows) and N=4 (2+2+2+2 rows).
+    var w_bat = try sdk.loader.dir(testing.io, a, dir, .{});
+    defer w_bat.deinit();
+    var cfg_bat: settings.Config = .{
+        .model_dir = dir,
+        .model = try glm.Config.parse(a, mtp_text, null, null),
+        .max_context_tokens = 128,
+        .expert_rows = 16,
+        .expert_prefill_rows = 16,
+        .mtp_depth = 3,
+        .max_slots = 4,
+        .kv_pool_bytes = 1 << 30,
+        .batch_spec = true,
+    };
+    defer cfg_bat.deinit(a);
+    const sv_bat = try Served.init(a, testing.io, &cfg_bat, &w_bat, s, .{ .ceiling = 64 << 30, .wired_margin = 0 });
+    defer sv_bat.deinit();
+    try testing.expect(sv_bat.batchesDecode());
+    try testing.expect(sv_bat.batchesSpec());
+
+    const greedy_sp: sdk.SamplingParams = .{ .temperature = 0 };
+    for ([_]usize{ 2, 4 }) |n_slots| {
+        var sids: [4]u32 = undefined;
+        var t1s: [4]u32 = undefined;
+        var allocs: [4]std.mem.Allocator = undefined;
+        var samps: [4]sdk.SamplingParams = undefined;
+        var got: [4][gen_len]u32 = undefined;
+        var n_got: [4]usize = @splat(0);
+
+        for (0..n_slots) |i| {
+            const acq = try sv_bat.acquireSlot(prompts[i], 32);
+            sids[i] = acq.slot_id;
+            allocs[i] = a;
+            samps[i] = greedy_sp;
+            try sv_bat.armSlot(sids[i], .{ .greedy = true, .clean = true, .sampling = greedy_sp });
+            const p_lg = try sv_bat.prefillSlot(sids[i], acq.matched, prompts[i][acq.matched..], "glm-mtp");
+            t1s[i] = try sv_bat.affine.g.hostArgmax(p_lg);
+            _ = mlx.mlx_array_free(p_lg);
+            try sv_bat.handoverSlot(sids[i], .{ .prompt_tokens = @intCast(prompts[i].len), .reserved_tokens = prompts[i].len + 32, .native_draft = true });
+        }
+
+        // First run a solo roundSlot on slot 0 (exercises N=1 -> N>=2 transition!) then batched roundBatchSlots!
+        var rounds_run: usize = 0;
+        while (true) {
+            var active_i: [4]usize = undefined;
+            var active_sids: [4]u32 = undefined;
+            var active_t1s: [4]u32 = undefined;
+            var active_caps: [4]u32 = undefined;
+            var active_n: usize = 0;
+            for (0..n_slots) |i| {
+                if (n_got[i] >= gen_len) continue;
+                active_i[active_n] = i;
+                active_sids[active_n] = sids[i];
+                active_t1s[active_n] = t1s[i];
+                active_caps[active_n] = @intCast(gen_len - n_got[i] - 1);
+                active_n += 1;
+            }
+            if (active_n == 0) break;
+            if (active_n == 1) {
+                const i = active_i[0];
+                const r = try sv_bat.roundSlot(active_sids[0], a, active_t1s[0], active_caps[0], greedy_sp);
+                defer a.free(r.tokens);
+                for (r.tokens) |tok| {
+                    got[i][n_got[i]] = tok;
+                    n_got[i] += 1;
+                }
+                t1s[i] = r.next_token;
+                try testing.expectEqual(@as(u64, prompts[i].len + n_got[i]), sv_bat.positionSlot(sids[i]));
+            } else {
+                var out_r: [4]sdk.DraftRound = undefined;
+                try sv_bat.roundBatchSlots(active_sids[0..active_n], allocs[0..active_n], active_t1s[0..active_n], active_caps[0..active_n], samps[0..active_n], out_r[0..active_n]);
+                rounds_run += 1;
+                for (0..active_n) |k| {
+                    const i = active_i[k];
+                    defer a.free(out_r[k].tokens);
+                    for (out_r[k].tokens) |tok| {
+                        got[i][n_got[i]] = tok;
+                        n_got[i] += 1;
+                    }
+                    t1s[i] = out_r[k].next_token;
+                    try testing.expectEqual(@as(u64, prompts[i].len + n_got[i]), sv_bat.positionSlot(sids[i]));
+                }
+            }
+        }
+        try testing.expect(rounds_run >= 2);
+        for (0..n_slots) |i| {
+            try testing.expectEqualSlices(u32, &oracle[i], &got[i]);
+            sv_bat.releaseSlot(sids[i]);
+        }
+    }
 }

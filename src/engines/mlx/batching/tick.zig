@@ -19,6 +19,9 @@ const batchedTickAction = @import("../spec/mtp_groups.zig").batchedTickAction;
 const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
+const publishSpeculativeBlock = @import("../spec/wiring.zig").publishSpeculativeBlock;
+const capAcceptedForTokenBudget = @import("../spec/verify.zig").capAcceptedForTokenBudget;
+const specDecodeUnsupported = @import("../spec/verify.zig").specDecodeUnsupported;
 const mlx_stream = @import("../modules/stream.zig");
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
@@ -305,19 +308,63 @@ fn runMlxStreamBatchedTick(sch: *Scheduler, xfm_ptr: *Transformer, m: *mlx_strea
     }
 
     const max_b: usize = @min(@as(usize, mlx_stream.maxSlots(m)), MAX_BATCH_GROUP);
+    const can_batch_spec = mlx_stream.batchesSpec(m);
+    const spec_max_b: usize = @min(max_b, 4);
     var slot_ids: [MAX_BATCH_GROUP]u32 = undefined;
     var next_toks: [MAX_BATCH_GROUP]u32 = undefined;
     var out_logits: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
     var sample_params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
     var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
+    var allocs: [MAX_BATCH_GROUP]std.mem.Allocator = undefined;
+    var caps: [MAX_BATCH_GROUP]u32 = undefined;
+    var rounds: [MAX_BATCH_GROUP]mlx_stream.Model.DraftRound = undefined;
 
     var off: usize = 0;
     while (off < ready_n) {
-        const chunk_n = @min(max_b, ready_n - off);
+        const cap_b = if (can_batch_spec and ready_n - off <= spec_max_b) spec_max_b else max_b;
+        const chunk_n = @min(cap_b, ready_n - off);
         const sub = ready[off .. off + chunk_n];
         if (chunk_n == 1) {
             try runSingleDecodeTick(sch, sub[0]);
             off += 1;
+            continue;
+        }
+        var all_spec = can_batch_spec and chunk_n <= spec_max_b;
+        if (all_spec) {
+            for (sub) |slot| {
+                const gen = &slot.legacy_gen.?;
+                if (!slot.enable_mtp or !gen.dspark_enabled or gen.has_pending_logits or gen.has_pending_token or specDecodeUnsupported(gen.sampling, gen.logprobs_n)) {
+                    all_spec = false;
+                    break;
+                }
+            }
+        }
+        if (all_spec) {
+            for (sub, 0..) |slot, i| {
+                const gen = &slot.legacy_gen.?;
+                slot_ids[i] = gen.ctx.plugin_slot;
+                next_toks[i] = gen.next_token_id;
+                allocs[i] = slot.allocator;
+                caps[i] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
+            }
+            try mlx_stream.roundBatch(m, slot_ids[0..chunk_n], allocs[0..chunk_n], next_toks[0..chunk_n], caps[0..chunk_n], rounds[0..chunk_n]);
+            for (sub, 0..) |slot, i| {
+                const gen = &slot.legacy_gen.?;
+                const r = rounds[i];
+                const pos = mlx_stream.position(m, slot.ctx.plugin_slot);
+                slot.cache.step = pos;
+                const committed = (gen.commitDsparkRound(slot.allocator, .{
+                    .tokens = r.tokens,
+                    .accepted = r.accepted,
+                    .next_token = r.next_token,
+                }, pos) catch |err| {
+                    slot.markError(@errorName(err));
+                    continue;
+                }).?;
+                defer slot.allocator.free(committed.tokens);
+                publishSpeculativeBlock(sch, slot, gen, committed.tokens);
+            }
+            off += chunk_n;
             continue;
         }
         for (sub, 0..) |slot, i| {

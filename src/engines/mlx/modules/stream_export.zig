@@ -17,6 +17,7 @@ const table: host.Table = .{
     .close = close,
     .max_slots = maxSlots,
     .batches_decode = batchesDecode,
+    .batches_spec = batchesSpec,
     .can_admit = canAdmit,
     .begin = begin,
     .end = end,
@@ -27,6 +28,7 @@ const table: host.Table = .{
     .lane_name = laneName,
     .arm = arm,
     .round = round,
+    .round_batch = roundBatch,
     .lane_receipt = laneReceipt,
 };
 
@@ -66,6 +68,10 @@ fn maxSlots(m: *const host.Model) u32 {
 
 fn batchesDecode(m: *const host.Model) bool {
     return glue.batchesDecode(ofConst(m));
+}
+
+fn batchesSpec(m: *const host.Model) bool {
+    return glue.batchesSpec(ofConst(m));
 }
 
 fn canAdmit(m: *const host.Model, prompt_tokens: usize) bool {
@@ -111,6 +117,15 @@ fn arm(m: *host.Model, slot_id: u32, sampling: ?host.SamplingParams) bool {
 fn round(m: *host.Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32, out: *host.Model.DraftRound) ?[]const u8 {
     const r = glue.round(of(m), slot_id, gpa, t1, accepted_cap) catch |e| return @errorName(e);
     out.* = .{ .tokens = r.tokens, .accepted = r.accepted, .next_token = r.next_token };
+    return null;
+}
+
+fn roundBatch(m: *host.Model, slot_ids: []const u32, allocs: []const std.mem.Allocator, t1s: []const u32, accepted_caps: []const u32, out_rounds: []host.Model.DraftRound) ?[]const u8 {
+    var raw: [glue.max_slots]glue.Model.DraftRound = undefined;
+    glue.roundBatch(of(m), slot_ids, allocs, t1s, accepted_caps, raw[0..slot_ids.len]) catch |e| return @errorName(e);
+    for (0..slot_ids.len) |i| {
+        out_rounds[i] = .{ .tokens = raw[i].tokens, .accepted = raw[i].accepted, .next_token = raw[i].next_token };
+    }
     return null;
 }
 

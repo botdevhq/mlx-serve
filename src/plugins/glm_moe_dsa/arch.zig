@@ -195,6 +195,11 @@ pub fn batchesDecode(m: *const Module) bool {
     return m.batchesDecode();
 }
 
+pub fn batchesSpec(m: *const Module) bool {
+    if (comptime !host_caps.glm) unreachable;
+    return m.batchesSpec();
+}
+
 pub fn canAdmit(m: *const Module, prompt_tokens: usize) bool {
     if (comptime !host_caps.glm) unreachable;
     return m.canAdmit(prompt_tokens);
@@ -246,6 +251,19 @@ pub fn stepBatchSlots(m: *Module, slot_ids: []const u32, ids: []const u32, out_l
 pub fn roundSlot(m: *Module, slot_id: u32, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams) !sdk.DraftRound {
     if (comptime !host_caps.glm) unreachable;
     return m.roundSlot(slot_id, a, t1, accepted_cap, sampling);
+}
+
+pub fn roundBatchSlots(
+    m: *Module,
+    slot_ids: []const u32,
+    allocs: []const std.mem.Allocator,
+    t1s: []const u32,
+    accepted_caps: []const u32,
+    samplings: []const sdk.SamplingParams,
+    out_rounds: []sdk.DraftRound,
+) !void {
+    if (comptime !host_caps.glm) unreachable;
+    return m.roundBatchSlots(slot_ids, allocs, t1s, accepted_caps, samplings, out_rounds);
 }
 
 pub fn positionSlot(m: *const Module, slot_id: u32) u64 {

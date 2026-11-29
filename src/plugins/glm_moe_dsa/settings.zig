@@ -141,6 +141,8 @@ pub const Config = struct {
     /// Total KV cache memory budget across all live + parked slots in multi-slot mode (`kv_pool_gib`, `1..max_kv_pool_gib`;
     /// null = `default_kv_pool_bytes` = 24 GiB).
     kv_pool_bytes: ?u64 = null,
+    /// Enable batched speculative decoding across 2..4 concurrent slots in multi-slot mode (`batch_spec`; null = on).
+    batch_spec: ?bool = null,
     /// Set when `dflash_block_size` or `dflash_bits` is out of range (refused by name at load).
     dflash_invalid: bool = false,
 
@@ -200,7 +202,7 @@ pub const Config = struct {
             else => return,
         };
         var any = false;
-        inline for (.{ "expert_event_gates", "layer_major_prefill", "resident_scratch", "fused_decode", "fused_router", "decode_expert_major", "fused_attn", "fused_idx_score", "mtp_pld", "mtp_quant4", "dflash_pld", "dflash_adaptive", "hybrid_drafter", "resident_prefill", "prefill_nax_moe", "prefill_deq_mla" }) |key| {
+        inline for (.{ "expert_event_gates", "layer_major_prefill", "resident_scratch", "fused_decode", "fused_router", "decode_expert_major", "fused_attn", "fused_idx_score", "mtp_pld", "mtp_quant4", "dflash_pld", "dflash_adaptive", "hybrid_drafter", "resident_prefill", "prefill_nax_moe", "prefill_deq_mla", "batch_spec" }) |key| {
             if (obj.get(key)) |v| if (v == .bool) {
                 @field(c, key) = v.bool;
                 any = true;
@@ -474,6 +476,10 @@ pub const Config = struct {
         return c.kv_pool_bytes orelse default_kv_pool_bytes;
     }
 
+    pub fn batchSpec(c: *const Config) bool {
+        return c.batch_spec orelse true;
+    }
+
     pub fn checkDflash(c: *const Config) error{DflashSettingsInvalid}!void {
         if (c.dflash_invalid) {
             log.warn("glm_moe_dsa: load refused: invalid dflash_block_size (want 2..8) or dflash_bits (want 0, 4, or 8) (DflashSettingsInvalid)\n", .{});
@@ -659,12 +665,16 @@ test "glm settings: dual dflash_pack + mtp_depth and prefill tuning keys parse c
     try testing.expectEqual(@as(?u32, 8192), c.prefill_call_rows);
     try testing.expectEqual(@as(?u32, null), (try settingsOf("{\"prefill_call_rows\": 512}")).prefill_call_rows);
     try testing.expectEqual(@as(?u32, null), (try settingsOf("{\"prefill_call_rows\": 32768}")).prefill_call_rows);
-    // Multi-slot pool keys: default 1 slot / 24 GiB, clamped cleanly to valid ranges.
+    // Multi-slot pool keys: default 1 slot / 24 GiB / batch_spec on, clamped cleanly to valid ranges.
     try testing.expectEqual(@as(u32, 1), (Config{}).maxSlots());
     try testing.expectEqual(@as(u64, 24 << 30), (Config{}).kvPoolBytes());
-    const ms = try settingsOf("{\"max_slots\": 4, \"kv_pool_gib\": 32}");
+    try testing.expect((Config{}).batchSpec());
+    const ms = try settingsOf("{\"max_slots\": 4, \"kv_pool_gib\": 32, \"batch_spec\": false}");
     try testing.expectEqual(@as(u32, 4), ms.maxSlots());
     try testing.expectEqual(@as(u64, 32 << 30), ms.kvPoolBytes());
+    try testing.expect(!ms.batchSpec());
+    try testing.expect((try settingsOf("{\"batch_spec\": true}")).batchSpec());
+    try testing.expect((try settingsOf("{\"batch_spec\": 0}")).batchSpec());
     try testing.expectEqual(@as(u32, 1), (try settingsOf("{\"max_slots\": 0}")).maxSlots());
     try testing.expectEqual(@as(u32, 1), (try settingsOf("{\"max_slots\": 9}")).maxSlots());
     try testing.expectEqual(@as(u64, 24 << 30), (try settingsOf("{\"kv_pool_gib\": 0}")).kvPoolBytes());

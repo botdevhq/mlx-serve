@@ -56,6 +56,7 @@ const SlotReq = struct {
 };
 
 pub const Model = struct {
+    pub const DraftRound = sdk.DraftRound;
     gpa: std.mem.Allocator,
     /// The arch's config and module (it keeps references into `weights`).
     arch: union(Kind) { glm: Bound(.glm) },
@@ -315,6 +316,12 @@ pub fn batchesDecode(m: *const Model) bool {
     };
 }
 
+pub fn batchesSpec(m: *const Model) bool {
+    return switch (m.arch) {
+        inline else => |b, k| if (comptime @hasDecl(Side(k).arch, "batchesSpec")) Side(k).arch.batchesSpec(b.module) else false,
+    };
+}
+
 pub fn canAdmit(m: *const Model, prompt_tokens: usize) bool {
     return switch (m.arch) {
         inline else => |b, k| if (comptime @hasDecl(Side(k).arch, "canAdmit")) Side(k).arch.canAdmit(b.module, prompt_tokens) else true,
@@ -520,6 +527,37 @@ pub fn round(m: *Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_
             return A.draft_lane.round(b.module, gpa, t1, accepted_cap, entry.sampling);
         },
     };
+}
+
+/// One batched speculative decode round across `2..max_slots` active slots.
+pub fn roundBatch(
+    m: *Model,
+    slot_ids: []const u32,
+    allocs: []const std.mem.Allocator,
+    t1s: []const u32,
+    accepted_caps: []const u32,
+    out_rounds: []sdk.DraftRound,
+) !void {
+    std.debug.assert(slot_ids.len >= 2 and slot_ids.len <= max_slots and allocs.len == slot_ids.len and t1s.len == slot_ids.len and accepted_caps.len == slot_ids.len and out_rounds.len == slot_ids.len);
+    var resolved: [max_slots]u32 = undefined;
+    var samplings: [max_slots]sdk.SamplingParams = undefined;
+    for (slot_ids, 0..) |sid, i| {
+        const entry = findSlot(m, sid) orelse return error.InvalidSlotId;
+        if (entry.prompt_due) return error.SlotNotPrefilled;
+        try handover(m, entry);
+        resolved[i] = entry.slot_id;
+        samplings[i] = entry.sampling;
+    }
+    switch (m.arch) {
+        inline else => |b, k| {
+            const A = Side(k).arch;
+            if (comptime @hasDecl(A, "roundBatchSlots")) {
+                try A.roundBatchSlots(b.module, resolved[0..slot_ids.len], allocs, t1s, accepted_caps, samplings[0..slot_ids.len], out_rounds);
+            } else {
+                return error.BatchSpecUnsupported;
+            }
+        },
+    }
 }
 
 /// The draft lane's receipt line for the request (rounds, accepted/round, misses/round, bytes/round), when the arch's

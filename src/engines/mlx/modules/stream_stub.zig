@@ -42,6 +42,9 @@ pub fn maxSlots(_: *const Model) u32 {
 pub fn batchesDecode(_: *const Model) bool {
     return false;
 }
+pub fn batchesSpec(_: *const Model) bool {
+    return false;
+}
 pub fn canAdmit(_: *const Model, _: usize) bool {
     return true;
 }
@@ -70,6 +73,9 @@ pub fn arm(_: *Model, _: u32, _: ?SamplingParams) bool {
     return false;
 }
 pub fn round(_: *Model, _: u32, _: std.mem.Allocator, _: u32, _: u32) !Model.DraftRound {
+    return error.MlxStreamNotBuilt;
+}
+pub fn roundBatch(_: *Model, _: []const u32, _: []const std.mem.Allocator, _: []const u32, _: []const u32, _: []Model.DraftRound) !void {
     return error.MlxStreamNotBuilt;
 }
 pub fn laneReceipt(_: *Model, _: []u8) ?[]const u8 {

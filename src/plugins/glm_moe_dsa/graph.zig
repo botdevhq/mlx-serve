@@ -45,6 +45,8 @@ pub fn setRowExact(re: ?*const rowexact.RowExact) void {
 }
 
 pub const forwardBatchedSlots = @import("batch_forward.zig").forwardBatchedSlots;
+pub const forwardBatchedSpans = @import("batch_forward.zig").forwardBatchedSpans;
+pub const max_batch_rows = @import("batch_forward.zig").max_batch_rows;
 
 pub const G = ops.MlxOps;
 pub const T = G.T;
