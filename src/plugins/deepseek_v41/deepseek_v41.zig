@@ -508,8 +508,9 @@ pub const Dsv41Model = struct {
     ds_wait_ns: u64 = 0,
     ds_prefetch_hits: u64 = 0,
     ds_prefetch_misses: u64 = 0,
-    /// `dsparkDraft` collects it.
-    /// queued draft keeps it: it belongs to a draft already collected).
+    /// Pending draft launched asynchronously ahead of the next round (`--dspark-overlap` / `--dspark-queue`);
+    /// `dsparkDraft` collects it when `(t1, st.n, state_gen, draftBlock, st)` still match.
+    ds_prefetch: ?DraftAhead = null,
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
@@ -650,6 +651,7 @@ pub const Dsv41Model = struct {
     pub fn deinit(self: *Dsv41Model) void {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
+        self.dropPrefetch();
         if (self.dec_state) |*st| st.deinit();
         self.dropAhead();
         self.gpa.free(self.prompt);
@@ -722,7 +724,10 @@ pub const Dsv41Model = struct {
         return if (self.dspark) |ds| ds.delta_loaded else false;
     }
 
-    pub fn dropPrefetch(_: *Dsv41Model) void {}
+    pub fn dropPrefetch(self: *Dsv41Model) void {
+        if (self.ds_prefetch) |*pf| pf.deinit();
+        self.ds_prefetch = null;
+    }
 
     pub fn own(self: *Dsv41Model, x: A) !A {
         self.owned.append(self.gpa, x) catch |e| {
@@ -9902,6 +9907,7 @@ pub fn prefill(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32, vision:
 
 /// A fresh request's empty state.
 pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
+    m.dropPrefetch();
     var fresh = try initState(m, gpa);
     if (m.dec_state) |*st| {
         fresh.snap_at = st.snap_at;
@@ -11035,6 +11041,17 @@ pub const DsparkPhases = dsv4.DsparkPhases;
 /// bigram bias chained position by position on the GPU (greedy), and the
 /// confidence head's logit per position; it truncates the block only when a threshold is set.
 pub fn dsparkDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DsparkDraft {
+    if (m.ds_prefetch) |*pf| {
+        if (draftAheadFits(m, st, pf, t1)) {
+            var owned = pf.*;
+            m.ds_prefetch = null;
+            defer owned.deinit();
+            m.ds_prefetch_hits += 1;
+            return dsparkDraftCollect(m, gpa, &owned);
+        }
+        m.dropPrefetch();
+        m.ds_prefetch_misses += 1;
+    }
     const t0 = monoUs();
     defer m.ds_draft_ns = @intCast((monoUs() - t0) * 1000);
     return draftRows(m, gpa, st, t1, false);
@@ -11049,6 +11066,8 @@ pub const DraftAhead = struct {
     n: usize,
     gen: u64,
     want_conf: bool,
+    block: usize = 0,
+    st_ptr: ?*const State = null,
     ev: [3]A = .{ none, none, none },
     launch_ns: u64 = 0,
     pub fn deinit(self: *DraftAhead) void {
@@ -11063,9 +11082,9 @@ pub fn draftAheadOk(m: *const Dsv41Model) bool {
     return m.dspark != null and m.n_mtp > 0 and !m.draft_shard;
 }
 /// whether `a` is the draft `dsparkDraft(m, _, st, t1)` would make now:
-/// the same token, the same position, the same state.
+/// the same token, position, block width, and state.
 pub fn draftAheadFits(m: *const Dsv41Model, st: *const State, a: *const DraftAhead, t1: u32) bool {
-    return a.t1 == t1 and a.n == st.n and a.gen == m.state_gen;
+    return a.t1 == t1 and a.n == st.n and a.gen == m.state_gen and (a.block == 0 or a.block == m.draftBlock()) and (a.st_ptr == null or a.st_ptr.? == st);
 }
 /// `dsparkDraft`'s graph from `t1` at the state as it stands, handed to the
 /// GPU (`mlx_async_eval`) and not read: the draft runs while the host does other work, `dsparkDraftCollect` reads it.
@@ -11077,7 +11096,7 @@ pub fn dsparkDraftLaunch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1:
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try draftGraph(&sc, m, st, t1, false);
-    var out: DraftAhead = .{ .t1 = t1, .n = st.n, .gen = m.state_gen, .want_conf = g.want_conf };
+    var out: DraftAhead = .{ .t1 = t1, .n = st.n, .gen = m.state_gen, .want_conf = g.want_conf, .block = m.draftBlock(), .st_ptr = st };
     errdefer out.deinit();
     for (&out.ev, g.ev) |*slot, x| hold(slot, x);
     const v = mlx.mlx_vector_array_new_data(&out.ev, out.ev.len);
@@ -11093,7 +11112,9 @@ pub fn dsparkDraftCollect(m: *Dsv41Model, gpa: std.mem.Allocator, a: *DraftAhead
     defer m.ds_draft_ns = a.launch_ns + @as(u64, @intCast((monoUs() - t0) * 1000));
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
+    const tw = monoUs();
     try evalAll(&a.ev);
+    m.ds_wait_ns += @intCast((monoUs() - tw) * 1000);
     return draftRead(&sc, m, gpa, a.t1, &a.ev, a.want_conf, false);
 }
 /// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
@@ -11109,13 +11130,39 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
     defer sc.deinit();
     const g = try draftGraph(&sc, m, st, t1, keep_logits);
     var ev = g.ev;
+    const tw = monoUs();
     try evalAll(&ev);
+    m.ds_wait_ns += @intCast((monoUs() - tw) * 1000);
     return draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
 }
 /// `draftRows`' graph (its arrays `sc`'s): the ids, the confidences (the ids again without them) and the rows `keep_logits`
 /// reads (the ids again otherwise).
 const DraftGraph = struct { ev: [3]A, want_conf: bool };
 fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool) !DraftGraph {
+    const c = &m.cfg;
+    const B = m.draftBlock();
+    var ids: [16]i32 = undefined;
+    for (0..B) |k| ids[k] = @intCast(if (k == 0) t1 else c.dsv4_dspark_noise_token_id);
+    var uids: [16]u32 = undefined;
+    for (uids[0..B], ids[0..B]) |*u, v| u.* = @intCast(v);
+    const emb = try embedIds(m, sc, uids[0..B], m.act);
+    const cur = try sc.ints(ids[0..1], &.{1});
+    return draftGraphBody(sc, m, st, emb, cur, keep_logits);
+}
+/// Like `draftGraph`, taking the anchor token `t1_gpu` (`[1]` int32) as a lazy GPU array so a queued
+/// draft chains directly behind verify on Metal with zero host sync.
+fn draftGraphGpu(sc: *Scope, m: *Dsv41Model, st: *State, t1_gpu: A, keep_logits: bool) !DraftGraph {
+    const c = &m.cfg;
+    const B = m.draftBlock();
+    const ids_arr = if (B == 1) t1_gpu else blk: {
+        var noise: [16]i32 = undefined;
+        for (0..B - 1) |k| noise[k] = @intCast(c.dsv4_dspark_noise_token_id);
+        break :blk try sc.concat(&.{ t1_gpu, try sc.ints(noise[0 .. B - 1], &.{ci(B - 1)}) }, 0);
+    };
+    const emb = try m.embed.rows(sc, ids_arr, m.act);
+    return draftGraphBody(sc, m, st, emb, t1_gpu, keep_logits);
+}
+fn draftGraphBody(sc: *Scope, m: *Dsv41Model, st: *State, emb_raw: A, cur_in: A, keep_logits: bool) !DraftGraph {
     // The draft runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
     m.ablation = st.ablation;
@@ -11125,11 +11172,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     const hc = c.dsv4_hc_mult;
     const d = c.hidden_size;
     const ds = &m.dspark.?;
-    var ids: [16]i32 = undefined;
-    for (0..B) |k| ids[k] = @intCast(if (k == 0) t1 else c.dsv4_dspark_noise_token_id);
-    var uids: [16]u32 = undefined;
-    for (uids[0..B], ids[0..B]) |*u, v| u.* = @intCast(v);
-    const emb = try abl.ablate(sc, m, try embedIds(m, sc, uids[0..B], m.act));
+    const emb = try abl.ablate(sc, m, emb_raw);
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(d) });
     var pre = try onehotPre(sc, m, B);
     for (0..m.n_mtp) |si| x = try stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B);
@@ -11141,7 +11184,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     const normed_raw = if (head_rows) |v| v[0] else try sc.rms(hout, ds.norm, c.rms_norm_eps);
     const normed = try dkern.dspark_delta.applyPostLora(sc, ds, normed_raw, m.act);
     const logits = try sc.astype(try m.head.apply(sc, normed), .float32);
-    var cur = try sc.ints(ids[0..1], &.{1});
+    var cur = cur_in;
     const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
     if (ds.head_ext.kind == .gated) {
         const g = try dkern.dspark_delta.runGatedHead(sc, m, ds, try sc.reshape(logits, &.{ 1, ci(B), -1 }), hout, cur, 1, B, want_conf, keep_logits);
@@ -11851,10 +11894,137 @@ pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, 
 
 /// `dsparkRound` over a given draft (a copied continuation).
 
-pub fn dsparkPrefetch(_: *Dsv41Model, _: std.mem.Allocator, _: *State, _: u32) !void {}
+/// Launch the next round's draft asynchronously on the GPU (`--dspark-overlap`) while the host streams
+/// and runs stop/scheduler checks; collected on the next `dsparkDraft` if state and token match.
+pub fn dsparkPrefetch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !void {
+    m.dropPrefetch();
+    if (!draftAheadOk(m) or st.decoder_stale) return;
+    m.ds_prefetch = try dsparkDraftLaunch(m, gpa, st, t1);
+}
 
-pub fn dsparkRoundQueued(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize, _: usize) !DsparkRound {
-    return dsparkRoundWith(m, gpa, st, t1, d, accepted_cap);
+/// Verify `d` while speculatively queuing the full-accept `commitMain` + next-round draft directly behind
+/// verify on Metal (`--dspark-queue P`). On full acceptance (`accepted == d.len`), the already-committed
+/// stage windows and queued `DraftAhead` are kept with zero host-GPU bubble; on partial acceptance, the
+/// saved pre-commit handles are restored and `dsparkFinish` rolls back normally (bit-exact in both cases).
+pub fn dsparkRoundQueued(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize, next_block: usize) !DsparkRound {
+    if (!draftAheadOk(m) or m.embed_tab != null or m.ds_block == 0 or st.ds.len > 16) {
+        return dsparkRoundWith(m, gpa, st, t1, d, accepted_cap);
+    }
+    m.dropPrefetch();
+    var pending = try dsparkBeginWith(m, gpa, st, t1, d);
+    defer pending.deinit();
+    var am = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am);
+    var masked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(masked);
+    const vl = if (((exactServes(m) and m.exact.argmax) or vexact.mask() != 0) and m.suppress.ctx != null) blk: {
+        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+        defer _ = mlx.mlx_array_free(neg_inf);
+        try mlx.check(mlx.mlx_where(&masked, m.suppress, neg_inf, pending.vl_g, m.s));
+        break :blk masked;
+    } else pending.vl_g;
+    try mlx.check(mlx.mlx_argmax_axis(&am, vl, -1, false, m.s));
+    var am32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am32);
+    try mlx.check(mlx.mlx_astype(&am32, am, .int32, m.s));
+
+    // Flush verify to Metal first so verify completes independently of the queued draft.
+    try asyncEval(am32);
+
+    var saved_mh: A = none;
+    var saved_ds: [16]A = @splat(none);
+    var has_saved = false;
+    var queued: ?DraftAhead = null;
+    defer {
+        if (queued) |*q| q.deinit();
+        if (has_saved) {
+            if (saved_mh.ctx != null) _ = mlx.mlx_array_free(saved_mh);
+            for (0..st.ds.len) |si| if (saved_ds[si].ctx != null) {
+                _ = mlx.mlx_array_free(saved_ds[si]);
+            };
+        }
+    }
+    errdefer if (has_saved) {
+        hold(&st.mh, saved_mh);
+        for (0..st.ds.len) |si| hold(&st.ds[si].buf, saved_ds[si]);
+    };
+
+    const can_queue = accepted_cap >= pending.b and st.verify != null and st.verify.?.mh.ctx != null;
+    if (can_queue) {
+        hold(&saved_mh, st.mh);
+        for (0..st.ds.len) |si| hold(&saved_ds[si], st.ds[si].buf);
+        has_saved = true;
+
+        const qt0 = monoUs();
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        try commitMain(&sc, m, st, st.verify.?.mh, st.verify.?.n0);
+        const t1_gpu = try sc.slice(am32, 0, pending.b, pending.b + 1);
+        const prev_b = m.ds_draft_block;
+        m.ds_draft_block = next_block;
+        defer m.ds_draft_block = prev_b;
+        const g = try draftGraphGpu(&sc, m, st, t1_gpu, false);
+        var pf: DraftAhead = .{
+            .t1 = 0,
+            .n = st.n,
+            .gen = m.state_gen,
+            .want_conf = g.want_conf,
+            .block = m.draftBlock(),
+            .st_ptr = st,
+        };
+        errdefer pf.deinit();
+        for (&pf.ev, g.ev) |*slot, x| hold(slot, x);
+        const v = mlx.mlx_vector_array_new_data(&pf.ev, pf.ev.len);
+        defer _ = mlx.mlx_vector_array_free(v);
+        try mlx.check(mlx.mlx_async_eval(v));
+        pf.launch_ns = @intCast((monoUs() - qt0) * 1000);
+        queued = pf;
+    }
+
+    const tw = monoUs();
+    try mlx.check(mlx.mlx_array_eval(am32));
+    m.ds_wait_ns += @intCast((monoUs() - tw) * 1000);
+    const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
+    var accepted: usize = 0;
+    while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
+    accepted = @min(accepted, accepted_cap);
+    const next_tok: u32 = @intCast(best[accepted]);
+
+    if (queued != null and accepted == pending.b) {
+        const keep_n = accepted + 1;
+        const ft0 = monoUs();
+        st.dropVerify();
+        const ft1 = monoUs();
+        const tokens = try gpa.alloc(u32, keep_n);
+        @memcpy(tokens, pending.verify[0..keep_n]);
+        var pf = queued.?;
+        queued = null;
+        pf.t1 = next_tok;
+        m.ds_prefetch = pf;
+        var ph = pending.phases;
+        ph.verify_ns = @intCast(@max(ft0 - pending.verify_at, 0) * 1000);
+        ph.rollback_ns = @intCast((ft1 - ft0) * 1000);
+        ph.accepted = @intCast(accepted);
+        ph.committed = @intCast(keep_n);
+        ph.submitted = @intCast(pending.b);
+        ph.draft_ns = m.ds_draft_ns;
+        dsparkObserve(m, ph);
+        return .{ .tokens = tokens, .next_token = next_tok, .accepted = @intCast(accepted), .phases = ph };
+    }
+
+    // Partial accept (or queue skipped): discard speculative draft, restore saved stage state, and roll back.
+    if (queued) |*q| {
+        q.deinit();
+        queued = null;
+    }
+    if (has_saved) {
+        hold(&st.mh, saved_mh);
+        for (0..st.ds.len) |si| hold(&st.ds[si].buf, saved_ds[si]);
+    }
+    var r = try dsparkFinish(m, gpa, st, &pending, accepted, next_tok);
+    r.phases.draft_ns = m.ds_draft_ns;
+    dsparkObserve(m, r.phases);
+    return r;
 }
 
 pub fn finishGroupVerify(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, accepted_drafts: []const u32) !void {
