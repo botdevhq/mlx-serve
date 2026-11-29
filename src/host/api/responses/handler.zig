@@ -67,8 +67,8 @@ const splitConstrainedResponse = @import("../chat_completions.zig").splitConstra
 const StreamingTokenStream = @import("../chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("../request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("../request_options.zig").requestHasCompany;
-const requestSpecModes = @import("../request_options.zig").requestSpecModes;
-const pickStreamMode = @import("../request_options.zig").pickStreamMode;
+const requestSpecModesFor = @import("../request_options.zig").requestSpecModesFor;
+const pickStreamModeFor = @import("../request_options.zig").pickStreamModeFor;
 const sendResponse = @import("../../http/respond.zig").sendResponse;
 const SSE_ALLOW_HEADERS_DEFAULT = @import("../../http/respond.zig").SSE_ALLOW_HEADERS_DEFAULT;
 const sendSseHeaders = @import("../../http/respond.zig").sendSseHeaders;
@@ -894,7 +894,7 @@ fn handleResponsesInner(
     var result: request_mod.GenerationResult = undefined;
     if (is_stream) {
         // Pick speculative-decoding mode for the streaming Responses path.
-        const stream_mode = pickStreamMode(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+        const stream_mode = pickStreamModeFor(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), dsv4DraftStages(lm), sampling, 0, requestHasCompany());
         if (stream_mode == .pld) log.info("  pld=enabled (streaming responses, draft_len={d}, key_len={d})\n", .{ http_server.serverState().server_config.default_pld_draft_len, http_server.serverState().server_config.default_pld_key_len });
         if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d})\n", .{lm.drafter_block_size});
         if (stream_mode == .mtp) log.info("  mtp=enabled (streaming responses, depth={d})\n", .{lm.mtp_depth});
@@ -1255,7 +1255,7 @@ fn handleResponsesInner(
     } else {
         // Non-streaming Responses: `requestSpecModes` (DFlash > MTP > drafter
         // > PLD) so /v1/responses gets the same speedup as /v1/chat/completions.
-        const spec = requestSpecModes(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+        const spec = requestSpecModesFor(enable_pld_resp, enable_drafter_resp, enable_mtp_resp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), dsv4DraftStages(lm), sampling, 0, requestHasCompany());
         const use_mtp = spec.use_mtp;
         const use_drafter = spec.use_drafter;
         const use_pld = spec.use_pld;

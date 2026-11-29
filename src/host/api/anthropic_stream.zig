@@ -22,6 +22,7 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const resolveKvAttnFused = @import("request_options.zig").resolveKvAttnFused;
+const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
@@ -37,7 +38,7 @@ const StopStream = @import("../chat/stops.zig").StopStream;
 const emitConstrainedAnthropic = @import("chat_completions.zig").emitConstrainedAnthropic;
 const StreamingTokenStream = @import("chat_stream.zig").StreamingTokenStream;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
-const pickStreamMode = @import("request_options.zig").pickStreamMode;
+const pickStreamModeFor = @import("request_options.zig").pickStreamModeFor;
 const SSE_ALLOW_HEADERS_ANTHROPIC = @import("../http/respond.zig").SSE_ALLOW_HEADERS_ANTHROPIC;
 const sendSseHeaders = @import("../http/respond.zig").sendSseHeaders;
 const utf8TrailingIncomplete = @import("format.zig").utf8TrailingIncomplete;
@@ -97,7 +98,7 @@ pub fn handleAnthropicStreaming(
     // stream adapter below feeds the per-token Anthropic state machine the
     // same way for all three modes.
     const config = lm.config.?;
-    const stream_mode = pickStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+    const stream_mode = pickStreamModeFor(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), dsv4DraftStages(lm), sampling, 0, requestHasCompany());
     if (stream_mode == .pld) log.info("  pld=enabled (streaming, draft_len={d}, key_len={d})\n", .{ http_server.serverState().server_config.default_pld_draft_len, http_server.serverState().server_config.default_pld_key_len });
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d})\n", .{lm.drafter_block_size});
     if (stream_mode == .mtp) log.info("  mtp=enabled (streaming, depth={d})\n", .{lm.mtp_depth});

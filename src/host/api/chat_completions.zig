@@ -78,7 +78,7 @@ const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
-const requestSpecModes = @import("request_options.zig").requestSpecModes;
+const requestSpecModesFor = @import("request_options.zig").requestSpecModesFor;
 const handleStreamingGeneration = @import("chat_stream.zig").handleStreamingGeneration;
 const StreamLogprobs = @import("logprobs.zig").StreamLogprobs;
 const sendSSEChunk = @import("../http/sse.zig").sendSSEChunk;
@@ -1083,7 +1083,7 @@ fn handleNonStreamingGeneration(
     //   2. PLD next if requested AND no logprobs AND no grammar constraint
     //      (constrained decode requires per-token state advancement).
     //   3. Otherwise the regular pipeline.
-    const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
+    const spec = requestSpecModesFor(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), dsv4DraftStages(lm), sampling, logprobs_n, requestHasCompany());
     const use_mtp = spec.use_mtp;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;

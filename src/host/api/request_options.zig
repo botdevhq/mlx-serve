@@ -5,6 +5,7 @@ const std = @import("std");
 const kv_quant_mod = @import("../../sdk/blocks/attention/kv_quant.zig");
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
 const model_mod = @import("../../sdk/config/model.zig");
+const SamplingParams = @import("../../sdk/request/sampling.zig").SamplingParams;
 const log = @import("../../sdk/util/log.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const mlx_engine = @import("../engines/mlx.zig");
@@ -285,6 +286,49 @@ pub fn pickStreamMode(
     return .regular;
 }
 
+/// Like `requestSpecModes`, plus clean greedy grammar-constrained admission on
+/// native draft-stage models (`dsv4DraftStages(lm)`). Sidecar drafters and PLD
+/// stay off when constrained; `Generator` runs bit-exact greedy constrained
+/// verification under `use_mtp`.
+pub fn requestSpecModesFor(
+    enable_pld: bool,
+    enable_drafter: bool,
+    enable_mtp: bool,
+    gemma_drafter_loaded: bool,
+    dflash_loaded: bool,
+    mtp_loaded: bool,
+    native_draft_stages: bool,
+    sampling: SamplingParams,
+    logprobs_n: u32,
+    has_company: bool,
+) RequestSpec {
+    if (sampling.constraint != null) {
+        const greedy = sampling.temperature < 0.01 or sampling.top_k == 1;
+        const ok = logprobs_n == 0 and !sampling.penalized() and greedy and enable_mtp and native_draft_stages;
+        return .{ .use_mtp = ok, .use_drafter = false, .use_pld = false };
+    }
+    return requestSpecModes(enable_pld, enable_drafter, enable_mtp, gemma_drafter_loaded, dflash_loaded, mtp_loaded, sampling.shapesLogits(), logprobs_n, has_company);
+}
+
+pub fn pickStreamModeFor(
+    enable_pld: bool,
+    enable_drafter: bool,
+    enable_mtp: bool,
+    gemma_drafter_loaded: bool,
+    dflash_loaded: bool,
+    mtp_loaded: bool,
+    native_draft_stages: bool,
+    sampling: SamplingParams,
+    logprobs_n: u32,
+    has_company: bool,
+) StreamMode {
+    const r = requestSpecModesFor(enable_pld, enable_drafter, enable_mtp, gemma_drafter_loaded, dflash_loaded, mtp_loaded, native_draft_stages, sampling, logprobs_n, has_company);
+    if (r.use_mtp) return .mtp;
+    if (r.use_drafter) return .drafter;
+    if (r.use_pld) return .pld;
+    return .regular;
+}
+
 // ── tests ──
 
 test "PldDefaults: CLI lengths survive alongside the enable bit" {
@@ -472,4 +516,24 @@ test "requestHasCompany: a second generation request still before its submit is 
     try std.testing.expect(!requestHasCompany());
     text_gen_live.store(2, .monotonic);
     try std.testing.expect(requestHasCompany());
+}
+
+test "requestSpecModesFor: clean greedy native draft stages stay armed under grammar" {
+    const t = std.testing;
+    const Constraint = @import("../../sdk/grammar/constraint.zig").Constraint;
+    var dummy: Constraint = undefined;
+    const greedy: SamplingParams = .{ .temperature = 0.0, .constraint = &dummy };
+    const sampled: SamplingParams = .{ .temperature = 0.7, .constraint = &dummy };
+    const penalized: SamplingParams = .{ .temperature = 0.0, .presence_penalty = 0.5, .constraint = &dummy };
+
+    // Clean greedy on native draft stages: arms MTP only, never drafter/PLD.
+    const ok = requestSpecModesFor(true, true, true, true, true, true, true, greedy, 0, false);
+    try t.expect(ok.use_mtp and !ok.use_drafter and !ok.use_pld);
+
+    // Explicit enable_mtp=false, non-greedy, penalized, logprobs, or non-native models stay serial.
+    try t.expect(!requestSpecModesFor(true, true, false, true, true, true, true, greedy, 0, false).use_mtp);
+    try t.expect(!requestSpecModesFor(true, true, true, true, true, true, true, sampled, 0, false).use_mtp);
+    try t.expect(!requestSpecModesFor(true, true, true, true, true, true, true, penalized, 0, false).use_mtp);
+    try t.expect(!requestSpecModesFor(true, true, true, true, true, true, true, greedy, 1, false).use_mtp);
+    try t.expect(!requestSpecModesFor(true, true, true, true, true, true, false, greedy, 0, false).use_mtp);
 }

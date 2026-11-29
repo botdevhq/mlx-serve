@@ -70,7 +70,7 @@ const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const splitConstrainedResponse = @import("chat_completions.zig").splitConstrainedResponse;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
-const requestSpecModes = @import("request_options.zig").requestSpecModes;
+const requestSpecModesFor = @import("request_options.zig").requestSpecModesFor;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const logHttpSseEvent = @import("../http/respond.zig").logHttpSseEvent;
 const countRejected = @import("../http/errors.zig").countRejected;
@@ -924,7 +924,7 @@ fn handleAnthropicNonStreaming(
 
     // Speculative decoding dispatch — same `requestSpecModes` as
     // chat-completions (DFlash > MTP > drafter > PLD).
-    const spec = requestSpecModes(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), 0, requestHasCompany());
+    const spec = requestSpecModesFor(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), dsv4DraftStages(lm), sampling, 0, requestHasCompany());
     const use_mtp = spec.use_mtp;
     const use_drafter = spec.use_drafter;
     const use_pld = spec.use_pld;
