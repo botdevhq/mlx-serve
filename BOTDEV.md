@@ -2,25 +2,25 @@
 
 This repository ([botdevhq/mlx-serve](https://github.com/botdevhq/mlx-serve)) is bot.dev Labs' unified `26.11.4` fork of [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve) (`e80d4baa`). One binary runs three single-box Mac Studio M5 Ultra setups with bit-exact greedy verification (`0` diffs against plain serial decode):
 
-1. **DeepSeek-V4.1-Flash Lossless (512 GB M5 Ultra):** `136–167 tok/s` code/edit (`61` plain), `5,575 tok/s` cold prefill @ 32K (`5,510` @ 131K, `5,167` with 100% resident Engram cap), `8-stream 152 tok/s`. Optional public `--dspark-delta` draft adapter: [botdevhq/dspark-delta-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/dspark-delta-DeepSeek-V4.1-Flash).
-2. **DeepSeek-V4.1-Flash `twig` Hybrid (256 GB M5 Ultra):** `149–187 tok/s` code/edit (`70` plain), `3,923 tok/s` cold prefill @ 32K (`3,965` @ 128K), `0.50s` cached TTFT, `98.2%` top-1 / `0.007` KL. Weights: [botdevhq/twig-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash).
-3. **Full 744B GLM-5.3 4-bit (512 GB M5 Ultra):** `47–49 tok/s` solo (`52.6–57.9` code/DFlash2, `256K` ctx), **`42.3 tok/s` @ 2 concurrent / `52.5 tok/s` @ 4 concurrent** (`1.94×` plain, `0` greedy diffs, `0.13s` 4-chat cached TTFT), **`1,030 tok/s` cold prefill @ 8K** (`961` @ 32K via `ml-explore/mlx#4802` INT8 NAX QMM). 4-bit MTP head: [botdevhq/GLM-5.3-mtp-affine4](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4).
+1. **DeepSeek-V4.1-Flash Lossless (512 GB M5 Ultra):** `136–167 tok/s` solo code/edit (`61` plain), **bit-exact batched speculative decode `102.6 / 146.2 / 153.6 tok/s` @ 2/3/4 concurrent** (`+34%` over plain batched at N=3, `0` diffs, `300.8 GiB` peak wired), `5,575 tok/s` cold prefill @ 32K (`5,510` @ 131K). Optional public `--dspark-delta` draft adapter: [botdevhq/dspark-delta-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/dspark-delta-DeepSeek-V4.1-Flash).
+2. **DeepSeek-V4.1-Flash `twig` Hybrid (256 GB M5 Ultra):** `149–187 tok/s` solo code/edit (`70` plain), **bit-exact batched speculative decode `123.4 / 161.5 / 163.6 tok/s` @ 2/3/4 concurrent** (`+52.8%` over plain batched at N=4, `0` diffs, `216.2 GiB` peak wired), `3,923 tok/s` cold prefill @ 32K (`3,965` @ 128K), `0.50s` cached TTFT, `98.2%` top-1 / `0.007` KL. Weights: [botdevhq/twig-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash).
+3. **Full 744B GLM-5.3 4-bit (512 GB M5 Ultra):** `47–49 tok/s` solo (`52.6–57.9` code/DFlash2, `256K` ctx), **bit-exact batched speculative decode `53.4 / 59.5 / 62.2 tok/s` @ 2/3/4 concurrent** (`2.3×` plain, `+23.6%` over plain batched at N=2, `0` greedy & seeded stochastic diffs, `0.13s` 4-chat cached TTFT, `407.8 GiB` peak wired), **`1,030 tok/s` cold prefill @ 8K** (`961` @ 32K via `ml-explore/mlx#4802` INT8 NAX QMM). 4-bit MTP head: [botdevhq/GLM-5.3-mtp-affine4](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4).
 
-## Verified M5 Ultra Results (Unified 26.11.4 Build)
+## Verified M5 Ultra Results (Unified `v26.11.4-botdev.3`)
 
-All greedy runs below verified `0` token diffs against plain serial decode.
+All greedy runs below verified `0` token diffs against plain 1-row serial decode.
 
-| Setup | Hardware | Decode (drafted / plain) | Cold prefill | Concurrency / quality notes |
+| Setup | Hardware | Solo decode (drafted / plain) | Concurrent batched spec (`N=2 / N=3 / N=4`) | Cold prefill / memory |
 |---|---|---:|---:|---|
-| **DeepSeek-V4.1-Flash Lossless** | 512 GB M5 Ultra | `136–167` code/edit (`61` plain) | `5,575 tok/s` @ 32K (`5,510` @ 131K, `5,167` with 100% resident Engram cap) | `8-stream 152 tok/s`, bit-exact greedy (`0` diffs), optional [DSpark delta](https://huggingface.co/botdevhq/dspark-delta-DeepSeek-V4.1-Flash) |
-| **DeepSeek-V4.1-Flash `twig` Hybrid** | 256 GB M5 Ultra | `149–187` code/edit (`70` plain) | `3,923 tok/s` @ 32K (`3,965` @ 128K) | `0.50s` cached TTFT, `98.2%` top-1 / `0.007` KL, [HF pack](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash) |
-| **Full 744B GLM-5.3 4-bit** | 512 GB M5 Ultra | `47–49` solo (`52.6–57.9` code/DFlash2; `27` plain) | **`1,030 tok/s`** @ 8K (`961` @ 32K) | **Multi-slot `N=2: 42.3 tok/s` / `N=4: 52.5 tok/s`** (`0` diffs, `0.13s` 4-chat cached TTFT, `408.1 GiB` peak wired), `256K` ctx, [Q4 MTP](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4) |
+| **DeepSeek-V4.1-Flash Lossless** | 512 GB M5 Ultra | `136–167` code/edit (`61` plain) | **`102.6 / 146.2 / 153.6 tok/s`** (`0` diffs) | `5,575 tok/s` @ 32K (`5,510` @ 131K), `300.8 GiB` wired, optional [DSpark delta](https://huggingface.co/botdevhq/dspark-delta-DeepSeek-V4.1-Flash) |
+| **DeepSeek-V4.1-Flash `twig` Hybrid** | 256 GB M5 Ultra | `149–187` code/edit (`70` plain) | **`123.4 / 161.5 / 163.6 tok/s`** (`0` diffs) | `3,923 tok/s` @ 32K (`3,965` @ 128K), `216.2 GiB` wired, `98.2%` top-1 / `0.007` KL, [HF pack](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash) |
+| **Full 744B GLM-5.3 4-bit** | 512 GB M5 Ultra | `47–49` mean (`57.9` code; `27` plain) | **`53.4 / 59.5 / 62.2 tok/s`** (`0` diffs) | `1,030 tok/s` @ 8K (`961` @ 32K), `0.13s` 4-chat warm TTFT, `407.8 GiB` wired, `256K` ctx, [Q4 MTP](https://huggingface.co/botdevhq/GLM-5.3-mtp-affine4) |
 
 ## What This Fork Adds on Top of Upstream `e80d4baa`
 
-- **Full 744B GLM-5.3 stack (`glm_moe_dsa` + `glm5_next` 64H DSA sparse NAX):** Exact `M=2..8` verify, Q4 DFlash2, Q4 MTP, zero-sync resident NAX prefill, auto-hybrid DFlash2 + MTP drafting, **multi-slot concurrent decode pool (`max_slots`, `kv_pool_gib`) with bit-exact batched forward, warm multi-chat prefix reuse (`>=64` tok strong hit), live join/leave & cancel handling, and automatic return to solo speculative decode**, plus isolated streaming runtime.
+- **Full 744B GLM-5.3 stack (`glm_moe_dsa` + `glm5_next` 64H DSA sparse NAX):** Exact `R=2..16` verify (`vec<T,4>` TG SRAM kernels avoiding Apple GPU 16 KiB occupancy cliff, dual 64-bit ballot MoE dedup), Q4 DFlash2, Q4 MTP, zero-sync resident NAX prefill, auto-hybrid DFlash2 + MTP drafting, **multi-slot concurrent decode pool (`max_slots`, `kv_pool_gib`) with bit-exact batched speculative decoding across `N=2..4` slots (batched depth-by-depth MTP `draftBatch`, confidence-gated bonus verify rows up to `R<=10`, position-keyed RNG parity for seeded sampling, warm multi-chat prefix reuse, live join/leave & cancel)**, plus isolated streaming runtime.
 - **Lossless DeepSeek-V4.1 prefill wins:** Audited lossless prompt-prefill pipeline from David Tai's PR #1256 (`ddalcu/mlx-serve`, `505081c6`), including wide reserve Metal buffers (`patches/mlx-metal-wide-reserve.patch`), staged NAX gathers, fused MXFP8 QMM, and flash prompt attention.
-- **DeepSeek-V4.1 `twig` hybrid and exact decode kernels:** Mixed hot MXFP4 + cold compressed banks (`twig-hybrid-pack`), zero-copy all-hot native overlay (`twig-hybrid-overlay`), `vexact` multi-row verify, `--dec-rows 8`, `--dec-attn-out-fast`, `--dec-proj-fast`, `--exact-batch` / `--exact-batch-max 2..16`, `--engram-mmap`, and `--dspark-delta` / `--dspark-grow` / `--dspark-grow-policy`.
+- **DeepSeek-V4.1 `twig` hybrid, exact decode, and bit-exact batched DSpark:** Mixed hot MXFP4 + cold compressed banks (`twig-hybrid-pack`), zero-copy all-hot native overlay (`twig-hybrid-overlay`), `vexact` multi-row verify, `--exact-group-verify` (bit-exact concurrent DSpark drafting + verification up to `R=16` with fused batched stage drafting and startup pre-warming via `--dspark-warm`), 128-bit ballot `--dec-hyb-dedup` up to `R=16`, `--dec-rows 8`, `--dec-attn-out-fast`, `--dec-proj-fast`, `--exact-batch` / `--exact-batch-max 2..16`, `--engram-mmap`, and `--dspark-delta` / `--dspark-grow` / `--dspark-grow-policy`.
 - **MLX Metal INT8 NAX affine QMM:** Applies upstream [ml-explore/mlx#4802](https://github.com/ml-explore/mlx/pull/4802) (`c9108083`) via `patches/mlx-int8-qmm-nax-4802.patch`.
 
 ## Build From Source (Apple Silicon)
@@ -89,7 +89,7 @@ hf download botdevhq/GLM-5.3-mtp-affine4 --local-dir ./glm53-mtp
 # python3 scripts/glm53_mtp_affine.py --src ./GLM-5.3-release --dst ./glm53-mtp
 ```
 
-Place a `model-settings.json` file inside `./glm53-pack` (adjust `mtp_pack` and `dflash_pack` to your absolute paths, or omit either key to run without that drafter). Setting `max_slots: 4` and `kv_pool_gib: 24` enables the multi-slot concurrent decode pool (solo traffic still uses full hybrid speculative decoding; 2–4 overlapping streams automatically run bit-exact batched decode, and up to 4 chats retain warm KV prefixes):
+Place a `model-settings.json` file inside `./glm53-pack` (adjust `mtp_pack` and `dflash_pack` to your absolute paths, or omit either key to run without that drafter). Setting `max_slots: 4` and `kv_pool_gib: 24` enables the multi-slot concurrent decode pool (solo traffic runs full hybrid DFlash2 + MTP drafting; 2–4 overlapping streams automatically run bit-exact batched speculative decoding via shared MTP `draftBatch` + `R<=10` verify, and up to 4 chats retain warm KV prefixes):
 
 ```json
 {

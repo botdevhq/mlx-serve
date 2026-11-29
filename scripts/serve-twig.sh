@@ -25,6 +25,7 @@ case "$1" in
       --max-concurrent 8
       --exact-batch
       --exact-batch-max 8
+      --dec-hyb-dedup
       --prefix-cache-entries 2
     )
     ;;
@@ -86,4 +87,5 @@ exec "$(dirname "$0")/../zig-out/bin/mlx-serve" \
   --dec-proj-fast \
   --engram-mmap \
   --dspark-warm \
+  --exact-group-verify \
   "${profile[@]}"
