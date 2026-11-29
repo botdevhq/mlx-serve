@@ -106,7 +106,9 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        if (!yieldsToCompany(mode, mlx.cudaAvailable(), s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark)) {
+        // A round-based stochastic request cannot share a width-changing exact round.
+        const partner = company.dspark and (!@import("../../env.zig").one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY) or dspark_group.slotGroupable(s));
+        if (!yieldsToCompany(mode, mlx.cudaAvailable(), s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), partner)) {
             s.company_ticks = 0;
             continue;
         }

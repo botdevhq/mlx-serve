@@ -144,15 +144,19 @@ pub const GroupCosts = [MAX_GROUP_ROWS + 1]f32;
 /// `r` likeliest drafts (a slot's in order), so the choice is the `r` with the best expected tokens per ms, the fewer
 /// rows on a near tie. Writes slot k's drafts to verify to `drafts[k]`; returns the expected tokens.
 pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts: []u32) f32 {
+    return chooseGroupRowsLimited(p, costs, drafts, MAX_GROUP_ROWS);
+}
+
+pub fn chooseGroupRowsLimited(p: []const []const f32, costs: *const GroupCosts, drafts: []u32, row_limit: usize) f32 {
     const n = p.len;
-    std.debug.assert(n >= 1 and n <= MAX_GROUP_ROWS);
+    std.debug.assert(n >= 1 and n <= row_limit and row_limit <= MAX_GROUP_ROWS);
     var alive: [MAX_GROUP_ROWS]f32 = @splat(1);
     var next: [MAX_GROUP_ROWS]u32 = @splat(0);
     var picks: [MAX_GROUP_ROWS]u8 = undefined;
     var tokens: [MAX_GROUP_ROWS + 1]f32 = undefined;
     tokens[n] = @floatFromInt(n);
     var r = n;
-    while (r < MAX_GROUP_ROWS) {
+    while (r < row_limit) {
         var pick: ?usize = null;
         var gain: f32 = 0;
         for (p, 0..) |pk, k| {
@@ -904,5 +908,19 @@ test "dspark-grow-policy: dynamic B in {3, 5, 7} and width-scaled draftMsForBloc
     var gmid = GrowGate{};
     for (0..5) |_| {
         try testing.expectEqual(@as(usize, 5), gmid.observeRound(3, 2, 5, 7, true));
+    }
+}
+
+test "exact-group-verify reserves every anchor and prices only the remaining rows" {
+    const high: [7]f32 = @splat(1);
+    const low: [7]f32 = @splat(0.02);
+    const p = [_][]const f32{ &low, &high, &low, &low };
+    const costs: GroupCosts = @splat(1);
+    var drafts: [4]u32 = undefined;
+    for (2..5) |n| {
+        for (n..9) |limit| {
+            _ = chooseGroupRowsLimited(p[0..n], &costs, drafts[0..n], limit);
+            for (drafts[0..n], 0..) |d, k| try testing.expectEqual(if (k == 1) limit - n else 0, d);
+        }
     }
 }

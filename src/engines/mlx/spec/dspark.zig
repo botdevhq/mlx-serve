@@ -553,9 +553,9 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const idx = try self.mtpLookupIndex(allocator);
     const capped = env.span(.MLX_SERVE_DSPARK_COPY_ROWS) != null;
     const drafts = if (capped)
-        copyDraftLimit(dsv41_mod.maxVerifyDrafts(mdl), dsv41_mod.fusedVerifyRows(), exactSchedule(self))
+        copyDraftLimit(soloDraftLimit(self, mdl), dsv41_mod.fusedVerifyRows(), exactSchedule(self))
     else
-        dsv41_mod.maxVerifyDrafts(mdl);
+        soloDraftLimit(self, mdl);
     if (drafts == 0) return null;
     const found = idx.matchBest(t1, @intCast(drafts));
     // A capped copy (`--dspark-copy-rows`) may be as long as the stage block: it still skips the stage forward.
@@ -625,7 +625,7 @@ fn copyDraftLimit(max: usize, fused_rows: usize, exact: bool) usize {
     return @min(drafts, if (exact) fused_rows -| 1 else default_copy_rows - 1);
 }
 
-fn copyThreshold(block: usize, drafts: usize) usize {
+pub fn copyThreshold(block: usize, drafts: usize) usize {
     // Widening the cap must still accept a six-row match at a span or budget boundary.
     const minimum = if (drafts < max_wide_copy_rows) @min(drafts, default_copy_rows - 1) else drafts;
     return @min(block, minimum -| 1);
@@ -635,6 +635,14 @@ pub fn exactSchedule(self: *const Generator) bool {
     const vx = dsv41_mod.verify_exact;
     if (vx.mask() & vx.servedBits() != vx.servedBits()) return false;
     return !self.dspark_stochastic or (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling));
+}
+
+// A request entering or leaving a group can take its next round alone.
+fn soloDraftLimit(self: *const Generator, mdl: *const dsv41_mod.Dsv41Model) usize {
+    const max = dsv41_mod.maxVerifyDrafts(mdl);
+    if (dsv41_mod.exactGroupVerify(mdl) and exactSchedule(self))
+        return @min(max, dsv41_mod.groupSpanLimit(&mdl.dec_state.?) - 1);
+    return max;
 }
 
 pub fn smoothFor(self: *const Generator) bool {
@@ -734,7 +742,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         verifyDraftsDinkelbach(d.confidence[0..available], &pol.calib, &prices, d_ms, pol.dinkelbach.lambda(pol.plain.ms))
     else
         verifyDraftsAt(d.confidence[0..available], &pol.calib, &prices);
-    d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
+    d.len = @min(d.len, soloDraftLimit(self, mdl));
     // Without a measured ladder the built-in prior/512 ladders know nothing of the op-chain cliff past fused rows.
     if (!smooth and measuredCosts() == null) d.len = @min(d.len, dsv41_mod.fusedVerifyRows() - 1);
     const verified_rows: u32 = @intCast(d.len + 1);

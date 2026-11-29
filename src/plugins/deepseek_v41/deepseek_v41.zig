@@ -1072,6 +1072,37 @@ fn outputHead(sc: *Scope, m: *const Dsv41Model, h: A, exact: bool, fused: bool) 
     return sc.astype(try m.head.apply(sc, try sc.rms(h, m.norm, eps)), .float32);
 }
 
+pub const exact_group_max_slots: usize = 4;
+
+/// The M5 verify probe covers at most eight total rows. A wider kernel alone does not extend that proof.
+pub fn exactGroupRows() usize {
+    return @min(8, dkern.rowsCap());
+}
+
+/// End a group's verify span before a later row wraps onto physical row zero.
+pub fn groupSpanLimit(st: *const State) usize {
+    const ring = st.layers[0].win.cap;
+    const slot = st.n % ring;
+    if (slot == 0 and @import("decode/hybrid_fused.zig").fusionPart("attncur")) return 1;
+    return ring - slot;
+}
+
+/// The exact group shares only the served arithmetic paths (`served` or `served,fused`).
+pub fn exactGroupVerify(m: *const Dsv41Model) bool {
+    if (!env.one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY)) return false;
+    const mask = vexact.mask();
+    return (mask == vexact.servedBits() or mask == vexact.servedFusedBits()) and !dkern.ffn_in.fusionListed("ffnfast") and dkern.rowsCap() >= 2 and
+        mlx.streamIsGpu(m.s) and m.trace == null and m.tp == null and m.pair == null and m.streamed == null;
+}
+
+fn collapseHeadRows(sc: *Scope, x: A, pre: A, separate: bool) !A {
+    const n = dim(x, 0);
+    if (!separate or n == 1 or n > dkern.max_rows) return hcCollapse(sc, x, pre);
+    var rows: [dkern.max_rows]A = undefined;
+    for (rows[0..n], 0..) |*row, r| row.* = try hcCollapse(sc, try row1(sc, x, r), try row1(sc, pre, r));
+    return sc.concat(rows[0..n], 0);
+}
+
 const exact_batch_max_slots = dkern.exact_batch_max_rows;
 
 pub fn exactBatchMaxSlots() usize {
@@ -7925,8 +7956,25 @@ fn finishProjected(sc: *Scope, m: *Dsv41Model, li: usize, x: A, pre: *A, sa: *co
 /// Row `r` of `x` as its own contiguous array (a 1-row step's inputs are whole arrays; some kernels read from the
 /// buffer's start).
 fn row1(sc: *Scope, x: A, r: usize) !A {
+    return contiguousRows(sc, x, r, r + 1);
+}
+
+fn spanRows(sc: *Scope, x: A, sp: *const Spans, k: usize) !A {
+    const lo, const hi = sp.bounds(k);
+    return contiguousRows(sc, x, lo, hi);
+}
+
+fn spanOpt(sc: *Scope, x: ?A, sp: *const Spans, k: usize) !?A {
+    return if (x) |v| try spanRows(sc, v, sp, k) else null;
+}
+
+fn spanSplit(sc: *Scope, x: *const Split, sp: *const Spans, k: usize) !Split {
+    return .{ .pre = try spanRows(sc, x.pre, sp, k), .post = try spanRows(sc, x.post, sp, k), .comb = try spanRows(sc, x.comb, sp, k) };
+}
+
+fn contiguousRows(sc: *Scope, x: A, lo: usize, hi: usize) !A {
     var o = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_contiguous(&o, try sc.slice(x, 0, r, r + 1), false, sc.s), &o);
+    return sc.res(mlx.mlx_contiguous(&o, try sc.slice(x, 0, lo, hi), false, sc.s), &o);
 }
 
 fn row1Opt(sc: *Scope, x: ?A, r: usize) !?A {
@@ -9914,6 +9962,7 @@ pub fn snapshotArithmetic(m: *const Dsv41Model) u64 {
     }
     std.hash.autoHash(&h, .{ vexact.mask(), cedEnabled(), dkern.rowsCap(), device.deviceGeneration(), device.naxAvailable() });
     std.hash.autoHash(&h, .{ m.qat_off, m.attn_f16, m.head.qp, m.act, m.tp, m.pair, m.regions.len, m.n_mtp, m.hybrid != null });
+    if (env.one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY)) h.update("dsv41-exact-group-verify-v1");
     if (env.one(.MLX_SERVE_DSV41_EXACT_BATCH)) h.update("dsv41-exact-batch-v1");
     if (exactBatchMaxSlots() != 4) {
         h.update("dsv41-exact-batch-max-v1");
@@ -10611,6 +10660,11 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         offs[k + 1] = offs[k] + ch.len;
     }
     const R = offs[N];
+    const group_verify = verify and exactGroupVerify(m);
+    if (group_verify and (N < 2 or N > exact_group_max_slots or R > exactGroupRows())) return error.Dsv41BatchUnsupported;
+    if (group_verify) for (states, chunks) |st, ch| {
+        if (ch.len > groupSpanLimit(st)) return error.Dsv41BatchUnsupported;
+    };
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
     for (states, gens) |st, g| {
         if (st.verify != null) return error.Dsv41BatchUnsupported;
@@ -10683,7 +10737,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
             hold(&sp.pres[k], try onehotPre(&sc, m, hi - lo));
         }
     }
-    const exact = !verify and exactBatch(m, N);
+    const exact = group_verify or (!verify and exactBatch(m, N));
     var counters: [exact_batch_max_slots]A = @splat(none);
     const private_counters = counters[0..if (exact) N else 0];
     for (private_counters) |*counter| counter.* = dkern.wo_a.newCounter();
@@ -10711,8 +10765,8 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     for (states, chunks) |st, ch| st.n += ch.len;
     const rows = try gpa.alloc(A, N);
     defer gpa.free(rows);
-    for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
-    const logits = try outputHead(&sc, m, try sc.concat(rows, 0), exact or vexact.on(.head, N), exact or vexact.fusedOn(.head, N));
+    for (rows, 0..) |*h, k| h.* = try collapseHeadRows(&sc, sp.xs[k], sp.pres[k], group_verify and !vexact.enabled(.fused));
+    const logits = try outputHead(&sc, m, try sc.concat(rows, 0), exact or vexact.on(.head, R), (exact and (!group_verify or vexact.enabled(.fused))) or vexact.fusedOn(.head, R));
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -10722,7 +10776,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     }
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_async_eval(vec));
+    try mlx.check(if (verify) mlx.mlx_eval(vec) else mlx.mlx_async_eval(vec));
     if (!verify) for (states, gens) |st, g| {
         st.snap_arithmetic = snapshotArithmetic(m);
         try snapshotStateIfDue(st, g);
@@ -10769,8 +10823,8 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
             if (e.layer != li) continue;
             var rows: [exact_batch_max_slots]A = undefined;
             for (rows[0..N], 0..) |*r, k| r.* = try spanEngramRows(&sc, m, gpa, sp, k, e, ek);
-            const y = try engramApplyRows(&sc, m, e, try sc.concat(parts, 0), try sc.concat(rows[0..N], 0), true);
-            for (parts, 0..) |*p, k| p.* = try row1(&sc, y, k);
+            const y = try engramApplyRows(&sc, m, e, try sc.concat(parts, 0), try sc.concat(rows[0..N], 0), states[0].verify == null or vexact.enabled(.fused));
+            for (parts, 0..) |*p, k| p.* = try spanRows(&sc, y, sp, k);
         }
         for (parts, 0..) |x, k| try captureTarget(&sc, m, sp, li, k, x);
     } else for (parts, 0..) |*p, k| {
@@ -10829,7 +10883,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
 fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const Spans, li: usize, parts: []const A, counters: []const A) !bool {
     const kp = &(m.dec.in_proj orelse return false);
     const kq = m.dec.wq_b orelse return false;
-    const row_cap = if (counters.len != 0) dkern.exactBatchRowsCap() else dkern.rowsCap();
+    const row_cap = if (counters.len != 0) (if (states[0].verify != null) exactGroupRows() else dkern.exactBatchRowsCap()) else dkern.rowsCap();
     if (sp.L > row_cap or li >= m.regions.len or m.streamed != null) return false;
     if (m.tp != null and m.dec.attn != null) return false;
     if (m.tp == null and (!compiledAt(m, 1) or !compiledAt(m, sp.L))) return false;
@@ -10848,38 +10902,38 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
         var all_wo_a = true;
         for (states, 0..) |st, k| {
             var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .wo_a_counter = counters[k] };
-            att[k] = try projectedAttention(sc, m, st, li, st.n, &sh, try row1(sc, w.q, k), try row1(sc, w.kv_row, k),
-                try row1Opt(sc, a.comp, k), try row1Opt(sc, a.iw, k), try row1Opt(sc, w.q_idx, k));
+            att[k] = try projectedAttention(sc, m, st, li, st.n, &sh, try spanRows(sc, w.q, sp, k), try spanRows(sc, w.kv_row, sp, k),
+                try spanOpt(sc, a.comp, sp, k), try spanOpt(sc, a.iw, sp, k), try spanOpt(sc, w.q_idx, sp, k));
             hold(&sp.topks[k], sh.topk);
             hold(&sp.cands[k], sh.cand);
             if (att[k] == .wo_a) oa[k] = att[k].wo_a else all_wo_a = false;
         }
         const n = states.len;
         // ffnfast selects different router math above two rows. Keep the solo FFN in that mode.
-        if (all_wo_a and !(n > 2 and dkern.ffn_in.fusionListed("ffnfast"))) if (try ffnInFused(sc, m, ly, try sc.concat(oa[0..n], 0), x, &w.sa)) |f| {
+        if (all_wo_a and !(sp.L > 2 and dkern.ffn_in.fusionListed("ffnfast"))) if (try ffnInFused(sc, m, ly, try sc.concat(oa[0..n], 0), x, &w.sa)) |f| {
             if (m.hybrid) |hy| try hybridCount(sc, m, hy, li, f.idx);
             const y = if (m.hybrid) |hy| try hybridFused(sc, m, hy, li, f.h2, f.idx, f.wts, f.x1, &f.sf) else null;
             if (y != null) {
                 vexact.put("L{d}.batch.routes", .{li}, f.idx);
-                if (!m.exact_batch_logged[n - 2]) {
+                if (states[0].verify == null and !m.exact_batch_logged[n - 2]) {
                     m.exact_batch_logged[n - 2] = true;
                     log.info("[batched] exact DeepSeek-V4.1 projections and hybrid MoE engaged (slots={d}, layer={d})\n", .{ n, li });
                 }
             }
             for (0..n) |k| {
-                const out = if (y) |v| try row1(sc, v, k) else blk: {
-                    const row: dkern.ffn_in.Out = .{ .h2 = try row1(sc, f.h2, k), .idx = try row1(sc, f.idx, k), .wts = try row1(sc, f.wts, k), .x1 = try row1(sc, f.x1, k), .sf = try splitRow(sc, &f.sf, k) };
+                const out = if (y) |v| try spanRows(sc, v, sp, k) else blk: {
+                    const row: dkern.ffn_in.Out = .{ .h2 = try spanRows(sc, f.h2, sp, k), .idx = try spanRows(sc, f.idx, sp, k), .wts = try spanRows(sc, f.wts, sp, k), .x1 = try spanRows(sc, f.x1, sp, k), .sf = try spanSplit(sc, &f.sf, sp, k) };
                     break :blk try ffnTail(sc, m, li, &row);
                 };
                 hold(&sp.xs[k], out);
-                hold(&sp.pres[k], try row1(sc, f.sf.pre, k));
+                hold(&sp.pres[k], try spanRows(sc, f.sf.pre, sp, k));
             }
             return true;
         };
         // Attention already advanced the rings. Finish each row with its regular decode FFN.
         for (0..n) |k| {
             var pre = sp.pres[k];
-            const sa = try splitRow(sc, &w.sa, k);
+            const sa = try spanSplit(sc, &w.sa, sp, k);
             hold(&sp.xs[k], try finishProjected(sc, m, li, parts[k], &pre, &sa, att[k]));
             hold(&sp.pres[k], pre);
         }

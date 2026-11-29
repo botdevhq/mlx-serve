@@ -994,6 +994,8 @@ pub fn main(init: std.process.Init) !void {
             env.set(.MLX_SERVE_DSV41_ENGRAM_MMAP, "1");
         } else if (std.mem.eql(u8, args[i], "--exact-batch")) {
             env.set(.MLX_SERVE_DSV41_EXACT_BATCH, "1");
+        } else if (std.mem.eql(u8, args[i], "--exact-group-verify")) {
+            env.set(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY, "1");
         } else if (std.mem.eql(u8, args[i], "--exact-batch-max") and i + 1 < args.len) {
             i += 1;
             const n = std.fmt.parseInt(usize, args[i], 10) catch {
