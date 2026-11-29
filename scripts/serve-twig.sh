@@ -27,6 +27,8 @@ case "$1" in
       --exact-batch-max 8
       --dec-hyb-dedup
       --prefix-cache-entries 2
+      --dspark-overlap
+      --dspark-queue 0.65
     )
     ;;
   512)
