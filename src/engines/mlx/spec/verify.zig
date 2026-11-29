@@ -82,11 +82,19 @@ pub fn constrainedGreedySpecEligible(sampling: SamplingParams, logprobs_n: u32) 
 }
 
 /// Per-tick gate for bit-exact greedy constrained speculative decoding: request is
-/// eligible, protocol (if present) has reached `.json_body`, and grammar is still live.
+/// eligible, protocol (if present) is in `.json_body` (with a live grammar) or in
+/// unconstrained `.reasoning` (outside forced recovery and without a finite `think_bound`).
 pub fn constrainedGreedySpecActive(sampling: SamplingParams, logprobs_n: u32) bool {
     if (!constrainedGreedySpecEligible(sampling, logprobs_n)) return false;
     const c = sampling.constraint.?;
-    if (c.proto != null and c.pstate.phase != .json_body) return false;
+    if (c.proto != null) {
+        if (c.pstate.recovering) return false;
+        if (c.pstate.phase == .reasoning) {
+            const tb = sampling.think_bound orelse return true;
+            return tb.budget == std.math.maxInt(u32);
+        }
+        if (c.pstate.phase != .json_body) return false;
+    }
     return !c.grammar.isDead();
 }
 
@@ -225,11 +233,20 @@ test "constrainedGreedySpecEligible and constrainedGreedySpecActive enforce gree
     try testing.expect(!constrainedGreedySpecEligible(.{ .temperature = 0.0, .presence_penalty = 0.5, .constraint = &c }, 0));
     try testing.expect(!constrainedGreedySpecEligible(.{ .temperature = 0.0, .constraint = &c }, 1));
 
-    // Protocol phases: only `.json_body` is active; `.reasoning`/`.choice`/`.header` stay serial.
+    // Protocol phases: `.json_body` and unbounded `.reasoning` are active;
+    // finite `think_bound`, recovery, `.choice`, and `.header` stay serial.
+    const ThinkBound = @import("../../../sdk/request/forced.zig").ThinkBound;
+    var unbounded_tb: ThinkBound = .{ .budget = std.math.maxInt(u32), .opener_id = null, .closer_id = 1, .forced = &.{}, .in_think = true };
+    var finite_tb: ThinkBound = .{ .budget = 128, .opener_id = null, .closer_id = 1, .forced = &.{}, .in_think = true };
     c.proto = &dummy_proto;
     c.pstate.phase = .reasoning;
     try testing.expect(constrainedGreedySpecEligible(.{ .temperature = 0.0, .constraint = &c }, 0));
+    try testing.expect(constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
+    try testing.expect(constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c, .think_bound = &unbounded_tb }, 0));
+    try testing.expect(!constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c, .think_bound = &finite_tb }, 0));
+    c.pstate.recovering = true;
     try testing.expect(!constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
+    c.pstate.recovering = false;
     c.pstate.phase = .choice;
     try testing.expect(!constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
     c.pstate.phase = .header;

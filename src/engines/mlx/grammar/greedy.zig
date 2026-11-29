@@ -8,6 +8,7 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
+const rp_mod = @import("../../../sdk/grammar/protocol.zig");
 const token_mask = @import("../../../sdk/grammar/token_mask.zig");
 const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const Constraint = @import("constraint.zig").Constraint;
@@ -276,6 +277,221 @@ pub fn acceptConstrainedRows(
         } else {
             consecutive_pad.* = 0;
         }
+        accepted += 1;
+    }
+    unreachable;
+}
+
+/// Pick the first reasoning-allowed token from a single row's top-K candidates already sorted by
+/// `(value desc, token_id asc)`. Returns `null` when fallback to `applyReasoningMask` is required.
+pub fn pickFromTopKReasoningRow(
+    vals: []const f32,
+    ids: []const i32,
+    proto: *const rp_mod.Protocol,
+    pstate: *const rp_mod.State,
+    grammar: *token_mask.Grammar,
+    token_bytes: *const token_mask.TokenBytes,
+) std.mem.Allocator.Error!?u32 {
+    std.debug.assert(vals.len == ids.len);
+    for (vals) |v| {
+        if (std.math.isNan(v)) return null;
+    }
+    for (vals, ids) |v, id| {
+        if (v == -std.math.inf(f32)) return null;
+        if (id < 0) continue;
+        const tok: u32 = @intCast(id);
+        if (try rp_mod.isReasoningTokenAllowed(proto, pstate, grammar, token_bytes, tok)) {
+            return tok;
+        }
+    }
+    return null;
+}
+
+/// Exact fallback matching `nextReasoningStep`: builds `applyReasoningMask` and runs `mlx_argmax_axis`
+/// on row `row_idx` of `logits_2d` (`[rows, V]`), honoring `suppress_mask`.
+pub fn fallbackReasoningArgmaxRow(
+    allocator: std.mem.Allocator,
+    logits_2d: mlx.mlx_array,
+    row_idx: usize,
+    constraint: *Constraint,
+    proto: *const rp_mod.Protocol,
+    suppress_mask: ?mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !u32 {
+    const invalid_crossers = try rp_mod.applyReasoningMask(proto, &constraint.pstate, constraint.grammar, constraint.token_bytes, constraint.mask_buf);
+    const sh = mlx.getShape(logits_2d);
+    const rows: usize = @intCast(sh[0]);
+    const vocab = sh[1];
+    var sliced: mlx.mlx_array = .{ .ctx = null };
+    defer if (sliced.ctx != null) {
+        _ = mlx.mlx_array_free(sliced);
+    };
+    const row = if (rows == 1) logits_2d else blk: {
+        sliced = mlx.mlx_array_new();
+        const r: c_int = @intCast(row_idx);
+        try mlx.check(mlx.mlx_slice(&sliced, logits_2d, &[_]c_int{ r, 0 }, 2, &[_]c_int{ r + 1, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        break :blk sliced;
+    };
+
+    var masked: mlx.mlx_array = .{ .ctx = null };
+    defer if (masked.ctx != null) {
+        _ = mlx.mlx_array_free(masked);
+    };
+    const after_reason = if (invalid_crossers > 0) blk: {
+        masked = mlx.mlx_array_new();
+        try applyGrammarMask(allocator, &masked, row, constraint.mask_buf, s);
+        break :blk masked;
+    } else row;
+
+    var suppressed: mlx.mlx_array = .{ .ctx = null };
+    defer if (suppressed.ctx != null) {
+        _ = mlx.mlx_array_free(suppressed);
+    };
+    const eff = if (suppress_mask) |m| blk: {
+        suppressed = mlx.mlx_array_new();
+        try applySuppressMask(&suppressed, after_reason, m, s);
+        break :blk suppressed;
+    } else after_reason;
+
+    var am = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am);
+    try mlx.check(mlx.mlx_argmax_axis(&am, eff, -1, false, s));
+    try mlx.check(mlx.mlx_array_eval(am));
+    var val: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&val, am));
+    return @intCast(val);
+}
+
+/// Pick the exact reasoning-masked greedy token for row `row_idx` of an already-evaluated `(logits_2d, topk)`.
+pub fn pickReasoningRow(
+    allocator: std.mem.Allocator,
+    logits_2d: mlx.mlx_array,
+    row_idx: usize,
+    topk: *const TopKBatch,
+    constraint: *Constraint,
+    proto: *const rp_mod.Protocol,
+    suppress_mask: ?mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !u32 {
+    if (topk.vals.ctx != null and topk.ids.ctx != null and row_idx < topk.rows and topk.k > 0) {
+        const vdata = mlx.mlx_array_data_float32(topk.vals) orelse return error.MlxArrayDataNull;
+        const idata = mlx.mlx_array_data_int32(topk.ids) orelse return error.MlxArrayDataNull;
+        const off = row_idx * topk.k;
+        if (try pickFromTopKReasoningRow(vdata[off .. off + topk.k], idata[off .. off + topk.k], proto, &constraint.pstate, constraint.grammar, constraint.token_bytes)) |tok| {
+            return tok;
+        }
+    }
+    return fallbackReasoningArgmaxRow(allocator, logits_2d, row_idx, constraint, proto, suppress_mask, s);
+}
+
+/// Extract the final position of `[1, seq_len, V]` or `[1, V]` logits as 2D `[1, V]`
+/// and pick the exact reasoning-masked greedy token.
+pub fn pickReasoningSingle(
+    allocator: std.mem.Allocator,
+    logits: mlx.mlx_array,
+    constraint: *Constraint,
+    proto: *const rp_mod.Protocol,
+    suppress_mask: ?mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !u32 {
+    const sh = mlx.getShape(logits);
+    var row_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_2d);
+    if (sh.len == 2) {
+        if (sh[0] == 1) {
+            try mlx.check(mlx.mlx_array_set(&row_2d, logits));
+        } else {
+            try mlx.check(mlx.mlx_slice(&row_2d, logits, &[_]c_int{ sh[0] - 1, 0 }, 2, &[_]c_int{ sh[0], sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        }
+    } else if (sh.len == 3) {
+        const vocab = sh[2];
+        if (sh[1] == 1) {
+            try mlx.check(mlx.mlx_reshape(&row_2d, logits, &[_]c_int{ 1, vocab }, 2, s));
+        } else {
+            var sliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sliced);
+            try mlx.check(mlx.mlx_slice(&sliced, logits, &[_]c_int{ 0, sh[1] - 1, 0 }, 3, &[_]c_int{ 1, sh[1], vocab }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_reshape(&row_2d, sliced, &[_]c_int{ 1, vocab }, 2, s));
+        }
+    } else {
+        return error.InvalidLogitsShape;
+    }
+
+    var topk = try prepareTopK(row_2d, suppress_mask, s);
+    defer topk.deinit();
+    const ev_arr = [_]mlx.mlx_array{ row_2d, topk.vals, topk.ids };
+    const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+
+    return pickReasoningRow(allocator, row_2d, 0, &topk, constraint, proto, suppress_mask, s);
+}
+
+/// Truncate `drafts` to the longest prefix of pure interior `.reasoning` tokens:
+/// stops before any EOS (including atomic closer), 3rd consecutive pad, protocol error,
+/// or closer completion (phase transition / payload suffix).
+pub fn truncateReasoningDrafts(
+    proto: *const rp_mod.Protocol,
+    pstate: *const rp_mod.State,
+    token_bytes: *const token_mask.TokenBytes,
+    eos_ids: []const u32,
+    consecutive_pad: u32,
+    drafts: []const u32,
+    cap: u32,
+) u32 {
+    const limit: usize = @min(drafts.len, @as(usize, cap));
+    if (limit == 0 or pstate.phase != .reasoning or pstate.recovering) return 0;
+
+    var trial = pstate.*;
+    var pad = consecutive_pad;
+    var kept: u32 = 0;
+    for (drafts[0..limit]) |tok| {
+        if (isEosId(tok, eos_ids)) break;
+        if (proto.closer_atomic) |aid| if (tok == aid) break;
+        if (tok == 0 and pad + 1 >= 3) break;
+        const bytes = if (tok < token_bytes.bytes.len) token_bytes.bytes[tok] else null;
+        const suffix = rp_mod.observeProtocolToken(proto, &trial, tok, bytes);
+        if (trial.invalid or suffix != null or trial.phase != .reasoning) break;
+        if (tok == 0) pad += 1 else pad = 0;
+        kept += 1;
+    }
+    return kept;
+}
+
+/// Walk verify rows `0..drafts.len` during `.reasoning` against an already-evaluated `(logits_2d, topk)`:
+/// accepts pure interior `.reasoning` drafts that match `pickReasoningRow`, advancing `constraint.pstate`
+/// and `consecutive_pad`, and stops before any mismatch, EOS, 3rd pad, closer completion, or cap,
+/// leaving `next_token = target` unobserved in `constraint.pstate`.
+pub fn acceptReasoningRows(
+    allocator: std.mem.Allocator,
+    logits_2d: mlx.mlx_array,
+    topk: *const TopKBatch,
+    drafts: []const u32,
+    accepted_cap: u32,
+    constraint: *Constraint,
+    proto: *const rp_mod.Protocol,
+    eos_ids: []const u32,
+    consecutive_pad: *u32,
+    suppress_mask: ?mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !AcceptVerdict {
+    var accepted: u32 = 0;
+    for (0..drafts.len + 1) |i| {
+        const target = try pickReasoningRow(allocator, logits_2d, i, topk, constraint, proto, suppress_mask, s);
+        if (i >= drafts.len or accepted >= accepted_cap or target != drafts[i]) {
+            return .{ .accepted = accepted, .next_token = target };
+        }
+        if (isEosId(target, eos_ids)) return .{ .accepted = accepted, .next_token = target };
+        if (proto.closer_atomic) |aid| if (target == aid) return .{ .accepted = accepted, .next_token = target };
+        if (target == 0 and consecutive_pad.* + 1 >= 3) return .{ .accepted = accepted, .next_token = target };
+        var trial = constraint.pstate;
+        const bytes = if (target < constraint.token_bytes.bytes.len) constraint.token_bytes.bytes[target] else null;
+        const suffix = rp_mod.observeProtocolToken(proto, &trial, target, bytes);
+        if (trial.invalid or suffix != null or trial.phase != .reasoning) {
+            return .{ .accepted = accepted, .next_token = target };
+        }
+        constraint.pstate = trial;
+        if (target == 0) consecutive_pad.* += 1 else consecutive_pad.* = 0;
         accepted += 1;
     }
     unreachable;
@@ -583,4 +799,77 @@ test "truncateDrafts + acceptConstrainedRows matches serial constrained decoding
     try testing.expectEqualSlices(u32, serial_out.items, spec_out.items);
     try testing.expectEqual(@as(u32, 5), next_tok);
     try testing.expect(sc_spec.constraint.grammar.isComplete());
+}
+
+test "reasoning phase constrained spec matches applyReasoningMask + argmax and stops cleanly at closer/EOS" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+
+    // Custom vocab: 0=pad, 1="think", 2=" more", 3="</think>BAD", 4="</think>{", 5=atomic </think> (null),
+    // 6=EOS (null), 7="\"ok\":true}".
+    var arena = std.heap.ArenaAllocator.init(a);
+    var alloc = arena.allocator();
+    const fixed = [_]?[]const u8{
+        try alloc.dupe(u8, " "),
+        try alloc.dupe(u8, "think"),
+        try alloc.dupe(u8, " more"),
+        try alloc.dupe(u8, "</think>BAD"),
+        try alloc.dupe(u8, "</think>{"),
+        null, // 5: atomic </think>
+        null, // 6: EOS
+        try alloc.dupe(u8, "\"ok\":true}"),
+    };
+    const vocab_arr = try alloc.alloc(?[]const u8, fixed.len);
+    @memcpy(vocab_arr, &fixed);
+    var tb = try token_mask.TokenBytes.init(arena, vocab_arr, 6);
+    defer tb.deinit();
+
+    const schema_src =
+        \\{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, schema_src, .{});
+    defer parsed.deinit();
+
+    var proto: rp_mod.Protocol = .{ .kind = .bare_think, .initial_phase = .reasoning, .closer_atomic = 5 };
+    _ = proto.setCloser(rp_mod.BARE_THINK_CLOSER);
+    const span_cands = [_]u32{ 3, 4 };
+    proto.closer_span_candidates = &span_cands;
+
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    sc.deferWithProtocol(&proto);
+    try testing.expectEqual(rp_mod.Phase.reasoning, sc.constraint.pstate.phase);
+
+    const eos_ids = [_]u32{6};
+    // Truncation stops before closer (4, 5), EOS (6), and 3rd pad (0,0,0).
+    try testing.expectEqual(@as(u32, 2), truncateReasoningDrafts(&proto, &sc.constraint.pstate, &tb, &eos_ids, 0, &.{ 1, 2, 5, 1 }, 8));
+    try testing.expectEqual(@as(u32, 1), truncateReasoningDrafts(&proto, &sc.constraint.pstate, &tb, &eos_ids, 0, &.{ 1, 4, 7 }, 8));
+    try testing.expectEqual(@as(u32, 1), truncateReasoningDrafts(&proto, &sc.constraint.pstate, &tb, &eos_ids, 0, &.{ 1, 6, 2 }, 8));
+    try testing.expectEqual(@as(u32, 2), truncateReasoningDrafts(&proto, &sc.constraint.pstate, &tb, &eos_ids, 0, &.{ 0, 0, 0, 1 }, 8));
+
+    // Row 0: token 3 ("</think>BAD") has highest logit (10.0) but invalid JSON suffix -> MUST be masked out;
+    //        token 2 (" more", logit 9.0) must win (matches draft[0] = 2).
+    // Row 1: token 4 ("</think>{", logit 10.0) is valid crosser -> wins and is returned as next_token (not absorbed in reasoning).
+    var flat: [2 * 8]f32 = @splat(0.0);
+    flat[0 * 8 + 3] = 10.0;
+    flat[0 * 8 + 2] = 9.0;
+    flat[1 * 8 + 4] = 10.0;
+    flat[1 * 8 + 1] = 8.0;
+    const vl = mlx.mlx_array_new_data(&flat, &[_]c_int{ 2, 8 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(vl);
+    var topk = try prepareTopK(vl, null, s);
+    defer topk.deinit();
+    const ev_arr = [_]mlx.mlx_array{ vl, topk.vals, topk.ids };
+    const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+
+    var pad: u32 = 0;
+    const v = try acceptReasoningRows(a, vl, &topk, &.{2}, 8, &sc.constraint, &proto, &eos_ids, &pad, null, s);
+    try testing.expectEqual(@as(u32, 1), v.accepted);
+    try testing.expectEqual(@as(u32, 4), v.next_token);
+    // pstate stays in `.reasoning` until the next tick commits `next_token = 4`.
+    try testing.expectEqual(rp_mod.Phase.reasoning, sc.constraint.pstate.phase);
 }

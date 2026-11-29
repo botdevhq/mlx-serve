@@ -753,6 +753,28 @@ fn acceptsSuffix(grammar: *json_grammar.Grammar, suffix: []const u8) !bool {
     return true;
 }
 
+/// Single-token predicate matching `applyReasoningMask`: returns `false` iff
+/// `applyReasoningMask` would mask `id` out at `state`. Ordinary reasoning tokens
+/// that do not complete the close delimiter return `true` without touching the grammar.
+pub fn isReasoningTokenAllowed(
+    p: *const Protocol,
+    state: *const State,
+    grammar: *json_grammar.Grammar,
+    tb: *const token_mask.TokenBytes,
+    id: u32,
+) std.mem.Allocator.Error!bool {
+    if (id >= tb.bytes.len) return true;
+    const bytes = tb.bytes[id] orelse return true;
+    if (probeCloseCompletion(p, state, bytes) == null) return true;
+    var trial = state.*;
+    const payload = observeProtocolToken(p, &trial, id, bytes);
+    if (trial.invalid) return false;
+    if (payload) |suffix| {
+        if (!try acceptsSuffix(grammar, suffix)) return false;
+    }
+    return true;
+}
+
 /// Mask boundary-crossing candidates in place, without a cap on exclusions.
 /// The model index covers whole closers; the first-byte bucket covers the
 /// remainder of a closer split across tokens. Both use the same recognizer.

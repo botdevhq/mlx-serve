@@ -1,13 +1,15 @@
 //! Bit-exact greedy constrained speculative decoding for DeepSeek-V4.1 (DSpark) and GLM-5.3 (mlx-stream).
 //!
-//! Keeps pre-payload reasoning/choice/header phases on `nextConstrained` until `.json_body` starts,
-//! then runs grammar-filtered draft truncation + exact top-K/fallback constrained argmax per verify
-//! row with exact rollback on the first mismatch or EOS.
+//! Keeps `.choice`, `.header`, and `.recovering` protocol steps on `nextConstrained`, while
+//! speculating across both unconstrained `.reasoning` spans (stopping cleanly on closer/EOS/pad)
+//! and `.json_body` spans via grammar-filtered draft truncation + exact top-K/fallback constrained
+//! argmax per verify row with exact rollback on the first mismatch or EOS.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
+const rp_mod = @import("../../../sdk/grammar/protocol.zig");
 const token_mask = @import("../../../sdk/grammar/token_mask.zig");
 const mlx_stream = @import("../modules/stream.zig");
 const modules = @import("../modules/call.zig");
@@ -34,6 +36,98 @@ pub fn nextDsparkConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
             return try mtpSerialOneToken(allocator, tok_opt);
         }
         return emitSpecExitToConstrained(self, allocator);
+    }
+
+    const in_reasoning = constraint.proto != null and constraint.pstate.phase == .reasoning;
+    if (in_reasoning) {
+        const proto = constraint.proto.?;
+        if (self.has_pending_logits) {
+            if (self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
+                self.done = true;
+                self.finish_reason = "length";
+                return null;
+            }
+            if (self.step >= self.max_tokens) {
+                self.done = true;
+                self.finish_reason = "length";
+                return null;
+            }
+            const step_logits = self.pending_logits;
+            self.has_pending_logits = false;
+            defer _ = mlx.mlx_array_free(step_logits);
+
+            self.sampling.draw +%= 1;
+            self.next_token_id = try greedy_grammar.pickReasoningSingle(
+                allocator,
+                step_logits,
+                constraint,
+                proto,
+                self.sampling.suppress_mask,
+                self.xfm.s,
+            );
+        }
+
+        if (self.step >= self.max_tokens or self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
+            self.done = true;
+            self.finish_reason = "length";
+            return null;
+        }
+
+        const t1 = self.next_token_id;
+        for (self.eos_token_ids) |eos_id| {
+            if (t1 == eos_id and (proto.closer_atomic == null or t1 != proto.closer_atomic.?)) {
+                switch (try self.forceConstraintTransition(allocator)) {
+                    .committed => |forced| {
+                        log.info("[grammar] reasoning boundary forced after premature EOS\n", .{});
+                        return try mtpSerialOneToken(allocator, forced);
+                    },
+                    .activated => unreachable,
+                    .refused => {
+                        self.done = true;
+                        self.finish_reason = "stop";
+                        return null;
+                    },
+                }
+            }
+        }
+        if (t1 == 0 and self.consecutive_pad + 1 >= 3) {
+            self.consecutive_pad += 1;
+            switch (try self.forceConstraintTransition(allocator)) {
+                .committed => |forced| {
+                    log.info("[grammar] reasoning boundary forced after terminal padding\n", .{});
+                    return try mtpSerialOneToken(allocator, forced);
+                },
+                .activated => unreachable,
+                .refused => {
+                    self.done = true;
+                    self.finish_reason = "stop";
+                    return null;
+                },
+            }
+        }
+
+        const token_bytes = if (t1 < constraint.token_bytes.bytes.len) constraint.token_bytes.bytes[t1] else null;
+        var trial = constraint.pstate;
+        const payload_suffix = rp_mod.observeProtocolToken(proto, &trial, t1, token_bytes);
+        if (trial.invalid) return error.InvalidProtocolTransition;
+        // Boundary-closing or final-budget token commits serially so `pending_span` and
+        // `loop_guard_start` bind to this exact token and hand off straight into `.json_body`.
+        if (payload_suffix != null or trial.phase != .reasoning or self.step + 1 >= self.max_tokens) {
+            return emitReasoningSingleToken(self, allocator, constraint, proto, t1);
+        }
+
+        constraint.pstate = trial;
+        if (t1 == 0) {
+            self.consecutive_pad += 1;
+        } else {
+            self.consecutive_pad = 0;
+        }
+
+        const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
+        if (self.xfm.mlx_stream_ext) |m| {
+            return mlxStreamConstrainedRound(self, allocator, m, cap);
+        }
+        return modules.call("dspark_round", .{ self, allocator });
     }
 
     // Bootstrap from `pending_logits` (first token after prefill or right after a
@@ -88,9 +182,106 @@ pub fn nextDsparkConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
     return modules.call("dspark_round", .{ self, allocator });
 }
 
+/// Commit one already-chosen reasoning token serially (matching `nextReasoningStep`),
+/// observing the reasoning boundary if completed and seeding `pending_logits` for the next tick.
+fn emitReasoningSingleToken(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    constraint: *Constraint,
+    proto: *const rp_mod.Protocol,
+    token: u32,
+) !?DrafterStepResult {
+    if (token == 0) {
+        self.consecutive_pad += 1;
+    } else {
+        self.consecutive_pad = 0;
+    }
+    const token_bytes = if (token < constraint.token_bytes.bytes.len) constraint.token_bytes.bytes[token] else null;
+    const payload_suffix = rp_mod.observeProtocolToken(proto, &constraint.pstate, token, token_bytes);
+    if (constraint.pstate.invalid) return error.InvalidProtocolTransition;
+    if (payload_suffix) |suffix| {
+        for (suffix) |b| {
+            const ok = try constraint.grammar.acceptByte(b);
+            if (!ok) return error.InvalidProtocolPayload;
+        }
+        constraint.pstate.phase = .json_body;
+        constraint.pending_span = if (token_bytes == null)
+            .{ .token_index = @intCast(self.generated_ids.items.len + 1), .byte_offset = 0 }
+        else
+            .{ .token_index = @intCast(self.generated_ids.items.len), .byte_offset = rp_mod.payloadByteOffset(token_bytes, suffix) };
+        self.loop_guard_start = self.generated_ids.items.len;
+        log.info("[grammar] reasoning boundary reached; enforcing final-answer schema\n", .{});
+    }
+
+    self.advanceStep(1);
+    try self.generated_ids.append(allocator, token);
+
+    if (self.step < self.max_tokens) {
+        const tok_i32: i32 = @intCast(token);
+        const tok_shape = [_]c_int{ 1, 1 };
+        const tok_input = mlx.mlx_array_new_data(&tok_i32, &tok_shape, 2, .int32);
+        defer _ = mlx.mlx_array_free(tok_input);
+        const nl = try self.xfm.forwardWith(&self.ctx, tok_input);
+        const arr = [_]mlx.mlx_array{nl};
+        const vec = mlx.mlx_vector_array_new_data(&arr, 1);
+        _ = mlx.mlx_async_eval(vec);
+        _ = mlx.mlx_vector_array_free(vec);
+        self.pending_logits = nl;
+        self.has_pending_logits = true;
+    } else {
+        self.done = true;
+        self.finish_reason = "length";
+    }
+    return try mtpSerialOneToken(allocator, token);
+}
+
 /// Hand off from spec-exit state (`next_token_id` decided but not yet in KV,
-/// `has_pending_logits == false`) back to `nextConstrained` when the grammar died.
+/// `has_pending_logits == false`) back to `nextConstrained` when the grammar died or spec disabled.
 fn emitSpecExitToConstrained(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    if (self.sampling.constraint) |c| {
+        if (c.proto) |proto| {
+            if (c.pstate.phase == .reasoning) {
+                if (self.step >= self.max_tokens or self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
+                    self.done = true;
+                    self.finish_reason = "length";
+                    return null;
+                }
+                const t1 = self.next_token_id;
+                for (self.eos_token_ids) |eos_id| {
+                    if (t1 == eos_id and (proto.closer_atomic == null or t1 != proto.closer_atomic.?)) {
+                        switch (try self.forceConstraintTransition(allocator)) {
+                            .committed => |forced| {
+                                log.info("[grammar] reasoning boundary forced after premature EOS\n", .{});
+                                return try mtpSerialOneToken(allocator, forced);
+                            },
+                            .activated => unreachable,
+                            .refused => {
+                                self.done = true;
+                                self.finish_reason = "stop";
+                                return null;
+                            },
+                        }
+                    }
+                }
+                if (t1 == 0 and self.consecutive_pad + 1 >= 3) {
+                    self.consecutive_pad += 1;
+                    switch (try self.forceConstraintTransition(allocator)) {
+                        .committed => |forced| {
+                            log.info("[grammar] reasoning boundary forced after terminal padding\n", .{});
+                            return try mtpSerialOneToken(allocator, forced);
+                        },
+                        .activated => unreachable,
+                        .refused => {
+                            self.done = true;
+                            self.finish_reason = "stop";
+                            return null;
+                        },
+                    }
+                }
+                return emitReasoningSingleToken(self, allocator, c, proto, t1);
+            }
+        }
+    }
     if (try self.checkStop()) return null;
     const tok = self.next_token_id;
     if (self.sampling.constraint) |c| {
@@ -136,6 +327,20 @@ fn mlxStreamConstrainedRound(
 
         fn filterDrafts(raw: *anyopaque, drafts: []const u32, out_len: *u32) bool {
             const c: *@This() = @ptrCast(@alignCast(raw));
+            if (c.constraint.proto) |proto| {
+                if (c.constraint.pstate.phase == .reasoning) {
+                    out_len.* = greedy_grammar.truncateReasoningDrafts(
+                        proto,
+                        &c.constraint.pstate,
+                        c.constraint.token_bytes,
+                        c.gen.eos_token_ids,
+                        c.gen.consecutive_pad,
+                        drafts,
+                        c.cap,
+                    );
+                    return true;
+                }
+            }
             out_len.* = token_mask.truncateDrafts(
                 c.constraint.grammar,
                 c.constraint.token_bytes,
@@ -176,21 +381,39 @@ fn mlxStreamConstrainedRound(
                 .rows = c.topk_rows,
                 .k = c.topk_k,
             };
-            const v = greedy_grammar.acceptConstrainedRows(
-                c.alloc,
-                logits,
-                &topk,
-                drafts,
-                c.cap,
-                c.constraint,
-                c.gen.eos_token_ids,
-                &c.gen.consecutive_pad,
-                c.gen.sampling.suppress_mask,
-                c.gen.xfm.s,
-            ) catch |e| {
-                c.err = e;
-                return false;
-            };
+            const v = if (c.constraint.proto != null and c.constraint.pstate.phase == .reasoning)
+                greedy_grammar.acceptReasoningRows(
+                    c.alloc,
+                    logits,
+                    &topk,
+                    drafts,
+                    c.cap,
+                    c.constraint,
+                    c.constraint.proto.?,
+                    c.gen.eos_token_ids,
+                    &c.gen.consecutive_pad,
+                    c.gen.sampling.suppress_mask,
+                    c.gen.xfm.s,
+                ) catch |e| {
+                    c.err = e;
+                    return false;
+                }
+            else
+                greedy_grammar.acceptConstrainedRows(
+                    c.alloc,
+                    logits,
+                    &topk,
+                    drafts,
+                    c.cap,
+                    c.constraint,
+                    c.gen.eos_token_ids,
+                    &c.gen.consecutive_pad,
+                    c.gen.sampling.suppress_mask,
+                    c.gen.xfm.s,
+                ) catch |e| {
+                    c.err = e;
+                    return false;
+                };
             out.* = .{ .accepted = v.accepted, .next = v.next_token };
             return true;
         }
@@ -242,18 +465,33 @@ pub fn dsparkConstrainedVerify(
     try mlx.check(mlx.mlx_eval(ev));
     mdl.ds_wait_ns += wait_w.read();
 
-    const verdict = try greedy_grammar.acceptConstrainedRows(
-        allocator,
-        pending.vl_g,
-        &topk,
-        pending.verify[1 .. pending.b + 1],
-        accepted_cap,
-        constraint,
-        self.eos_token_ids,
-        &self.consecutive_pad,
-        self.sampling.suppress_mask,
-        mdl.s,
-    );
+    const verdict = if (constraint.proto != null and constraint.pstate.phase == .reasoning)
+        try greedy_grammar.acceptReasoningRows(
+            allocator,
+            pending.vl_g,
+            &topk,
+            pending.verify[1 .. pending.b + 1],
+            accepted_cap,
+            constraint,
+            constraint.proto.?,
+            self.eos_token_ids,
+            &self.consecutive_pad,
+            self.sampling.suppress_mask,
+            mdl.s,
+        )
+    else
+        try greedy_grammar.acceptConstrainedRows(
+            allocator,
+            pending.vl_g,
+            &topk,
+            pending.verify[1 .. pending.b + 1],
+            accepted_cap,
+            constraint,
+            self.eos_token_ids,
+            &self.consecutive_pad,
+            self.sampling.suppress_mask,
+            mdl.s,
+        );
     pending.lapVerify(mdl);
 
     var round = try mod.dsparkFinish(mdl, allocator, st, &pending, verdict.accepted, verdict.next_token);

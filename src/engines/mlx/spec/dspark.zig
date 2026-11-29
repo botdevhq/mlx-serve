@@ -17,6 +17,7 @@ const Transformer = transformer_mod.Transformer;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const testing = std.testing;
 const Constraint = @import("../grammar/constraint.zig").Constraint;
+const greedy_grammar = @import("../grammar/greedy.zig");
 const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const Generator = @import("../generate/generator.zig").Generator;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
@@ -753,7 +754,11 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     if (!smooth and measuredCosts() == null) d.len = @min(d.len, dsv41_mod.fusedVerifyRows() - 1);
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     if (self.sampling.constraint) |c| {
-        d.len = try token_mask.truncateDrafts(c.grammar, c.token_bytes, self.eos_token_ids, self.consecutive_pad, d.ids[1 .. 1 + d.len], cap);
+        if (c.proto != null and c.pstate.phase == .reasoning) {
+            d.len = greedy_grammar.truncateReasoningDrafts(c.proto.?, &c.pstate, c.token_bytes, self.eos_token_ids, self.consecutive_pad, d.ids[1 .. 1 + d.len], cap);
+        } else {
+            d.len = try token_mask.truncateDrafts(c.grammar, c.token_bytes, self.eos_token_ids, self.consecutive_pad, d.ids[1 .. 1 + d.len], cap);
+        }
     }
     const verified_rows: u32 = @intCast(d.len + 1);
     // The block the next round drafts if this one keeps every draft it verifies.
