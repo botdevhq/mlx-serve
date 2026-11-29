@@ -35,6 +35,7 @@ const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
 const publishSpeculativeBlock = @import("spec/wiring.zig").publishSpeculativeBlock;
+const publishSpeculativeBlockOpt = @import("spec/wiring.zig").publishSpeculativeBlockOpt;
 const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
 
 var kv_skew_split_logged: bool = false; // one-shot log guard
@@ -315,7 +316,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             return;
         }
         defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        publishSpeculativeBlockOpt(sch, slot, gen, result.?.tokens, result.?.skip_eos_check);
         return;
     }
     if (tick_mode == .mtp) {

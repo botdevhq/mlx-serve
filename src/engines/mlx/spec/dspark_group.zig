@@ -271,6 +271,11 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     else
         try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], false);
     defer _ = mlx.mlx_array_free(logits);
+    var verify_pending = verify;
+    errdefer if (verify_pending) {
+        var zeros: [MAX_SLOTS]u32 = @splat(0);
+        dsv41_mod.finishGroupVerify(mdl, gpa, states[0..n], zeros[0..n]) catch {};
+    };
     // Each slot's accept on its own rows. A slot's `t1` alone draws its next token with the others' in one batch, as the
     // plain batched tick does. When `verify` is true, chain `verifyArgmax` onto the lazy verify logits so verify +
     // argmax + state complete in ONE blocking sync instead of two.
@@ -340,7 +345,10 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
 
     // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
     // its rows) against what its accepted drafts saved (the group's plain step a token).
-    if (verify) try dsv41_mod.finishGroupVerify(mdl, gpa, states[0..n], accepted[0..n]);
+    if (verify) {
+        verify_pending = false;
+        try dsv41_mod.finishGroupVerify(mdl, gpa, states[0..n], accepted[0..n]);
+    }
     var done: usize = 0;
     errdefer for (out[0..done], allocs[0..done]) |r, a| a.free(r.tokens);
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {

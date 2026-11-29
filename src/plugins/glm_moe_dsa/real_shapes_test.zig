@@ -880,18 +880,18 @@ test "glm53 real shapes: the arch's own bill at 128K context on a 512 GiB box, t
 
 const cache_mod = @import("cache.zig");
 
-/// The snapshot's `model.safetensors.index.json` (evidence dl/glm53-20261120): 3,481 tensors, `total_size` bytes.
+/// The snapshot's `model.safetensors.index.json`: 3,481 tensors, `total_size` bytes.
 const pack_tensors: u64 = 3481;
 const pack_total_bytes: u64 = 418_320_895_488;
 /// Its routed experts as the affine bank holds them: 75 layers x 256 records of 21,233,664 B.
 const pack_expert_bytes: u64 = 75 * 256 * 21_233_664;
 
-/// The 512's limits as the kit sets them: 512 GiB of RAM, wired limit 448 GiB, `--wired-margin-gib 4` (MLX's target
+/// 512 GiB host limits: 512 GiB of RAM, wired limit 448 GiB, `--wired-margin-gib 4` (MLX's target
 /// 444 GiB, the ramp rule).
-const m512_ram: u64 = 512 << 30;
-const m512_gpu_target: u64 = 444 << 30;
-/// The rest of the box at the load, a generous reading (macOS and the kit's processes).
-const m512_rest: u64 = 12_000_000_000;
+const box512_ram: u64 = 512 << 30;
+const box512_gpu_target: u64 = 444 << 30;
+/// The rest of the box at the load, a generous reading (macOS and background processes).
+const box512_rest: u64 = 12_000_000_000;
 
 fn gib(x: u64) f64 {
     return @as(f64, @floatFromInt(x)) / (1 << 30);
@@ -932,8 +932,8 @@ const Admitted = struct { rows: sdk.Rows, prompt: bill.PhaseTerms, decode: bill.
 
 fn admitPack(a: std.mem.Allocator, c: *const glm.Config, residents: u64, ctx: u32, max_output: u32, arm: PackArm) !Admitted {
     const cfg: settings.Config = .{ .max_context_tokens = ctx, .max_output_tokens = max_output, .prompt_cache_bytes = if (arm.cache_gib) |g| @as(u64, g) << 30 else null, .resident_scratch = if (arm.resident) true else null };
-    var in: bill.Inputs = .{ .model = c, .bank = affine4Geometry(), .resident_bytes = residents, .stream = bill.streamShape(&cfg), .prompt_tokens = bill.servedContext(&cfg), .decode_positions = bill.maxPositions(&cfg), .mtp = null, .dsa = true, .gemm = .affine, .select = bill.selectOf(c), .prompt_cache = bill.promptCacheBytes(&cfg, m512_ram), .index_f32 = cfg.fusedDecode() };
-    const target = bill.targetOf(m512_gpu_target, m512_ram, m512_rest);
+    var in: bill.Inputs = .{ .model = c, .bank = affine4Geometry(), .resident_bytes = residents, .stream = bill.streamShape(&cfg), .prompt_tokens = bill.servedContext(&cfg), .decode_positions = bill.maxPositions(&cfg), .mtp = null, .dsa = true, .gemm = .affine, .select = bill.selectOf(c), .prompt_cache = bill.promptCacheBytes(&cfg, box512_ram), .index_f32 = cfg.fusedDecode() };
+    const target = bill.targetOf(box512_gpu_target, box512_ram, box512_rest);
     const units = bill.maxUnits(in.bank);
     // The module's rule (`residentScratchAdmitted`): the short scratch where the most units fit under its own bill.
     if (arm.resident and bill.residentScratchServes(in.bank)) {
@@ -941,14 +941,14 @@ fn admitPack(a: std.mem.Allocator, c: *const glm.Config, residents: u64, ctx: u3
         r.resident_scratch = true;
         const mb = try bill.memoryBill(a, bill.billOf(r), null);
         defer mb.free(a);
-        if (sdk.admit(mb, m512_rest, .{ .prompt = units, .decode = units }, target)) |_| {
+        if (sdk.admit(mb, box512_rest, .{ .prompt = units, .decode = units }, target)) |_| {
             in = r;
         } else |_| {}
     }
     const b = bill.billOf(in);
     const mb = try bill.memoryBill(a, b, null);
     defer mb.free(a);
-    const rows = try sdk.fill(mb, m512_rest, target, units, bill.min_fill_rows);
+    const rows = try sdk.fill(mb, box512_rest, target, units, bill.min_fill_rows);
     return .{ .rows = rows, .prompt = b.terms(.prompt, rows.prompt, rows.prompt), .decode = b.terms(.decode, rows.decode, rows.prompt), .resident = in.resident_scratch };
 }
 
@@ -992,13 +992,13 @@ test "glm53 pack: on the 512 (448 GiB wired limit, margin 4) the GLM-5.3 4-bit p
         try testing.expectEqual(sdk.Rows{ .prompt = 256, .decode = 256 }, ad.rows);
         try testing.expectEqual(arm.resident, ad.resident);
         // MLX's bytes (what the wired limit counts) stay under the 444 GiB ramp rule.
-        try testing.expect(ad.prompt.wired() <= m512_gpu_target and ad.decode.wired() <= m512_gpu_target);
+        try testing.expect(ad.prompt.wired() <= box512_gpu_target and ad.decode.wired() <= box512_gpu_target);
     }
     // The cache setting takes 12 GiB off the prompt phase, the short scratch the windows' 240 rows less one.
     try testing.expectEqual(@as(u64, 12 << 30), (try admitPack(a, &c, res, 131072, 32768, arms[0])).prompt.mlx_cache - (try admitPack(a, &c, res, 131072, 32768, arms[1])).prompt.mlx_cache);
     try testing.expectEqual(@as(u64, 239 * 21_233_664), (try admitPack(a, &c, res, 131072, 32768, arms[0])).prompt.transient_rows - (try admitPack(a, &c, res, 131072, 32768, arms[2])).prompt.transient_rows);
     // Served settings (cache 4 GiB, resident scratch): at least 20 GiB under the ramp rule in both phases.
-    try testing.expect(totals[3] + (20 << 30) <= m512_gpu_target);
+    try testing.expect(totals[3] + (20 << 30) <= box512_gpu_target);
     try testing.expect(totals[3] < totals[1] and totals[1] < totals[0] and totals[3] < totals[2]);
 
     // 256K (DeepSeek's served context, and the Terminal-Bench leg's 258,048-token window) at 32K output: as upstream
@@ -1009,8 +1009,8 @@ test "glm53 pack: on the 512 (448 GiB wired limit, margin 4) the GLM-5.3 4-bit p
         std.debug.print("GLM53-PACK 256K/32K as upstream: units {d}/{d}, prompt {d:.2} / decode {d:.2} GiB; served settings: units {d}/{d}, prompt {d:.2} / decode {d:.2} GiB (MLX {d:.2} / {d:.2})\n", .{ up.rows.prompt, up.rows.decode, gib(up.prompt.sum()), gib(up.decode.sum()), served.rows.prompt, served.rows.decode, gib(served.prompt.sum()), gib(served.decode.sum()), gib(served.prompt.wired()), gib(served.decode.wired()) });
         try testing.expectEqual(sdk.Rows{ .prompt = 256, .decode = 256 }, served.rows);
         try testing.expect(served.resident);
-        try testing.expect(@max(served.prompt.sum(), served.decode.sum()) + (15 << 30) <= m512_gpu_target);
-        try testing.expect(up.prompt.sum() + (3 << 30) > m512_gpu_target);
+        try testing.expect(@max(served.prompt.sum(), served.decode.sum()) + (15 << 30) <= box512_gpu_target);
+        try testing.expect(up.prompt.sum() + (3 << 30) > box512_gpu_target);
     }
 
     // The longest context that still holds every expert, per max_output, as upstream bills it and as served.

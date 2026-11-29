@@ -33,7 +33,9 @@ pub fn nextDsparkConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
     if (self.spec_disabled_runtime or !constrainedGreedySpecActive(self.sampling, self.logprobs_n)) {
         if (self.has_pending_logits) {
             const tok_opt = (try self.nextConstrained(allocator)) orelse return null;
-            return try mtpSerialOneToken(allocator, tok_opt);
+            var res = try mtpSerialOneToken(allocator, tok_opt);
+            if (constraint.proto != null) res.skip_eos_check = true;
+            return res;
         }
         return emitSpecExitToConstrained(self, allocator);
     }
@@ -79,7 +81,9 @@ pub fn nextDsparkConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
                 switch (try self.forceConstraintTransition(allocator)) {
                     .committed => |forced| {
                         log.info("[grammar] reasoning boundary forced after premature EOS\n", .{});
-                        return try mtpSerialOneToken(allocator, forced);
+                        var res = try mtpSerialOneToken(allocator, forced);
+                        res.skip_eos_check = true;
+                        return res;
                     },
                     .activated => unreachable,
                     .refused => {
@@ -95,7 +99,9 @@ pub fn nextDsparkConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
             switch (try self.forceConstraintTransition(allocator)) {
                 .committed => |forced| {
                     log.info("[grammar] reasoning boundary forced after terminal padding\n", .{});
-                    return try mtpSerialOneToken(allocator, forced);
+                    var res = try mtpSerialOneToken(allocator, forced);
+                    res.skip_eos_check = true;
+                    return res;
                 },
                 .activated => unreachable,
                 .refused => {
@@ -110,9 +116,12 @@ pub fn nextDsparkConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
         var trial = constraint.pstate;
         const payload_suffix = rp_mod.observeProtocolToken(proto, &trial, t1, token_bytes);
         if (trial.invalid) return error.InvalidProtocolTransition;
-        // Boundary-closing or final-budget token commits serially so `pending_span` and
-        // `loop_guard_start` bind to this exact token and hand off straight into `.json_body`.
-        if (payload_suffix != null or trial.phase != .reasoning or self.step + 1 >= self.max_tokens) {
+        // Boundary-closing, final-budget, or repetition-loop-triggering anchor token commits
+        // serially so `pending_span`, `loop_guard_start`, and `loopGuardTick` fire on the exact
+        // same token index as serial decode.
+        const loop_hist = self.generated_ids.items[self.loopGuardStart()..];
+        const anchor_hits_loop = try greedy_grammar.reasoningPrefixHitsLoop(allocator, self.eos_token_ids, loop_hist, &.{t1});
+        if (payload_suffix != null or trial.phase != .reasoning or self.step + 1 >= self.max_tokens or anchor_hits_loop) {
             return emitReasoningSingleToken(self, allocator, constraint, proto, t1);
         }
 
@@ -232,7 +241,11 @@ fn emitReasoningSingleToken(
         self.done = true;
         self.finish_reason = "length";
     }
-    return try mtpSerialOneToken(allocator, token);
+    var res = try mtpSerialOneToken(allocator, token);
+    if (proto.closer_atomic != null and token == proto.closer_atomic.?) {
+        res.skip_eos_check = true;
+    }
+    return res;
 }
 
 /// Hand off from spec-exit state (`next_token_id` decided but not yet in KV,
@@ -252,7 +265,9 @@ fn emitSpecExitToConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
                         switch (try self.forceConstraintTransition(allocator)) {
                             .committed => |forced| {
                                 log.info("[grammar] reasoning boundary forced after premature EOS\n", .{});
-                                return try mtpSerialOneToken(allocator, forced);
+                                var res = try mtpSerialOneToken(allocator, forced);
+                                res.skip_eos_check = true;
+                                return res;
                             },
                             .activated => unreachable,
                             .refused => {
@@ -268,7 +283,9 @@ fn emitSpecExitToConstrained(self: *Generator, allocator: std.mem.Allocator) !?D
                     switch (try self.forceConstraintTransition(allocator)) {
                         .committed => |forced| {
                             log.info("[grammar] reasoning boundary forced after terminal padding\n", .{});
-                            return try mtpSerialOneToken(allocator, forced);
+                            var res = try mtpSerialOneToken(allocator, forced);
+                            res.skip_eos_check = true;
+                            return res;
                         },
                         .activated => unreachable,
                         .refused => {
@@ -357,7 +374,7 @@ fn mlxStreamConstrainedRound(
 
         fn prepare(raw: *anyopaque, logits: mlx.mlx_array, out: *mlx_stream.ConstrainedPrepared) bool {
             const c: *@This() = @ptrCast(@alignCast(raw));
-            const tb = greedy_grammar.prepareTopK(logits, c.gen.sampling.suppress_mask, c.gen.xfm.s) catch |e| {
+            const tb = greedy_grammar.prepareArgmax(logits, c.gen.sampling.suppress_mask, c.gen.xfm.s) catch |e| {
                 c.err = e;
                 return false;
             };
@@ -392,6 +409,8 @@ fn mlxStreamConstrainedRound(
                     c.constraint.proto.?,
                     c.gen.eos_token_ids,
                     &c.gen.consecutive_pad,
+                    c.gen.generated_ids.items[c.gen.loopGuardStart()..],
+                    c.gen.next_token_id,
                     c.gen.sampling.suppress_mask,
                     c.gen.xfm.s,
                 ) catch |e| {
@@ -455,7 +474,7 @@ pub fn dsparkConstrainedVerify(
     var pending = try mod.dsparkBeginWith(mdl, allocator, st, t1, draft);
     defer pending.deinit();
 
-    var topk = try greedy_grammar.prepareTopK(pending.vl_g, self.sampling.suppress_mask, mdl.s);
+    var topk = try greedy_grammar.prepareArgmax(pending.vl_g, self.sampling.suppress_mask, mdl.s);
     defer topk.deinit();
 
     var wait_w = io_util.Stopwatch.init(self.timer.io);
@@ -476,6 +495,8 @@ pub fn dsparkConstrainedVerify(
             constraint.proto.?,
             self.eos_token_ids,
             &self.consecutive_pad,
+            self.generated_ids.items[self.loopGuardStart()..],
+            t1,
             self.sampling.suppress_mask,
             mdl.s,
         )

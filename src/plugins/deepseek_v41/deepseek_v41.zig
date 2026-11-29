@@ -11026,8 +11026,9 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
 fn commitMain(sc: *Scope, m: *Dsv41Model, st: *State, mh: A, p0: usize) !void {
     const ds = &(m.dspark orelse return);
     const n = dim(mh, 0);
+    const next_mh = try sc.slice(mh, 0, n - 1, n);
     if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
-    st.mh = sc.out(try sc.slice(mh, 0, n - 1, n));
+    st.mh = sc.out(next_mh);
     const main_x = try sc.rms(try ds.main_proj.apply(sc, mh), ds.main_norm, m.cfg.rms_norm_eps);
     for (st.ds, 0..) |*ring, si| {
         const st_ly = &m.layers[m.n_layers + si];
@@ -12026,10 +12027,10 @@ pub fn dsparkRoundQueued(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1:
 
     if (queued != null and accepted == pending.b) {
         const keep_n = accepted + 1;
+        const tokens = try gpa.alloc(u32, keep_n);
         const ft0 = monoUs();
         st.dropVerify();
         const ft1 = monoUs();
-        const tokens = try gpa.alloc(u32, keep_n);
         @memcpy(tokens, pending.verify[0..keep_n]);
         var pf = queued.?;
         queued = null;

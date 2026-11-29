@@ -10,6 +10,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const rp_mod = @import("../../../sdk/grammar/protocol.zig");
 const token_mask = @import("../../../sdk/grammar/token_mask.zig");
+const loop_guard = @import("../../../sdk/request/loop_guard.zig");
 const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const Constraint = @import("constraint.zig").Constraint;
 const applyGrammarMask = @import("../sampling/sampler.zig").applyGrammarMask;
@@ -80,6 +81,65 @@ pub fn prepareTopK(logits_2d: mlx.mlx_array, suppress_mask: ?mlx.mlx_array, s: m
     try mlx.check(mlx.mlx_astype(&ids, raw_ids, .int32, s));
 
     return .{ .vals = vals, .ids = ids, .rows = rows, .k = k };
+}
+
+/// Build lazy `[rows, 1]` suppression-aware argmax values (`f32`) and ids (`i32`) for 2D `[rows, V]` logits.
+/// Metal `ArgMax` strictly selects the lowest-index `NaN` over every finite/`±inf` value, so a finite
+/// `vals[i]` both proves row `i` is NaN-free across the entire vocabulary and skips `prepareTopK`
+/// whenever `ids[i]` is already legal (95–99.9% of reasoning and JSON verify rows).
+pub fn prepareArgmax(logits_2d: mlx.mlx_array, suppress_mask: ?mlx.mlx_array, s: mlx.mlx_stream) !TopKBatch {
+    const sh = mlx.getShape(logits_2d);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0) return error.InvalidLogitsShape;
+    const rows: usize = @intCast(sh[0]);
+
+    var suppressed: mlx.mlx_array = .{ .ctx = null };
+    defer if (suppressed.ctx != null) {
+        _ = mlx.mlx_array_free(suppressed);
+    };
+    const eff = if (suppress_mask) |m| blk: {
+        const neg_inf = try scalarLike(-std.math.inf(f32), logits_2d, s);
+        defer _ = mlx.mlx_array_free(neg_inf);
+        suppressed = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_where(&suppressed, m, neg_inf, logits_2d, s));
+        break :blk suppressed;
+    } else logits_2d;
+
+    var raw_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(raw_ids);
+    try mlx.check(mlx.mlx_argmax_axis(&raw_ids, eff, -1, true, s));
+
+    var raw_vals = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(raw_vals);
+    try mlx.check(mlx.mlx_take_along_axis(&raw_vals, eff, raw_ids, -1, s));
+
+    var vals = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(vals);
+    if (mlx.mlx_array_dtype(raw_vals) == .float32) {
+        try mlx.check(mlx.mlx_array_set(&vals, raw_vals));
+    } else {
+        try mlx.check(mlx.mlx_astype(&vals, raw_vals, .float32, s));
+    }
+
+    var ids = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ids);
+    try mlx.check(mlx.mlx_astype(&ids, raw_ids, .int32, s));
+
+    return .{ .vals = vals, .ids = ids, .rows = rows, .k = 1 };
+}
+
+fn sliceRow2d(logits_2d: mlx.mlx_array, row_idx: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(logits_2d);
+    const rows: usize = @intCast(sh[0]);
+    const vocab = sh[1];
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    if (rows == 1) {
+        try mlx.check(mlx.mlx_array_set(&out, logits_2d));
+    } else {
+        const r: c_int = @intCast(row_idx);
+        try mlx.check(mlx.mlx_slice(&out, logits_2d, &[_]c_int{ r, 0 }, 2, &[_]c_int{ r + 1, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    }
+    return out;
 }
 
 /// Pick the first grammar-legal token from a single row's top-K candidates already sorted by
@@ -176,7 +236,10 @@ pub fn fallbackArgmaxRow(
 }
 
 /// Pick the exact constrained greedy token for row `row_idx` of an already-evaluated
-/// `(logits_2d, topk)` pair, falling back to `fallbackArgmaxRow` on a top-K miss.
+/// `(logits_2d, topk)` pair. When `topk` came from `prepareArgmax` (`k == 1`), a finite legal
+/// argmax returns immediately with zero `topK` work; a finite illegal argmax proves the row is
+/// NaN-free across the whole vocab and runs a single-row `prepareTopK` before `fallbackArgmaxRow`;
+/// a `NaN` or `-inf` argmax goes straight to `fallbackArgmaxRow`.
 pub fn pickConstrainedRow(
     allocator: std.mem.Allocator,
     logits_2d: mlx.mlx_array,
@@ -193,6 +256,23 @@ pub fn pickConstrainedRow(
         const off = row_idx * topk.k;
         if (try pickFromTopKRow(vdata[off .. off + topk.k], idata[off .. off + topk.k], constraint.grammar, constraint.token_bytes, eos_ids)) |tok| {
             return tok;
+        }
+        // Fast-path miss on a proven NaN-free row (`prepareArgmax`): run `prepareTopK` on just
+        // this single row so we still avoid full-vocab `buildMask` unless all top-64 fail.
+        if (topk.k == 1 and !std.math.isNan(vdata[off]) and vdata[off] != -std.math.inf(f32)) {
+            const row_1 = try sliceRow2d(logits_2d, row_idx, s);
+            defer _ = mlx.mlx_array_free(row_1);
+            var row_tk = try prepareTopK(row_1, suppress_mask, s);
+            defer row_tk.deinit();
+            const ev_arr = [_]mlx.mlx_array{ row_tk.vals, row_tk.ids };
+            const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const rv = mlx.mlx_array_data_float32(row_tk.vals) orelse return error.MlxArrayDataNull;
+            const ri = mlx.mlx_array_data_int32(row_tk.ids) orelse return error.MlxArrayDataNull;
+            if (try pickFromTopKRow(rv[0..row_tk.k], ri[0..row_tk.k], constraint.grammar, constraint.token_bytes, eos_ids)) |tok| {
+                return tok;
+            }
         }
     }
     return fallbackArgmaxRow(allocator, logits_2d, row_idx, constraint, eos_ids, suppress_mask, s);
@@ -231,7 +311,7 @@ pub fn pickConstrainedSingle(
         return error.InvalidLogitsShape;
     }
 
-    var topk = try prepareTopK(row_2d, suppress_mask, s);
+    var topk = try prepareArgmax(row_2d, suppress_mask, s);
     defer topk.deinit();
     const ev_arr = [_]mlx.mlx_array{ row_2d, topk.vals, topk.ids };
     const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
@@ -380,6 +460,21 @@ pub fn pickReasoningRow(
         if (try pickFromTopKReasoningRow(vdata[off .. off + topk.k], idata[off .. off + topk.k], proto, &constraint.pstate, constraint.grammar, constraint.token_bytes)) |tok| {
             return tok;
         }
+        if (topk.k == 1 and !std.math.isNan(vdata[off]) and vdata[off] != -std.math.inf(f32)) {
+            const row_1 = try sliceRow2d(logits_2d, row_idx, s);
+            defer _ = mlx.mlx_array_free(row_1);
+            var row_tk = try prepareTopK(row_1, suppress_mask, s);
+            defer row_tk.deinit();
+            const ev_arr = [_]mlx.mlx_array{ row_tk.vals, row_tk.ids };
+            const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const rv = mlx.mlx_array_data_float32(row_tk.vals) orelse return error.MlxArrayDataNull;
+            const ri = mlx.mlx_array_data_int32(row_tk.ids) orelse return error.MlxArrayDataNull;
+            if (try pickFromTopKReasoningRow(rv[0..row_tk.k], ri[0..row_tk.k], proto, &constraint.pstate, constraint.grammar, constraint.token_bytes)) |tok| {
+                return tok;
+            }
+        }
     }
     return fallbackReasoningArgmaxRow(allocator, logits_2d, row_idx, constraint, proto, suppress_mask, s);
 }
@@ -417,7 +512,7 @@ pub fn pickReasoningSingle(
         return error.InvalidLogitsShape;
     }
 
-    var topk = try prepareTopK(row_2d, suppress_mask, s);
+    var topk = try prepareArgmax(row_2d, suppress_mask, s);
     defer topk.deinit();
     const ev_arr = [_]mlx.mlx_array{ row_2d, topk.vals, topk.ids };
     const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
@@ -425,6 +520,24 @@ pub fn pickReasoningSingle(
     try mlx.check(mlx.mlx_eval(ev));
 
     return pickReasoningRow(allocator, row_2d, 0, &topk, constraint, proto, suppress_mask, s);
+}
+
+/// True when appending `extra` to `loop_history` (`generated_ids[loop_guard_start..]`) triggers
+/// the serial repetition-loop guard (`eos_ids.len > 0` and `degenerateTail != null`).
+pub fn reasoningPrefixHitsLoop(
+    allocator: std.mem.Allocator,
+    eos_ids: []const u32,
+    loop_history: []const u32,
+    extra: []const u32,
+) std.mem.Allocator.Error!bool {
+    if (eos_ids.len == 0) return false;
+    const total = loop_history.len + extra.len;
+    if (total < loop_guard.degenerate_loop_min_span) return false;
+    const buf = try allocator.alloc(u32, total);
+    defer allocator.free(buf);
+    @memcpy(buf[0..loop_history.len], loop_history);
+    @memcpy(buf[loop_history.len..], extra);
+    return loop_guard.degenerateTail(buf, 1) != null;
 }
 
 /// Truncate `drafts` to the longest prefix of pure interior `.reasoning` tokens:
@@ -460,8 +573,8 @@ pub fn truncateReasoningDrafts(
 
 /// Walk verify rows `0..drafts.len` during `.reasoning` against an already-evaluated `(logits_2d, topk)`:
 /// accepts pure interior `.reasoning` drafts that match `pickReasoningRow`, advancing `constraint.pstate`
-/// and `consecutive_pad`, and stops before any mismatch, EOS, 3rd pad, closer completion, or cap,
-/// leaving `next_token = target` unobserved in `constraint.pstate`.
+/// and `consecutive_pad`, and stops before any mismatch, EOS, 3rd pad, closer completion, cap, or
+/// provisional repetition-loop trigger so `loopGuardTick` fires at the exact same token index as serial.
 pub fn acceptReasoningRows(
     allocator: std.mem.Allocator,
     logits_2d: mlx.mlx_array,
@@ -472,13 +585,28 @@ pub fn acceptReasoningRows(
     proto: *const rp_mod.Protocol,
     eos_ids: []const u32,
     consecutive_pad: *u32,
+    loop_history: []const u32,
+    anchor: u32,
     suppress_mask: ?mlx.mlx_array,
     s: mlx.mlx_stream,
 ) !AcceptVerdict {
+    var prov: []u32 = &.{};
+    defer if (prov.len > 0) allocator.free(prov);
+    var prov_len: usize = 0;
+    var effective_cap = accepted_cap;
+    if (eos_ids.len > 0 and loop_history.len + 1 + drafts.len >= loop_guard.degenerate_loop_min_span) {
+        prov = try allocator.alloc(u32, loop_history.len + 1 + drafts.len);
+        @memcpy(prov[0..loop_history.len], loop_history);
+        prov[loop_history.len] = anchor;
+        prov_len = loop_history.len + 1;
+        if (prov_len >= loop_guard.degenerate_loop_min_span and loop_guard.degenerateTail(prov[0..prov_len], 1) != null) {
+            effective_cap = 0;
+        }
+    }
     var accepted: u32 = 0;
     for (0..drafts.len + 1) |i| {
         const target = try pickReasoningRow(allocator, logits_2d, i, topk, constraint, proto, suppress_mask, s);
-        if (i >= drafts.len or accepted >= accepted_cap or target != drafts[i]) {
+        if (i >= drafts.len or accepted >= effective_cap or target != drafts[i]) {
             return .{ .accepted = accepted, .next_token = target };
         }
         if (isEosId(target, eos_ids)) return .{ .accepted = accepted, .next_token = target };
@@ -493,6 +621,14 @@ pub fn acceptReasoningRows(
         constraint.pstate = trial;
         if (target == 0) consecutive_pad.* += 1 else consecutive_pad.* = 0;
         accepted += 1;
+        if (prov.len > 0) {
+            prov[prov_len] = target;
+            prov_len += 1;
+            if (prov_len >= loop_guard.degenerate_loop_min_span and loop_guard.degenerateTail(prov[0..prov_len], 1) != null) {
+                const next_tok = try pickReasoningRow(allocator, logits_2d, i + 1, topk, constraint, proto, suppress_mask, s);
+                return .{ .accepted = accepted, .next_token = next_tok };
+            }
+        }
     }
     unreachable;
 }
@@ -867,9 +1003,111 @@ test "reasoning phase constrained spec matches applyReasoningMask + argmax and s
     try mlx.check(mlx.mlx_eval(ev));
 
     var pad: u32 = 0;
-    const v = try acceptReasoningRows(a, vl, &topk, &.{2}, 8, &sc.constraint, &proto, &eos_ids, &pad, null, s);
+    const v = try acceptReasoningRows(a, vl, &topk, &.{2}, 8, &sc.constraint, &proto, &eos_ids, &pad, &.{}, 1, null, s);
     try testing.expectEqual(@as(u32, 1), v.accepted);
     try testing.expectEqual(@as(u32, 4), v.next_token);
     // pstate stays in `.reasoning` until the next tick commits `next_token = 4`.
     try testing.expectEqual(rp_mod.Phase.reasoning, sc.constraint.pstate.phase);
+}
+
+test "prepareArgmax fast path catches legal NaN outside top-64 and falls back to single-row topK" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+
+    // 80 junk tokens (> TOPK=64) so a legal NaN at token 0 sits outside sorted finite top-64.
+    var tb = try makeTestVocab(a, 80);
+    defer tb.deinit();
+    const schema_src =
+        \\{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, schema_src, .{});
+    defer parsed.deinit();
+
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+
+    const V: usize = 8 + 80;
+    // Row 0: token 0 ("{") is NaN, while 70 illegal junk tokens have finite logits 10.0..79.0.
+    // Full masked argmax picks NaN token 0; prepareArgmax must also pick token 0 (not miss NaN).
+    // Row 1: illegal token 10 has highest finite logit 50.0, legal token 0 ("{") has 20.0 ->
+    // prepareArgmax misses argmax, proves row NaN-free, and single-row topK picks token 0.
+    var flat = try a.alloc(f32, 2 * V);
+    defer a.free(flat);
+    @memset(flat, 0.0);
+    flat[0 * V + 0] = std.math.nan(f32);
+    for (8..8 + 70) |j| flat[0 * V + j] = @floatFromInt(j);
+    flat[1 * V + 10] = 50.0;
+    flat[1 * V + 0] = 20.0;
+
+    const vl = mlx.mlx_array_new_data(flat.ptr, &[_]c_int{ 2, @intCast(V) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(vl);
+    var am = try prepareArgmax(vl, null, s);
+    defer am.deinit();
+    const ev_arr = [_]mlx.mlx_array{ vl, am.vals, am.ids };
+    const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+
+    const eos_ids = [_]u32{5};
+    try testing.expectEqual(@as(u32, 0), try pickConstrainedRow(a, vl, 0, &am, &sc.constraint, &eos_ids, null, s));
+    try testing.expectEqual(@as(u32, 0), try pickConstrainedRow(a, vl, 1, &am, &sc.constraint, &eos_ids, null, s));
+}
+
+test "acceptReasoningRows stops on exact repetition-loop threshold so loopGuardTick matches serial" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    var alloc = arena.allocator();
+    const fixed = [_]?[]const u8{
+        try alloc.dupe(u8, " "),
+        try alloc.dupe(u8, "a"),
+        try alloc.dupe(u8, "b"),
+        null, // 3: atomic </think>
+        null, // 4: EOS
+    };
+    const vocab_arr = try alloc.alloc(?[]const u8, fixed.len);
+    @memcpy(vocab_arr, &fixed);
+    var tb = try token_mask.TokenBytes.init(arena, vocab_arr, 4);
+    defer tb.deinit();
+
+    const schema_src =
+        \\{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, schema_src, .{});
+    defer parsed.deinit();
+
+    var proto: rp_mod.Protocol = .{ .kind = .bare_think, .initial_phase = .reasoning, .closer_atomic = 3 };
+    _ = proto.setCloser(rp_mod.BARE_THINK_CLOSER);
+
+    var sc: SchemaConstraint = undefined;
+    try sc.initFromValue(a, parsed.value, &tb);
+    defer sc.deinit();
+    sc.deferWithProtocol(&proto);
+
+    // 126 repeats of token 1 already committed + anchor token 1 (127th).
+    // Draft [1 (128th -> hits degenerate_loop_min_span=128!), 2 (129th -> would break exact cycle!)].
+    var hist: [126]u32 = @splat(1);
+    var flat: [3 * 5]f32 = @splat(0.0);
+    flat[0 * 5 + 1] = 10.0; // row 0 picks draft[0] = 1 (128th repeat)
+    flat[1 * 5 + 2] = 10.0; // row 1 picks draft[1] = 2 (129th token, must NOT be absorbed!)
+    flat[2 * 5 + 2] = 10.0;
+    const vl = mlx.mlx_array_new_data(&flat, &[_]c_int{ 3, 5 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(vl);
+    var am = try prepareArgmax(vl, null, s);
+    defer am.deinit();
+    const ev_arr = [_]mlx.mlx_array{ vl, am.vals, am.ids };
+    const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+
+    var pad: u32 = 0;
+    const eos_ids = [_]u32{4};
+    const v = try acceptReasoningRows(a, vl, &am, &.{ 1, 2 }, 8, &sc.constraint, &proto, &eos_ids, &pad, &hist, 1, null, s);
+    // Must stop right after accepting the 128th repeat (accepted=1), NOT absorb token 2!
+    try testing.expectEqual(@as(u32, 1), v.accepted);
+    try testing.expectEqual(@as(u32, 2), v.next_token);
 }

@@ -173,6 +173,10 @@ pub fn publishFirstToken(slot: *Slot) void {
 }
 
 pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32) void {
+    publishSpeculativeBlockOpt(sch, slot, gen, tokens, false);
+}
+
+pub fn publishSpeculativeBlockOpt(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32, skip_eos_check: bool) void {
     if (gen.mtp != null and tokens.len > 0) {
         plannerOutputClock(slot, gen);
     }
@@ -188,7 +192,7 @@ pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, to
             if (gen.mtp != null) log.debug("[mtp-publish] cancelled after round: discarded={d}\n", .{tokens.len - i});
             return;
         }
-        if (generate_mod.isEosId(t, slot.eos_token_ids)) {
+        if (!skip_eos_check and generate_mod.isEosId(t, slot.eos_token_ids)) {
             finishSlot(sch, slot, "stop");
             return;
         }
