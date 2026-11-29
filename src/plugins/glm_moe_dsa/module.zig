@@ -1432,12 +1432,11 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                 (try self.mtpRoundInner(a, t1, accepted_cap, sampling, null, null, hooks)).round;
         }
 
-        /// One batched speculative decode round across `2..max_slots` active slots (`total_rows <= 16`): drafts across
-        /// all active slots depth-by-depth via `mtp.draftBatch` (sharing `eh_proj`, `o_proj`, router, MTP MoE, shared
-        /// MLP, and `lm_head`, allocating up to `16 - n` draft rows by confidence — full `4+4+4+4` at N=4 and `4+4+4`
-        /// at N=3), verifies all slots together in ONE row-exact `forwardBatchedSpans` pass and ONE `evalAll`,
-        /// truncates each slot's KV cache to accepted rows, and keeps MTP and DFlash2 states contiguous for instant
-        /// N=1 <-> N>=2 transitions.
+        /// One batched speculative decode round across `2..max_slots` active slots (`total_rows <= 8`, plus up to 2
+        /// high-confidence bonus rows): drafts across all active slots depth-by-depth via `mtp.draftBatch` (sharing
+        /// `eh_proj`, `o_proj`, router, MTP MoE, shared MLP, and `lm_head`), verifies all slots together in ONE
+        /// row-exact `forwardBatchedSpans` pass and ONE `evalAll`, truncates each slot's KV cache to accepted rows,
+        /// and keeps MTP and DFlash2 states contiguous for instant N=1 <-> N>=2 transitions.
         pub fn roundBatchSlots(
             self: *Self,
             slot_ids: []const u32,

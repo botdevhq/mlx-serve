@@ -573,7 +573,11 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     defer copy.deinit(allocator);
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     if (self.sampling.constraint) |c| {
-        copy.len = try token_mask.truncateDrafts(c.grammar, c.token_bytes, self.eos_token_ids, self.consecutive_pad, copy.ids[1 .. 1 + copy.len], cap);
+        if (c.proto != null and c.pstate.phase == .reasoning) {
+            copy.len = greedy_grammar.truncateReasoningDrafts(c.proto.?, &c.pstate, c.token_bytes, self.eos_token_ids, self.consecutive_pad, copy.ids[1 .. 1 + copy.len], cap);
+        } else {
+            copy.len = try token_mask.truncateDrafts(c.grammar, c.token_bytes, self.eos_token_ids, self.consecutive_pad, copy.ids[1 .. 1 + copy.len], cap);
+        }
         if (copy.len <= min_copy) return null;
     }
     const st = &mdl.dec_state.?;
@@ -783,7 +787,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     else
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &d, cap);
     const verify_ms = msSince(&verify_watch);
-    if (d.len == 0 and !queue) samplePlainMs(self, verify_ms);
+    if (self.sampling.constraint == null and d.len == 0 and !queue) samplePlainMs(self, verify_ms);
     if (queue) {
         self.dspark_time.queued += 1;
         if (round.accepted == d.len) self.dspark_time.queued_kept += 1;
@@ -817,8 +821,19 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         self.dspark_time.last_end = io_util.Stopwatch.init(self.timer.io);
     }
     // `--dspark-overlap`: the next round's draft starts on the GPU now, while the scheduler streams and checks stops.
-    // Only when the next round will draft and the budget leaves one; a stop, a grammar or a slot switch drops it.
-    if (self.sampling.constraint == null and !queue and DsparkTiming.overlap() and pol.drafting.owed == 0 and self.completion_tokens + round.tokens.len + 1 < self.max_tokens) {
+    // Stage drafting is grammar-independent and keyed per State; skip only when the next token stops or closes reasoning.
+    const next_stops_or_closes = blk: {
+        for (self.eos_token_ids) |eos_id| if (round.next_token == eos_id) break :blk true;
+        if (round.next_token == 0 and self.consecutive_pad + 1 >= 3) break :blk true;
+        if (self.sampling.constraint) |c| {
+            if (c.grammar.isDead()) break :blk true;
+            if (c.proto) |proto| {
+                if (c.pstate.phase == .reasoning and proto.closer_atomic != null and round.next_token == proto.closer_atomic.?) break :blk true;
+            }
+        }
+        break :blk false;
+    };
+    if (!queue and !next_stops_or_closes and DsparkTiming.overlap() and (self.sampling.constraint != null or pol.drafting.owed == 0) and self.completion_tokens + round.tokens.len + 1 < self.max_tokens) {
         const pf_block: usize = if (dynamic_b)
             (if (self.dspark_next_block != trained_base) self.dspark_next_block else 0)
         else if (grow != null and self.dspark_grow_next)
@@ -828,7 +843,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         const prev_b = mdl.ds_draft_block;
         mdl.ds_draft_block = pf_block;
         defer mdl.ds_draft_block = prev_b;
-        dsv41_mod.dsparkPrefetch(mdl, allocator, st, round.next_token) catch mdl.dropPrefetch();
+        dsv41_mod.dsparkPrefetch(mdl, allocator, st, round.next_token) catch st.dropPrefetch();
     }
     return self.commitDsparkRound(allocator, round, st.n);
 }

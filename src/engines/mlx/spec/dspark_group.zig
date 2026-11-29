@@ -266,15 +266,32 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     // The exact lane also verifies anchor-only rounds, independent of the plain batch switch.
     const verify_watch = io_util.Stopwatch.init(gens[0].timer.io);
     const verify = exact or rows > n;
-    const logits = try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], verify);
+    const logits = if (verify)
+        try dsv41_mod.extendBatchedVerifyDeferred(mdl, gpa, states[0..n], ids[0..n], chunks[0..n])
+    else
+        try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], false);
     defer _ = mlx.mlx_array_free(logits);
     // Each slot's accept on its own rows. A slot's `t1` alone draws its next token with the others' in one batch, as the
-    // plain batched tick does.
+    // plain batched tick does. When `verify` is true, chain `verifyArgmax` onto the lazy verify logits so verify +
+    // argmax + state complete in ONE blocking sync instead of two.
     var greedy = false;
-    for (gens, rows_k[0..n]) |g, b| greedy = greedy or ((exact or b > 0) and !g.dspark_stochastic);
+    var need_logits = false;
+    for (gens, rows_k[0..n]) |g, b| {
+        const plain_draw = !exact and b == 0;
+        if (plain_draw or g.dspark_stochastic) need_logits = true;
+        if (!plain_draw and !g.dspark_stochastic) greedy = true;
+    }
     var picked: CommittedArgmax = if (greedy) try verifyArgmax(logits, xfm.suppress_mask, mdl.s) else .{};
     defer picked.deinit();
-    if (greedy) try mlx.check(mlx.mlx_array_eval(picked.lazy()));
+    if (verify) {
+        const extra = [_]mlx.mlx_array{
+            if (greedy) picked.lazy() else .{ .ctx = null },
+            if (need_logits) logits else .{ .ctx = null },
+        };
+        try dsv41_mod.evalGroupVerify(gpa, states[0..n], &extra);
+    } else if (greedy) {
+        try mlx.check(mlx.mlx_array_eval(picked.lazy()));
+    }
     const picked_ids: []const i32 = if (greedy) try picked.ids(rows) else &.{};
     var accepted: [MAX_SLOTS]u32 = @splat(0);
     var next: [MAX_SLOTS]u32 = undefined;

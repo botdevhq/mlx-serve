@@ -508,9 +508,6 @@ pub const Dsv41Model = struct {
     ds_wait_ns: u64 = 0,
     ds_prefetch_hits: u64 = 0,
     ds_prefetch_misses: u64 = 0,
-    /// Pending draft launched asynchronously ahead of the next round (`--dspark-overlap` / `--dspark-queue`);
-    /// `dsparkDraft` collects it when `(t1, st.n, state_gen, draftBlock, st)` still match.
-    ds_prefetch: ?DraftAhead = null,
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
@@ -725,8 +722,7 @@ pub const Dsv41Model = struct {
     }
 
     pub fn dropPrefetch(self: *Dsv41Model) void {
-        if (self.ds_prefetch) |*pf| pf.deinit();
-        self.ds_prefetch = null;
+        if (self.dec_state) |*st| st.dropPrefetch();
     }
 
     pub fn own(self: *Dsv41Model, x: A) !A {
@@ -3200,6 +3196,8 @@ pub const State = struct {
     /// The last committed position's main hidden `[1, targets * dim]`.
     mh: A = none,
     verify: ?Verify = null,
+    /// Per-state async draft-ahead handle (`--dspark-overlap` / `--dspark-queue`), isolated per slot.
+    ds_prefetch: ?DraftAhead = null,
     /// One prompt boundary awaiting transfer to the engine (or the excluded configuration's legacy resume).
     snap: ?Snap = null,
     snap_at: ?usize = null,
@@ -3220,6 +3218,7 @@ pub const State = struct {
     variant: ?abl.Variant = .none,
 
     pub fn deinit(self: *State) void {
+        self.dropPrefetch();
         abl.stateDisarm(self);
         if (self.snap) |*sn| sn.deinit(self.gpa);
         self.gpa.free(self.snap_ids);
@@ -3230,6 +3229,11 @@ pub const State = struct {
         self.hist.deinit(self.gpa);
         if (self.mh.ctx != null) _ = mlx.mlx_array_free(self.mh);
         self.dropVerify();
+    }
+
+    pub fn dropPrefetch(self: *State) void {
+        if (self.ds_prefetch) |*pf| pf.deinit();
+        self.ds_prefetch = null;
     }
 
     fn dropVerify(self: *State) void {
@@ -8535,6 +8539,7 @@ pub fn spliceImages(sc: *Scope, m: *const Dsv41Model, emb: A, id_arr: A, ids: []
 /// Under `tp` a decode token still on the GPU steps every rank without a round trip when the other ranks can follow
 /// (`tpPipeStep`); otherwise rank 0 reads it back and sends it with the step, as a host id goes.
 fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want: Want, vision: ?VisionRows) !A {
+    st.dropPrefetch();
     if (want == .encode and (m.ced_split == null or m.pair != null or m.tp != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
     // The pass runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
@@ -10623,10 +10628,35 @@ pub fn extendResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32,
 /// is one decode token a state; with `verify` each chunk is a DSpark verify `[t1, drafts…]` (`dsparkBeginWith`'s
 /// rollback anchors, kept by `finishVerify`). Returns every row's `[R, V]` f32 logits, state by state (caller frees).
 pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool) !A {
+    return extendBatchedMode(m, gpa, states, gens, chunks, verify, false);
+}
+
+/// Like `extendBatched(..., verify=true)`, leaving the final layer's state buffers and `[R, V]` logits
+/// unevaluated when `states` share one ablation so the caller can chain `verifyArgmax` and evaluate
+/// verify + argmax + state in a single `evalGroupVerify` sync.
+pub fn extendBatchedVerifyDeferred(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32) !A {
+    return extendBatchedMode(m, gpa, states, gens, chunks, true, true);
+}
+
+/// Single blocking evaluation for a deferred group verify: evaluates `extra` (e.g. `verifyArgmax` and,
+/// when non-greedy slots are present, raw `logits`) together with every state's pending layer/DSpark buffers.
+pub fn evalGroupVerify(gpa: std.mem.Allocator, states: []const *State, extra: []const A) !void {
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    for (extra) |x| if (x.ctx != null) try ev.append(gpa, x);
+    for (states) |st| {
+        for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
+        for (st.ds) |r| try ev.append(gpa, r.buf);
+    }
+    if (ev.items.len != 0) try evalAll(ev.items);
+}
+
+fn extendBatchedMode(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, defer_eval: bool) !A {
     const N = chunks.len;
     if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
-    if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, states[0].ablation);
+    for (states) |st| st.dropPrefetch();
+    if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, defer_eval, states[0].ablation);
     // States under different ablations run one at a time, each under its own: the same rows' logits, state by state.
     const parts = try gpa.alloc(A, N);
     defer gpa.free(parts);
@@ -10636,7 +10666,7 @@ pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     };
     errdefer if (verify) for (states) |st| st.dropVerify();
     for (0..N) |k| {
-        parts[k] = try extendBatchedUnder(m, gpa, states[k..][0..1], gens[k..][0..1], chunks[k..][0..1], verify, states[k].ablation);
+        parts[k] = try extendBatchedUnder(m, gpa, states[k..][0..1], gens[k..][0..1], chunks[k..][0..1], verify, false, states[k].ablation);
         done += 1;
     }
     var sc = Scope.init(gpa, m.s);
@@ -10652,7 +10682,7 @@ fn agreed(states: []const *State) bool {
 }
 
 /// `extendBatched` of states that ablate alike, under their `ablation`.
-fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, ablation: ?abl.Ablation) !A {
+fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, defer_eval: bool, ablation: ?abl.Ablation) !A {
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -10775,16 +10805,18 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     defer gpa.free(rows);
     for (rows, 0..) |*h, k| h.* = try collapseHeadRows(&sc, sp.xs[k], sp.pres[k], group_verify and !vexact.enabled(.fused));
     const logits = try outputHead(&sc, m, try sc.concat(rows, 0), exact or vexact.on(.head, R), (exact and (!group_verify or vexact.enabled(.fused))) or vexact.fusedOn(.head, R));
-    var ev: std.ArrayList(A) = .empty;
-    defer ev.deinit(gpa);
-    try ev.append(gpa, logits);
-    for (states) |st| {
-        for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
-        for (st.ds) |r| try ev.append(gpa, r.buf);
+    if (!defer_eval) {
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        try ev.append(gpa, logits);
+        for (states) |st| {
+            for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
+            for (st.ds) |r| try ev.append(gpa, r.buf);
+        }
+        const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(if (verify) mlx.mlx_eval(vec) else mlx.mlx_async_eval(vec));
     }
-    const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(if (verify) mlx.mlx_eval(vec) else mlx.mlx_async_eval(vec));
     if (!verify) for (states, gens) |st, g| {
         st.snap_arithmetic = snapshotArithmetic(m);
         try snapshotStateIfDue(st, g);
@@ -11041,15 +11073,15 @@ pub const DsparkPhases = dsv4.DsparkPhases;
 /// bigram bias chained position by position on the GPU (greedy), and the
 /// confidence head's logit per position; it truncates the block only when a threshold is set.
 pub fn dsparkDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DsparkDraft {
-    if (m.ds_prefetch) |*pf| {
+    if (st.ds_prefetch) |*pf| {
         if (draftAheadFits(m, st, pf, t1)) {
             var owned = pf.*;
-            m.ds_prefetch = null;
+            st.ds_prefetch = null;
             defer owned.deinit();
             m.ds_prefetch_hits += 1;
             return dsparkDraftCollect(m, gpa, &owned);
         }
-        m.dropPrefetch();
+        st.dropPrefetch();
         m.ds_prefetch_misses += 1;
     }
     const t0 = monoUs();
@@ -11077,14 +11109,15 @@ pub const DraftAhead = struct {
         };
     }
 };
+
 /// whether a draft can be launched ahead: the stages loaded.
 pub fn draftAheadOk(m: *const Dsv41Model) bool {
     return m.dspark != null and m.n_mtp > 0 and !m.draft_shard;
 }
 /// whether `a` is the draft `dsparkDraft(m, _, st, t1)` would make now:
-/// the same token, position, block width, and state.
+/// the same token, position, block width, confidence mode, and state (owned per `State`).
 pub fn draftAheadFits(m: *const Dsv41Model, st: *const State, a: *const DraftAhead, t1: u32) bool {
-    return a.t1 == t1 and a.n == st.n and a.gen == m.state_gen and (a.block == 0 or a.block == m.draftBlock()) and (a.st_ptr == null or a.st_ptr.? == st);
+    return a.t1 == t1 and a.n == st.n and a.want_conf == wantsConfidence(m) and (a.block == 0 or a.block == m.draftBlock()) and (a.st_ptr == null or a.st_ptr.? == st);
 }
 /// `dsparkDraft`'s graph from `t1` at the state as it stands, handed to the
 /// GPU (`mlx_async_eval`) and not read: the draft runs while the host does other work, `dsparkDraftCollect` reads it.
@@ -11869,6 +11902,7 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
 /// Keep the first `keep_n` positions of `st`'s open verify chunk (`extendBatched` with `verify`, or
 /// `dsparkBeginWith`): the rest rolls back and the kept positions' main rows go to the DSpark windows.
 pub fn finishVerify(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: usize) !void {
+    st.dropPrefetch();
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     defer st.dropVerify();
@@ -11897,9 +11931,9 @@ pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, 
 /// Launch the next round's draft asynchronously on the GPU (`--dspark-overlap`) while the host streams
 /// and runs stop/scheduler checks; collected on the next `dsparkDraft` if state and token match.
 pub fn dsparkPrefetch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !void {
-    m.dropPrefetch();
+    st.dropPrefetch();
     if (!draftAheadOk(m) or st.decoder_stale) return;
-    m.ds_prefetch = try dsparkDraftLaunch(m, gpa, st, t1);
+    st.ds_prefetch = try dsparkDraftLaunch(m, gpa, st, t1);
 }
 
 /// Verify `d` while speculatively queuing the full-accept `commitMain` + next-round draft directly behind
@@ -11910,7 +11944,7 @@ pub fn dsparkRoundQueued(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1:
     if (!draftAheadOk(m) or m.embed_tab != null or m.ds_block == 0 or st.ds.len > 16) {
         return dsparkRoundWith(m, gpa, st, t1, d, accepted_cap);
     }
-    m.dropPrefetch();
+    st.dropPrefetch();
     var pending = try dsparkBeginWith(m, gpa, st, t1, d);
     defer pending.deinit();
     var am = mlx.mlx_array_new();
@@ -12000,7 +12034,7 @@ pub fn dsparkRoundQueued(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1:
         var pf = queued.?;
         queued = null;
         pf.t1 = next_tok;
-        m.ds_prefetch = pf;
+        st.ds_prefetch = pf;
         var ph = pending.phases;
         ph.verify_ns = @intCast(@max(ft0 - pending.verify_at, 0) * 1000);
         ph.rollback_ns = @intCast((ft1 - ft0) * 1000);
@@ -12039,7 +12073,7 @@ pub fn finishGroupVerify(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
         if (st.mh.ctx != null) try ev.append(gpa, st.mh);
         for (st.ds) |r| try ev.append(gpa, r.buf);
     }
-    if (ev.items.len != 0) try evalAll(ev.items);
+    if (ev.items.len != 0) try asyncEvalAll(ev.items);
     if (mlx.errorPending()) return error.MlxError;
 }
 
