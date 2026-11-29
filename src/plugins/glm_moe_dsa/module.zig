@@ -194,6 +194,12 @@ pub const Served = union(enum) {
         };
     }
 
+    pub fn roundSlotConstrained(self: *Served, slot_id: u32, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, hooks: sdk.ConstrainedHooks) !sdk.DraftRound {
+        return switch (self.*) {
+            inline else => |m| m.roundSlotConstrained(slot_id, a, t1, accepted_cap, sampling, hooks),
+        };
+    }
+
     pub fn roundBatchSlots(
         self: *Served,
         slot_ids: []const u32,
@@ -240,6 +246,18 @@ fn fusedBank(math: anytype) bool {
     if (comptime !(@hasField(P, "mode") and @hasField(P, "bits") and @hasField(P, "group_size"))) return false;
     const mode = math.params.mode orelse return false;
     return mode == .affine and math.params.bits == 4 and math.params.group_size == glm.group_size;
+}
+
+/// Widest multi-row verify/batch width (`1..graph.max_batch_rows`) that `cfg` can launch
+/// (covers solo MTP/DFlash2 up to 8 and multi-slot batched spec verify up to 16).
+pub fn selfcheckVerifyRows(cfg: *const settings.Config) u32 {
+    const solo = bill_mod.verifyRows(cfg);
+    const slots = cfg.maxSlots();
+    const raw = if (slots > 1 and (cfg.mtpDepth() > 0 or cfg.dflashActive()))
+        slots * solo
+    else
+        @max(solo, slots);
+    return @min(@as(u32, graph.max_batch_rows), raw);
 }
 
 pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.BankKind) type {
@@ -308,6 +326,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
         /// The decode rows are the split's (`glm_moe_dsa_split`), not the even split's.
         split_rows: bool = false,
         decoding: bool = false,
+        draft_armed: bool = false,
         /// The bill's inputs (the handover bills its request's KV from them), the load's baseline, MLX's target (the
         /// host's ceiling less its wired margin) and the box's RAM (the handover's target, `bill.targetOf`).
         inputs: bill_mod.Inputs,
@@ -576,12 +595,12 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             // The fused router where the model turns it on (`fused_router`) at a shape the registry serves.
             const router_route = gpu and cfg.fusedRouter() and model.norm_topk_prob and trunk.registersRouter(model.n_experts_per_tok, model.hidden_size, model.n_routed_experts);
             if (cfg.fusedRouter() and !router_route) log.info("glm_moe_dsa: fused_router set but not served here (GPU {s}, top-{d} of {d} at hidden {d}): the op chain routes\n", .{ if (gpu) "yes" else "no", model.n_experts_per_tok, model.n_routed_experts, model.hidden_size });
-            // The row-exact verify's projection at the widest active batch/verify width (`2..8`) where the registry
+            // The row-exact verify's projection at the widest active batch/verify width (`2..16`) where the registry
             // serves it; without it every multi-row projection goes row by row.
-            const max_vrows: u32 = @max(bill_mod.verifyRows(cfg), cfg.maxSlots());
+            const max_vrows: u32 = selfcheckVerifyRows(cfg);
             const has_multi = cfg.mtpDepth() > 0 or cfg.dflashActive() or cfg.maxSlots() > 1;
             const verify_route = gpu and has_multi and trunk.registersVerify(max_vrows);
-            // 3D batched multi-head `vqmv3d` for embed_q / unembed_out (1..8 rows, bit-exact to MLX 1-row quantizedMatmul).
+            // 3D batched multi-head `vqmv3d` for embed_q / unembed_out (1..16 rows, bit-exact to MLX 1-row quantizedMatmul).
             const vqmv3d_route = gpu and cfg.fusedDecode() and trunk.registersVerify3d(max_vrows);
             // Zero-copy Metal 4 NAX sparse MLA decode (`fused_attn` scalar opt-in; `exact_attn_nax` bit-exact NAX default).
             const fused_attn_route = gpu and dsa and cfg.fusedAttn() and trunk.registersAttn(model.n_heads, model.kv_lora_rank, model.qk_rope_head_dim);
@@ -644,6 +663,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                 };
                 if (verify_route) {
                     for (2..max_vrows + 1) |nr| {
+                        if (!trunk.registersVerify(@intCast(nr))) continue;
                         routes_at[n_routes] = .{ .kernel = .glm_moe_dsa_vqmv, .at = .{ .k = @intCast(nr) } };
                         n_routes += 1;
                         routes_at[n_routes] = .{ .kernel = .glm_moe_dsa_vqmv_in, .at = .{ .k = @intCast(nr) } };
@@ -653,6 +673,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                     }
                 }
                 if (vqmv3d_route) for (1..max_vrows + 1) |nr| {
+                    if (!trunk.registersVerify3d(@intCast(nr))) continue;
                     routes_at[n_routes] = .{ .kernel = .glm_moe_dsa_vqmv3d, .at = .{ .k = @intCast(nr) } };
                     n_routes += 1;
                 };
@@ -1075,6 +1096,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             std.mem.swap(graph.Cache, &self.cache, &s.cache);
             std.mem.swap(std.ArrayList(u32), &self.history, &s.history);
             std.mem.swap(bool, &self.decoding, &s.decoding);
+            std.mem.swap(bool, &self.draft_armed, &s.draft_armed);
             std.mem.swap(u64, &self.decode_positions, &s.decode_positions);
             std.mem.swap(hybrid_draft.State, &self.hybrid, &s.hybrid);
             std.mem.swap(?acceptance_ext.Params, &self.sampler.pending, &s.sampler_pending);
@@ -1209,6 +1231,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             self.pool[idx].slot_id = slot_id;
             self.pool[idx].active = true;
             self.pool[idx].decoding = false;
+            self.pool[idx].draft_armed = false;
             self.pool[idx].last_used = self.nextTick();
             self.pool[idx].sampler_pending = null;
             self.pool[idx].sampler_active = null;
@@ -1257,6 +1280,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             }
             self.decode_positions = self.cache.cap;
             self.decoding = true;
+            self.draft_armed = h.native_draft;
             if (self.mtp) |ln| ln.counts = .{};
             if (self.dflash) |df| {
                 df.counts = .{};
@@ -1391,6 +1415,21 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                 self.dflashRound(a, t1, accepted_cap, sampling)
             else
                 self.mtpRound(a, t1, accepted_cap, sampling);
+        }
+
+        pub fn roundSlotConstrained(self: *Self, slot_id: u32, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, hooks: sdk.ConstrainedHooks) !sdk.DraftRound {
+            if (self.multi_slot) {
+                const idx = try self.findSlotIdx(slot_id);
+                self.bindSlot(idx);
+                self.pool[idx].last_used = self.nextTick();
+                try self.ensureBoundKvCap(@as(u64, self.cache.len) + self.draftDepth() + 2);
+            }
+            return if (self.hybridActive())
+                self.hybridRoundWith(a, t1, accepted_cap, sampling, hooks)
+            else if (self.dflash != null)
+                (try self.dflashRoundInner(a, t1, accepted_cap, sampling, null, hooks)).round
+            else
+                (try self.mtpRoundInner(a, t1, accepted_cap, sampling, null, null, hooks)).round;
         }
 
         /// One batched speculative decode round across `2..max_slots` active slots (`total_rows <= 16`): drafts across
@@ -1650,6 +1689,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             self.sampler.pending = null;
             self.sampler.active = null;
             self.decoding = false;
+            self.draft_armed = false;
             const empty = self.history.items.len == 0;
             self.unbindCurrent();
             self.pool[idx].active = false;
@@ -1841,9 +1881,14 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             defer for (out.captures[0..out.n_captures]) |c| if (c) |arr| self.g.release(arr);
             try self.history.appendSlice(self.gpa, ids);
             // A request the lane does not draft: its positions pending for a later round, up to `mtp.max_pending`.
+            // Armed requests running serial pre-payload steps (e.g. reasoning before constrained JSON) flush before the
+            // pending cap so MTP stays tracked when speculative rounds begin.
             if (self.mtp) |ln| {
                 if (self.hybrid.pending_hidden.hasPending()) {
                     try self.hybrid.pending_hidden.flush(&self.g, ln, &self.w, self.history.items[0..pos_before], false);
+                }
+                if (self.draft_armed and ln.tracked() == pos_before and ln.n_pending + @as(u32, @intCast(ids.len)) >= mtp_mod.max_pending and pos_before > ln.cache.len + 1) {
+                    try ln.append(&self.g, &self.w, self.history.items[ln.cache.len + 1 .. pos_before]);
                 }
                 try ln.pend(&self.g, self.cache.len, out.hidden.?, @intCast(ids.len), true);
             }
@@ -1941,6 +1986,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             self.decode_positions = cap;
             self.phaseRecord("handover", self.requestTerms(), null);
             self.decoding = true;
+            self.draft_armed = h.native_draft;
             if (comptime timeline.enabled) if (self.mtp != null or self.dflash != null) {
                 // The timeline's storage holds DeepSeek-V4.1's 64 layers: GLM-5.3's first 64 routed layers are stamped (the
                 // verify's GPU busy and idle cover every layer).
@@ -2069,6 +2115,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             var prev: usize = 0;
             _ = mlx.mlx_set_cache_limit(&prev, self.cacheLimit(.prompt));
             self.decoding = false;
+            self.draft_armed = false;
             log.info("glm_moe_dsa: reverse: footprint {d:.3} GB before the frees, {d:.3} GB after ({s} in {d} ms), KV at {d} positions {d:.3} GB, {d} rows per layer\n", .{ gigabytes(before.footprint), gigabytes(st.after.footprint), if (st.settled) "settled" else "not settled", st.waited_ms, positions, gigabytes(kv1), self.prompt_units });
         }
 
@@ -2121,13 +2168,17 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
         /// Online `tok/ms` hybrid round: selects DFlash2 or MTP per `hybrid.policy`, synchronizes the inactive
         /// drafter lazily with `< 0.15%` overhead, and updates online throughput estimates.
         pub fn hybridRound(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams) !sdk.DraftRound {
+            return self.hybridRoundWith(a, t1, accepted_cap, sampling, null);
+        }
+
+        pub fn hybridRoundWith(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, constrained: ?sdk.ConstrainedHooks) !sdk.DraftRound {
             const pick = self.hybrid.policy.choose();
             if (pick == .dflash) {
                 const t_pre = self.nowNs();
                 if (self.hybrid.pending_caps.hasPending()) {
                     try self.hybrid.pending_caps.flush(&self.g, self.dflash.?, true);
                 }
-                const m = try self.dflashRoundInner(a, t1, accepted_cap, sampling, t_pre);
+                const m = try self.dflashRoundInner(a, t1, accepted_cap, sampling, t_pre, constrained);
                 self.hybrid.policy.observe(.dflash, m.used_neural, m.rows, m.round.accepted, m.round_ms);
                 return m.round;
             } else {
@@ -2140,7 +2191,7 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                         try ln.append(&self.g, &self.w, self.history.items[ln.cache.len + 1 ..]);
                     }
                 }
-                const m = try self.mtpRoundInner(a, t1, accepted_cap, sampling, null, t_pre);
+                const m = try self.mtpRoundInner(a, t1, accepted_cap, sampling, null, t_pre, constrained);
                 self.hybrid.policy.observe(.mtp, m.used_neural, m.rows, m.round.accepted, m.round_ms);
                 return m.round;
             }
@@ -2150,10 +2201,10 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
         /// row-exact multi-row verify of `[t1, drafts]`, exact acceptance decision, target KV truncated to accepted
         /// rows, and DFlash2 sliding context KV updated asynchronously with accepted rows' tapped hidden states.
         pub fn dflashRound(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams) !sdk.DraftRound {
-            return (try self.dflashRoundInner(a, t1, accepted_cap, sampling, null)).round;
+            return (try self.dflashRoundInner(a, t1, accepted_cap, sampling, null, null)).round;
         }
 
-        fn dflashRoundInner(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, outer_t0: ?u64) !RoundMetrics {
+        fn dflashRoundInner(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, outer_t0: ?u64, constrained: ?sdk.ConstrainedHooks) !RoundMetrics {
             const df = self.dflash orelse return error.NoDraftLane;
             if (self.hybrid.pending_caps.hasPending()) {
                 try self.hybrid.pending_caps.flush(&self.g, df, true);
@@ -2186,6 +2237,11 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                         drafted;
                 }
             }
+            if (constrained) |ch| if (depth > 0) {
+                var legal: u32 = 0;
+                if (!ch.filter_drafts(ch.ctx, ids[1..][0..depth], &legal)) return error.ConstrainedHookFailed;
+                depth = @min(depth, legal);
+            };
             const drafts = ids[1..][0..depth];
             const t_draft = self.nowNs();
             const m0 = self.g.mark();
@@ -2201,8 +2257,10 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             defer self.g.release(out.logits);
             defer if (out.hidden) |xh| self.g.release(xh);
             defer for (out.captures[0..out.n_captures]) |c| if (c) |arr| self.g.release(arr);
-            const dp = try mtp_mod.prepare(&self.g, out.logits, drafts, df.mode, sampling, len);
-            var evals: [graph.max_captures + 4]mlx.mlx_array = undefined;
+            var dp_opt: ?mtp_mod.DecisionArrays = null;
+            var cprep: sdk.ConstrainedPrepared = .{};
+            defer if (constrained) |ch| ch.deinit_prepared(&cprep);
+            var evals: [graph.max_captures + 5]mlx.mlx_array = undefined;
             var ne: usize = 0;
             evals[ne] = out.logits;
             ne += 1;
@@ -2210,11 +2268,25 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                 evals[ne] = xh;
                 ne += 1;
             }
-            evals[ne] = dp.tok;
-            ne += 1;
-            if (dp.flags) |fl| {
-                evals[ne] = fl;
+            if (constrained) |ch| {
+                if (!ch.prepare(ch.ctx, out.logits, &cprep)) return error.ConstrainedHookFailed;
+                if (cprep.top_vals.ctx != null) {
+                    evals[ne] = cprep.top_vals;
+                    ne += 1;
+                }
+                if (cprep.top_ids.ctx != null) {
+                    evals[ne] = cprep.top_ids;
+                    ne += 1;
+                }
+            } else {
+                const dp = try mtp_mod.prepare(&self.g, out.logits, drafts, df.mode, sampling, len);
+                dp_opt = dp;
+                evals[ne] = dp.tok;
                 ne += 1;
+                if (dp.flags) |fl| {
+                    evals[ne] = fl;
+                    ne += 1;
+                }
             }
             for (out.captures[0..out.n_captures]) |c| {
                 evals[ne] = c.?;
@@ -2224,7 +2296,11 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             if (comptime timeline.enabled) timeline.verifyEnd();
             try self.ex.flush();
             const t_verify = self.nowNs();
-            const d = try dp.read(&self.g);
+            const d: mtp_mod.Decision = if (constrained) |ch| blk: {
+                var cd: sdk.ConstrainedDecision = .{};
+                if (!ch.decide(ch.ctx, out.logits, drafts, &cprep, &cd)) return error.ConstrainedHookFailed;
+                break :blk .{ .accepted = cd.accepted, .next = cd.next };
+            } else try dp_opt.?.read(&self.g);
             self.cache.truncateTo(len + 1 + d.accepted);
             const rows = d.accepted + 1;
             try self.history.appendSlice(self.gpa, ids[0..rows]);
@@ -2301,10 +2377,10 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
 
         /// `mtpRound` with a test's `probe`.
         pub fn roundWith(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, probe: ?*Probe) !sdk.DraftRound {
-            return (try self.mtpRoundInner(a, t1, accepted_cap, sampling, probe, null)).round;
+            return (try self.mtpRoundInner(a, t1, accepted_cap, sampling, probe, null, null)).round;
         }
 
-        fn mtpRoundInner(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, probe: ?*Probe, outer_t0: ?u64) !RoundMetrics {
+        fn mtpRoundInner(self: *Self, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, probe: ?*Probe, outer_t0: ?u64, constrained: ?sdk.ConstrainedHooks) !RoundMetrics {
             const ln = self.mtp orelse return error.NoDraftLane;
             if (self.hybrid.pending_hidden.hasPending()) {
                 try self.hybrid.pending_hidden.flush(&self.g, ln, &self.w, self.history.items, true);
@@ -2335,6 +2411,11 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                     used_neural = depth > 0;
                 }
             }
+            if (constrained) |ch| if (depth > 0) {
+                var legal: u32 = 0;
+                if (!ch.filter_drafts(ch.ctx, ids[1..][0..depth], &legal)) return error.ConstrainedHookFailed;
+                depth = @min(depth, legal);
+            };
             const drafts = ids[1..][0..depth];
             const t_draft = self.nowNs();
             if (probe) |p| {
@@ -2356,18 +2437,34 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             defer for (out.captures[0..out.n_captures]) |c| if (c) |arr| self.g.release(arr);
             // The decision's arrays in the verify's eval: the GPU goes on from the logits to the decision with no
             // round trip to the host between them.
-            const dp = try mtp_mod.prepare(&self.g, out.logits, drafts, ln.mode, sampling, len);
-            var evals: [graph.max_captures + 4]mlx.mlx_array = undefined;
+            var dp_opt: ?mtp_mod.DecisionArrays = null;
+            var cprep: sdk.ConstrainedPrepared = .{};
+            defer if (constrained) |ch| ch.deinit_prepared(&cprep);
+            var evals: [graph.max_captures + 5]mlx.mlx_array = undefined;
             var ne: usize = 0;
             evals[ne] = out.logits;
             ne += 1;
             evals[ne] = out.hidden.?;
             ne += 1;
-            evals[ne] = dp.tok;
-            ne += 1;
-            if (dp.flags) |fl| {
-                evals[ne] = fl;
+            if (constrained) |ch| {
+                if (!ch.prepare(ch.ctx, out.logits, &cprep)) return error.ConstrainedHookFailed;
+                if (cprep.top_vals.ctx != null) {
+                    evals[ne] = cprep.top_vals;
+                    ne += 1;
+                }
+                if (cprep.top_ids.ctx != null) {
+                    evals[ne] = cprep.top_ids;
+                    ne += 1;
+                }
+            } else {
+                const dp = try mtp_mod.prepare(&self.g, out.logits, drafts, ln.mode, sampling, len);
+                dp_opt = dp;
+                evals[ne] = dp.tok;
                 ne += 1;
+                if (dp.flags) |fl| {
+                    evals[ne] = fl;
+                    ne += 1;
+                }
             }
             for (out.captures[0..out.n_captures]) |c| {
                 evals[ne] = c.?;
@@ -2382,7 +2479,11 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             if (comptime timeline.enabled) timeline.verifyEnd();
             try self.ex.flush();
             const t_verify = self.nowNs();
-            const d = try dp.read(&self.g);
+            const d: mtp_mod.Decision = if (constrained) |ch| blk: {
+                var cd: sdk.ConstrainedDecision = .{};
+                if (!ch.decide(ch.ctx, out.logits, drafts, &cprep, &cd)) return error.ConstrainedHookFailed;
+                break :blk .{ .accepted = cd.accepted, .next = cd.next };
+            } else try dp_opt.?.read(&self.g);
             self.cache.truncateTo(len + 1 + d.accepted);
             try self.history.appendSlice(self.gpa, ids[0 .. 1 + d.accepted]);
             const rows = d.accepted + 1;
@@ -3441,4 +3542,29 @@ test "glm multi-slot batched spec: roundBatchSlots matches serial 1-row generati
             sv_bat.releaseSlot(sids[i]);
         }
     }
+}
+
+test "glm selfcheckVerifyRows covers R=2..16 for multi-slot batched spec and stays within registered verify instances" {
+    const solo_serial: settings.Config = .{};
+    try testing.expectEqual(@as(u32, 1), selfcheckVerifyRows(&solo_serial));
+
+    const solo_mtp: settings.Config = .{ .mtp_depth = 3, .mtp_pld = false };
+    try testing.expectEqual(@as(u32, 4), selfcheckVerifyRows(&solo_mtp));
+
+    const multi_serial: settings.Config = .{ .max_slots = 4 };
+    try testing.expectEqual(@as(u32, 4), selfcheckVerifyRows(&multi_serial));
+
+    const batch_mtp_3: settings.Config = .{ .max_slots = 3, .mtp_depth = 3, .mtp_pld = false };
+    try testing.expectEqual(@as(u32, 12), selfcheckVerifyRows(&batch_mtp_3));
+    try testing.expect(trunk.registersVerify(12));
+    try testing.expect(trunk.registersVerify3d(12));
+
+    const batch_mtp_4: settings.Config = .{ .max_slots = 4, .mtp_depth = 3 };
+    try testing.expectEqual(@as(u32, 16), selfcheckVerifyRows(&batch_mtp_4));
+    for (2..17) |nr| try testing.expect(trunk.registersVerify(@intCast(nr)));
+    for (1..17) |nr| try testing.expect(trunk.registersVerify3d(@intCast(nr)));
+
+    // Clamped at graph.max_batch_rows (16) even at 8 slots with MTP.
+    const batch_mtp_8: settings.Config = .{ .max_slots = 8, .mtp_depth = 5 };
+    try testing.expectEqual(@as(u32, 16), selfcheckVerifyRows(&batch_mtp_8));
 }

@@ -267,6 +267,133 @@ fn probeToken(grammar: *Grammar, snap: Grammar.Snapshot, bytes: []const u8) !boo
     return true;
 }
 
+fn containsTokenId(ids: []const u32, tok: u32) bool {
+    for (ids) |id| {
+        if (id == tok) return true;
+    }
+    return false;
+}
+
+/// Whether `tok` is legal in `grammar`'s current state, matching `buildMask`
+/// plus `eos_ids` allowed when `grammar.isComplete()` (and dead grammar
+/// permitting every in-vocab id). Leaves `grammar` unchanged.
+pub fn isTokenAllowed(
+    grammar: *Grammar,
+    token_bytes: *const TokenBytes,
+    eos_ids: []const u32,
+    tok: u32,
+) std.mem.Allocator.Error!bool {
+    if (tok >= token_bytes.bytes.len) return false;
+    if (grammar.isDead()) return true;
+    if (token_bytes.eos_id) |eos| {
+        if (tok == eos) return grammar.isComplete();
+    }
+    if (grammar.isComplete() and containsTokenId(eos_ids, tok)) return true;
+    const bytes = token_bytes.bytes[tok] orelse return false;
+    if (bytes.len == 0) return false;
+    if (grammar.stringBodyRoom()) |room| {
+        if (isStringPlain(bytes)) return bytes.len <= room;
+    }
+    const snap = try grammar.snapshot();
+    defer grammar.discardSnapshot(snap);
+    const ok = try probeToken(grammar, snap, bytes);
+    try grammar.restoreFrom(snap);
+    return ok;
+}
+
+/// Amortised variant of `isTokenAllowed` for callers probing multiple candidates
+/// against the same grammar state `snap` (`snap` was captured from `grammar`).
+/// Leaves `grammar` restored to `snap` on every return.
+pub fn isTokenAllowedWithSnap(
+    grammar: *Grammar,
+    snap: Grammar.Snapshot,
+    token_bytes: *const TokenBytes,
+    eos_ids: []const u32,
+    tok: u32,
+) std.mem.Allocator.Error!bool {
+    if (tok >= token_bytes.bytes.len) return false;
+    if (grammar.isDead()) return true;
+    if (token_bytes.eos_id) |eos| {
+        if (tok == eos) return grammar.isComplete();
+    }
+    if (grammar.isComplete() and containsTokenId(eos_ids, tok)) return true;
+    const bytes = token_bytes.bytes[tok] orelse return false;
+    if (bytes.len == 0) return false;
+    if (grammar.stringBodyRoom()) |room| {
+        if (isStringPlain(bytes)) return bytes.len <= room;
+    }
+    const ok = try probeToken(grammar, snap, bytes);
+    try grammar.restoreFrom(snap);
+    return ok;
+}
+
+/// Advance `grammar` by the decoded bytes of a committed token `tok`.
+/// Returns `false` and marks `grammar.dead = true` if any byte is rejected;
+/// tokens without plain bytes (specials) leave `grammar` unchanged and return `true`.
+pub fn advanceToken(
+    grammar: *Grammar,
+    token_bytes: *const TokenBytes,
+    tok: u32,
+) std.mem.Allocator.Error!bool {
+    if (grammar.isDead()) return true;
+    if (tok >= token_bytes.bytes.len) return true;
+    const bytes = token_bytes.bytes[tok] orelse return true;
+    for (bytes) |b| {
+        if (!try grammar.acceptByte(b)) {
+            grammar.dead = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Longest prefix of `drafts` (capped at `max_drafts`) whose tokens are all
+/// non-EOS, non-terminal-pad, and sequentially legal under `grammar`.
+/// Snapshots and restores `grammar` so the caller's state is unchanged.
+pub fn truncateDrafts(
+    grammar: *Grammar,
+    token_bytes: *const TokenBytes,
+    eos_ids: []const u32,
+    consecutive_pad: u32,
+    drafts: []const u32,
+    max_drafts: u32,
+) std.mem.Allocator.Error!u32 {
+    const cap: usize = @min(drafts.len, @as(usize, max_drafts));
+    if (cap == 0 or grammar.isDead()) return 0;
+
+    const snap = try grammar.snapshot();
+    defer grammar.discardSnapshot(snap);
+
+    var pad = consecutive_pad;
+    var legal: u32 = 0;
+    for (drafts[0..cap]) |tok| {
+        if (tok >= token_bytes.bytes.len) break;
+        if (containsTokenId(eos_ids, tok)) break;
+        if (token_bytes.eos_id) |eos| {
+            if (tok == eos) break;
+        }
+        if (tok == 0) {
+            pad += 1;
+            if (pad >= 3) break;
+        } else {
+            pad = 0;
+        }
+        const bytes = token_bytes.bytes[tok] orelse break;
+        if (bytes.len == 0) break;
+        var ok = true;
+        for (bytes) |b| {
+            if (!try grammar.acceptByteFast(b)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+        legal += 1;
+    }
+    try grammar.restoreFrom(snap);
+    return legal;
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -516,4 +643,118 @@ test "buildMask: a step walks only tokens that can start in the current state" {
     r = try buildMask(&g, &tb, mask);
     try testing.expect(r.probed <= tb.string_other.len);
     try testing.expect(r.allowed > tb.string_plain.len);
+}
+
+test "isTokenAllowed agrees with buildMask + extra eos_ids at every byte of a document and when dead" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"name":{"type":"string","maxLength":12},"age":{"type":"integer"},
+        \\ "color":{"enum":["red","blue"]}},"required":["name","age","color"],"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const a = arena.allocator();
+    const base_vocab = try syntheticVocab(a);
+    // Append an extra special EOS id (separate from tokenizer.eos_id) and an empty-byte token.
+    const vocab = try a.alloc(?[]const u8, base_vocab.len + 2);
+    @memcpy(vocab[0..base_vocab.len], base_vocab);
+    const extra_eos: u32 = @intCast(base_vocab.len);
+    const empty_tok: u32 = @intCast(base_vocab.len + 1);
+    vocab[extra_eos] = null;
+    vocab[empty_tok] = try a.dupe(u8, "");
+    const primary_eos: u32 = @intCast(base_vocab.len - 1);
+    var tb = try TokenBytes.init(arena, vocab, primary_eos);
+    defer tb.deinit();
+
+    const eos_ids = [_]u32{ primary_eos, extra_eos };
+    const mask = try testing.allocator.alloc(bool, vocab.len);
+    defer testing.allocator.free(mask);
+
+    const doc = "{\"name\":\"hi\",\"age\":42,\"color\":\"red\"}";
+    for (0..doc.len + 1) |pos| {
+        _ = try buildMask(&g, &tb, mask);
+        if (g.isComplete()) {
+            for (eos_ids) |eid| mask[eid] = true;
+        }
+        const snap = try g.snapshot();
+        defer g.discardSnapshot(snap);
+        for (mask, 0..) |want, id| {
+            const tok: u32 = @intCast(id);
+            try testing.expectEqual(want, try isTokenAllowed(&g, &tb, &eos_ids, tok));
+            try testing.expectEqual(want, try isTokenAllowedWithSnap(&g, snap, &tb, &eos_ids, tok));
+        }
+        // Out-of-vocab id is always rejected.
+        try testing.expect(!try isTokenAllowed(&g, &tb, &eos_ids, @intCast(vocab.len)));
+        if (pos < doc.len) try testing.expect(try g.acceptByte(doc[pos]));
+    }
+    try testing.expect(g.isComplete());
+    try testing.expect(try isTokenAllowed(&g, &tb, &eos_ids, primary_eos));
+    try testing.expect(try isTokenAllowed(&g, &tb, &eos_ids, extra_eos));
+    try testing.expect(!try isTokenAllowed(&g, &tb, &eos_ids, empty_tok));
+
+    // Dead grammar allows every in-vocab id and still rejects out-of-vocab padding rows.
+    g.dead = true;
+    try testing.expect(try isTokenAllowed(&g, &tb, &eos_ids, 0));
+    try testing.expect(try isTokenAllowed(&g, &tb, &eos_ids, extra_eos));
+    try testing.expect(!try isTokenAllowed(&g, &tb, &eos_ids, @intCast(vocab.len)));
+}
+
+test "truncateDrafts stops at first illegal token, EOS, cap, or 3rd pad and restores grammar" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"a":{"type":"boolean"}},"required":["a"],"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const a = arena.allocator();
+    // 0="{", 1="\"a\":", 2="true", 3="}", 4="bad", 5=EOS, 6=extra_EOS, 7=special_null
+    const vocab = try a.dupe(?[]const u8, &.{
+        try a.dupe(u8, "{"),
+        try a.dupe(u8, "\"a\":"),
+        try a.dupe(u8, "true"),
+        try a.dupe(u8, "}"),
+        try a.dupe(u8, "bad"),
+        null,
+        null,
+        null,
+    });
+    var tb = try TokenBytes.init(arena, vocab, 5);
+    defer tb.deinit();
+    const eos_ids = [_]u32{ 5, 6 };
+
+    var before: [8]bool = undefined;
+    var after: [8]bool = undefined;
+    _ = try buildMask(&g, &tb, &before);
+
+    // Legal prefix followed by illegal token: stops before token 4.
+    try testing.expectEqual(@as(u32, 2), try truncateDrafts(&g, &tb, &eos_ids, 0, &.{ 0, 1, 4, 2 }, 4));
+    _ = try buildMask(&g, &tb, &after);
+    try testing.expectEqualSlices(bool, &before, &after);
+
+    // Legal complete object followed by EOS: stops BEFORE EOS (never forwards EOS).
+    try testing.expectEqual(@as(u32, 4), try truncateDrafts(&g, &tb, &eos_ids, 0, &.{ 0, 1, 2, 3, 5 }, 8));
+    try testing.expectEqual(@as(u32, 4), try truncateDrafts(&g, &tb, &eos_ids, 0, &.{ 0, 1, 2, 3, 6 }, 8));
+
+    // Respects max_drafts cap.
+    try testing.expectEqual(@as(u32, 2), try truncateDrafts(&g, &tb, &eos_ids, 0, &.{ 0, 1, 2, 3 }, 2));
+
+    // Rejects first token immediately when illegal or special.
+    try testing.expectEqual(@as(u32, 0), try truncateDrafts(&g, &tb, &eos_ids, 0, &.{ 4, 0, 1 }, 4));
+    try testing.expectEqual(@as(u32, 0), try truncateDrafts(&g, &tb, &eos_ids, 0, &.{ 7, 0, 1 }, 4));
+
+    // Stops before a 3rd consecutive token-0 pad even if token 0 carries legal bytes.
+    try testing.expectEqual(@as(u32, 0), try truncateDrafts(&g, &tb, &eos_ids, 2, &.{ 0, 1 }, 4));
+
+    // Grammar still at initial state after all speculative probes.
+    _ = try buildMask(&g, &tb, &after);
+    try testing.expectEqualSlices(bool, &before, &after);
+    try testing.expect(!g.isComplete());
+
+    // Dead grammar yields 0 speculative drafts.
+    g.dead = true;
+    try testing.expectEqual(@as(u32, 0), try truncateDrafts(&g, &tb, &eos_ids, 0, &.{ 0, 1, 2 }, 4));
 }

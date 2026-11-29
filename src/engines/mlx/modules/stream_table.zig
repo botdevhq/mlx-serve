@@ -19,6 +19,24 @@ pub const Model = opaque {
 
 pub const SamplingParams = struct { temperature: f32 = 1.0, top_p: f32 = 1.0, top_k: u32 = 0, min_p: ?f32 = null, seed: u64 = 0 };
 
+pub const ConstrainedDecision = struct {
+    accepted: u32 = 0,
+    next: u32 = 0,
+};
+
+pub const ConstrainedPrepared = struct {
+    top_vals: mlx.mlx_array = .{ .ctx = null },
+    top_ids: mlx.mlx_array = .{ .ctx = null },
+};
+
+pub const ConstrainedHooks = struct {
+    ctx: *anyopaque,
+    filter_drafts: *const fn (ctx: *anyopaque, drafts: []const u32, out_len: *u32) bool,
+    prepare: *const fn (ctx: *anyopaque, logits: mlx.mlx_array, out: *ConstrainedPrepared) bool,
+    decide: *const fn (ctx: *anyopaque, logits: mlx.mlx_array, drafts: []const u32, prepared: *const ConstrainedPrepared, out: *ConstrainedDecision) bool,
+    deinit_prepared: *const fn (prepared: *ConstrainedPrepared) void,
+};
+
 const Err = ?[]const u8;
 
 pub const Table = struct {
@@ -41,6 +59,7 @@ pub const Table = struct {
     lane_name: *const fn (*const Model) []const u8,
     arm: *const fn (*Model, u32, ?SamplingParams) bool,
     round: *const fn (*Model, u32, std.mem.Allocator, u32, u32, *Model.DraftRound) Err,
+    round_constrained: *const fn (*Model, u32, std.mem.Allocator, u32, u32, ConstrainedHooks, *Model.DraftRound) Err,
     round_batch: *const fn (*Model, []const u32, []const std.mem.Allocator, []const u32, []const u32, []Model.DraftRound) Err,
     lane_receipt: *const fn (*Model, []u8) ?[]const u8,
 };
@@ -134,6 +153,12 @@ pub fn arm(m: *Model, slot_id: u32, sampling: ?SamplingParams) bool {
 pub fn round(m: *Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32) !Model.DraftRound {
     var out: Model.DraftRound = undefined;
     try err_name.check(api().round(m, slot_id, gpa, t1, accepted_cap, &out));
+    return out;
+}
+
+pub fn roundConstrained(m: *Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32, hooks: ConstrainedHooks) !Model.DraftRound {
+    var out: Model.DraftRound = undefined;
+    try err_name.check(api().round_constrained(m, slot_id, gpa, t1, accepted_cap, hooks, &out));
     return out;
 }
 

@@ -176,6 +176,9 @@ pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, to
     if (gen.mtp != null and tokens.len > 0) {
         plannerOutputClock(slot, gen);
     }
+    if (gen.takeConstraintSpan()) |span| {
+        slot.publishConstraintSpan(span.token_index, span.byte_offset);
+    }
     // The Generator has already committed the whole block internally. Publish
     // it incrementally so streaming, cancellation, EOS and usage all observe
     // the same per-token boundary. The generator-side cap guarantees max_tokens

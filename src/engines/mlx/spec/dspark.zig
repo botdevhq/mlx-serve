@@ -38,6 +38,8 @@ const seedKey = @import("../sampling/lazy.zig").seedKey;
 const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
 const CommittedArgmax = @import("verify.zig").CommittedArgmax;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
+const token_mask = @import("../../../sdk/grammar/token_mask.zig");
+const dspark_constrained = @import("dspark_constrained.zig");
 const intree = @import("../plugin/intree.zig");
 const abi = @import("../../../abi/plugin.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -47,18 +49,14 @@ const plugin_driver = @import("../plugin/driver.zig");
 /// request. Pure over its inputs so every arm is unit-testable.
 pub const DsparkArm = enum { off, greedy, stochastic };
 
-/// `clean` = nothing consumes logits beyond plain sampling: penalties,
-/// grammar and logprobs stay serial on BOTH arms (matching the greedy-only
-/// contract this generalizes). A clean greedy request (temp < 0.01 or
-/// top_k == 1) gets the raw argmax-equality accept; a clean SAMPLED
-/// request gets the stochastic arm (MTP one-hot Leviathan acceptance over
-/// filtered target probs).
+/// Penalties and logprobs stay serial on BOTH arms. A clean greedy request
+/// (`temp < 0.01` or `top_k == 1`) gets `.greedy`, including under a JSON
+/// grammar constraint (verified bit-exact per row on DeepSeek-V4.1 and
+/// GLM-5.3); a clean unconstrained sampled request gets `.stochastic`.
 pub fn dsparkArmFor(sampling: SamplingParams, logprobs_n: u32) DsparkArm {
-    const clean = !sampling.penalized() and
-        sampling.constraint == null and
-        logprobs_n == 0;
-    if (!clean) return .off;
+    if (sampling.penalized() or logprobs_n != 0) return .off;
     const greedy = sampling.temperature < 0.01 or sampling.top_k == 1;
+    if (sampling.constraint != null) return if (greedy) .greedy else .off;
     if (greedy) return .greedy;
     return .stochastic;
 }
@@ -98,6 +96,7 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         tokens[0] = tok_opt.?;
         return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
     }
+    if (self.sampling.constraint != null) return dspark_constrained.nextDsparkConstrained(self, allocator);
     if (specDecodeUnsupported(self.sampling, self.logprobs_n)) return error.SpecDecodeUnsupported;
     // A skipped round is a tick of the serial pipeline; the first drafted round after it drains the pipeline.
     if (self.dspark_pol) |*pol| {
@@ -542,6 +541,7 @@ pub fn moduleRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         if (try self.dsparkCopyStep(allocator, mdl)) |res| return res;
         return self.dsparkPolicyStep(allocator, mdl);
     }
+    if (self.sampling.constraint != null) return error.SpecDecodeUnsupported;
     return self.dsparkStep(allocator, dsv4_mod, intree.dsv4(self.xfm).?);
 }
 
@@ -570,14 +570,20 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     @memcpy(ids[1..], found.?.draft[0..n]);
     var copy: dsv41_mod.DsparkDraft = .{ .ids = ids, .len = n, .logits = &.{}, .confidence = &.{} };
     defer copy.deinit(allocator);
-    const st = &mdl.dec_state.?;
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
-    const round = if (self.dspark_stochastic)
+    if (self.sampling.constraint) |c| {
+        copy.len = try token_mask.truncateDrafts(c.grammar, c.token_bytes, self.eos_token_ids, self.consecutive_pad, copy.ids[1 .. 1 + copy.len], cap);
+        if (copy.len <= min_copy) return null;
+    }
+    const st = &mdl.dec_state.?;
+    const round = if (self.sampling.constraint != null)
+        try dspark_constrained.dsparkConstrainedVerify(self, allocator, dsv41_mod, mdl, t1, &copy, cap)
+    else if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &copy)
     else
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap);
     if (watch) |*w| {
-        const rows = n + 1;
+        const rows = copy.len + 1;
         if (rows >= 6 and rows <= 8) {
             const bucket = &self.dspark_time.copy[rows - 6];
             bucket.rounds += 1;
@@ -585,8 +591,8 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
             bucket.ns += w.read();
         }
     }
-    self.noteCopy(n, round.accepted);
-    if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
+    self.noteCopy(copy.len, round.accepted);
+    if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(copy.len), round.accepted);
     return self.commitDsparkRound(allocator, round, st.n);
 }
 
@@ -745,6 +751,10 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     d.len = @min(d.len, soloDraftLimit(self, mdl));
     // Without a measured ladder the built-in prior/512 ladders know nothing of the op-chain cliff past fused rows.
     if (!smooth and measuredCosts() == null) d.len = @min(d.len, dsv41_mod.fusedVerifyRows() - 1);
+    const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
+    if (self.sampling.constraint) |c| {
+        d.len = try token_mask.truncateDrafts(c.grammar, c.token_bytes, self.eos_token_ids, self.consecutive_pad, d.ids[1 .. 1 + d.len], cap);
+    }
     const verified_rows: u32 = @intCast(d.len + 1);
     // The block the next round drafts if this one keeps every draft it verifies.
     const next_block: usize = if (dynamic_b) blk: {
@@ -754,13 +764,14 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
         (if (pol.grow_gate.peekNext(@intCast(d.len))) g else 0)
     else
         (if (d.len == block) g else 0)) else 0;
-    const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     // `--dspark-queue P`: the next draft goes on the GPU behind this verify when every draft is kept with
     // calibrated probability >= P (a one-row round always) and the budget leaves a next round.
-    const queue = !self.dspark_stochastic and queueWorth(d.confidence[0..d.len], &pol.calib, DsparkTiming.queueMin()) and
+    const queue = self.sampling.constraint == null and !self.dspark_stochastic and queueWorth(d.confidence[0..d.len], &pol.calib, DsparkTiming.queueMin()) and
         self.completion_tokens + d.len + 2 < self.max_tokens;
     const verify_watch = io_util.Stopwatch.init(self.timer.io);
-    const round = if (self.dspark_stochastic)
+    const round = if (self.sampling.constraint != null)
+        try dspark_constrained.dsparkConstrainedVerify(self, allocator, dsv41_mod, mdl, t1, &d, cap)
+    else if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &d)
     else if (queue)
         try dsv41_mod.dsparkRoundQueued(mdl, allocator, st, t1, &d, cap, next_block)
@@ -802,7 +813,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     }
     // `--dspark-overlap`: the next round's draft starts on the GPU now, while the scheduler streams and checks stops.
     // Only when the next round will draft and the budget leaves one; a stop, a grammar or a slot switch drops it.
-    if (!queue and DsparkTiming.overlap() and pol.drafting.owed == 0 and self.completion_tokens + round.tokens.len + 1 < self.max_tokens) {
+    if (self.sampling.constraint == null and !queue and DsparkTiming.overlap() and pol.drafting.owed == 0 and self.completion_tokens + round.tokens.len + 1 < self.max_tokens) {
         const pf_block: usize = if (dynamic_b)
             (if (self.dspark_next_block != trained_base) self.dspark_next_block else 0)
         else if (grow != null and self.dspark_grow_next)
@@ -1741,13 +1752,17 @@ test "dsparkArmFor: greedy and stochastic arms gate on clean sampling" {
     // shape: pi and friends omit temperature, generation_config fills 0.6).
     try testing.expectEqual(Generator.DsparkArm.stochastic, Generator.dsparkArmFor(.{ .temperature = 0.6, .top_p = 0.95 }, 0));
     try testing.expectEqual(Generator.DsparkArm.stochastic, Generator.dsparkArmFor(.{ .temperature = 1.0, .top_k = 40 }, 0));
-    // Penalties / grammar / logprobs stay serial on BOTH arms — the
-    // pre-stochastic contract, unchanged.
+    // Penalties and logprobs stay serial on BOTH arms; grammar stays serial when sampled or penalized,
+    // and arms greedy constrained spec when clean greedy (`temp < 0.01` or `top_k == 1`).
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.0, .repeat_penalty = 1.1 }, 0));
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .presence_penalty = 0.5 }, 0));
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6 }, 5));
     var c: Constraint = undefined;
+    try testing.expectEqual(Generator.DsparkArm.greedy, Generator.dsparkArmFor(.{ .temperature = 0.0, .constraint = &c }, 0));
+    try testing.expectEqual(Generator.DsparkArm.greedy, Generator.dsparkArmFor(.{ .temperature = 0.6, .top_k = 1, .constraint = &c }, 0));
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .constraint = &c }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.0, .repeat_penalty = 1.1, .constraint = &c }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.0, .constraint = &c }, 1));
 }
 
 test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit invariant (DSV4_MINI)" {

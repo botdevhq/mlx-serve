@@ -67,6 +67,9 @@ pub const ArmRequest = spec.ArmRequest;
 pub const DraftArm = spec.DraftArm;
 pub const DraftRound = spec.DraftRound;
 pub const DraftStats = spec.DraftStats;
+pub const ConstrainedDecision = spec.ConstrainedDecision;
+pub const ConstrainedPrepared = spec.ConstrainedPrepared;
+pub const ConstrainedHooks = spec.ConstrainedHooks;
 
 const memory_bill = @import("memory_bill.zig");
 pub const MemoryBill = memory_bill.MemoryBill;

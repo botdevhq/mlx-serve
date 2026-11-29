@@ -195,6 +195,7 @@ test {
     _ = @import("spec/stats_log.zig");
     _ = @import("spec/mtp_head_ref.zig");
     _ = @import("grammar/constraint.zig");
+    _ = @import("grammar/greedy.zig");
     _ = @import("sampling/logprobs.zig");
     _ = @import("../../sdk/request/forced.zig");
     _ = @import("sampling/params.zig");

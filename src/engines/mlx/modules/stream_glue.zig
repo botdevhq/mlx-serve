@@ -482,6 +482,9 @@ pub fn laneName(m: *const Model) []const u8 {
 }
 
 pub const SamplingParams = sdk.SamplingParams;
+pub const ConstrainedDecision = sdk.ConstrainedDecision;
+pub const ConstrainedPrepared = sdk.ConstrainedPrepared;
+pub const ConstrainedHooks = sdk.ConstrainedHooks;
 
 /// Arms the draft lane for a request with nothing that shapes its logits (null: serial). The plugin samples a sampled
 /// request itself, from `sampling`, which every `round` of the request receives.
@@ -525,6 +528,20 @@ pub fn round(m: *Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_
             if (comptime @hasDecl(A, "roundSlot"))
                 return A.roundSlot(b.module, entry.slot_id, gpa, t1, accepted_cap, entry.sampling);
             return A.draft_lane.round(b.module, gpa, t1, accepted_cap, entry.sampling);
+        },
+    };
+}
+
+/// One grammar-constrained greedy draft round from `t1`.
+pub fn roundConstrained(m: *Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32, hooks: ConstrainedHooks) !sdk.DraftRound {
+    const entry = findSlot(m, slot_id) orelse return error.InvalidSlotId;
+    try handover(m, entry);
+    return switch (m.arch) {
+        inline else => |b, k| {
+            const A = Side(k).arch;
+            if (comptime @hasDecl(A, "roundSlotConstrained"))
+                return A.roundSlotConstrained(b.module, entry.slot_id, gpa, t1, accepted_cap, entry.sampling, hooks);
+            return error.ConstrainedSpecUnsupported;
         },
     };
 }

@@ -12,6 +12,9 @@ else
 pub const built = impl.built;
 pub const Model = impl.Model;
 pub const SamplingParams = impl.SamplingParams;
+pub const ConstrainedDecision = impl.ConstrainedDecision;
+pub const ConstrainedPrepared = impl.ConstrainedPrepared;
+pub const ConstrainedHooks = impl.ConstrainedHooks;
 pub const setForeignBytes = impl.setForeignBytes;
 pub const loadBytes = impl.loadBytes;
 pub const contextLength = impl.contextLength;
@@ -31,5 +34,6 @@ pub const blockSize = impl.blockSize;
 pub const laneName = impl.laneName;
 pub const arm = impl.arm;
 pub const round = impl.round;
+pub const roundConstrained = impl.roundConstrained;
 pub const roundBatch = impl.roundBatch;
 pub const laneReceipt = impl.laneReceipt;

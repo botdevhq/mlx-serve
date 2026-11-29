@@ -2,6 +2,7 @@
 //! module-owned state.
 
 const std = @import("std");
+const mlx = @import("mlx_host").mlx;
 const check = @import("check.zig");
 
 pub const Spec = union(enum) {
@@ -63,6 +64,29 @@ pub const DraftStats = struct {
     drafted: u64 = 0,
     accepted: u64 = 0,
     generated: u64 = 0,
+};
+
+/// Result of host-side grammar-constrained verification over a draft round's verify logits.
+pub const ConstrainedDecision = struct {
+    accepted: u32 = 0,
+    next: u32 = 0,
+};
+
+/// Lazy GPU shortlist arrays attached to a constrained verify round's single `evalAll`.
+pub const ConstrainedPrepared = struct {
+    top_vals: mlx.mlx_array = .{ .ctx = null },
+    top_ids: mlx.mlx_array = .{ .ctx = null },
+};
+
+/// Host callbacks for bit-exact grammar-constrained greedy speculative rounds.
+/// Callbacks return `false` on error (storing the error inside `ctx`) so no Zig error set
+/// crosses a `-Dunits` compile-unit boundary.
+pub const ConstrainedHooks = struct {
+    ctx: *anyopaque,
+    filter_drafts: *const fn (ctx: *anyopaque, drafts: []const u32, out_len: *u32) bool,
+    prepare: *const fn (ctx: *anyopaque, logits: mlx.mlx_array, out: *ConstrainedPrepared) bool,
+    decide: *const fn (ctx: *anyopaque, logits: mlx.mlx_array, drafts: []const u32, prepared: *const ConstrainedPrepared, out: *ConstrainedDecision) bool,
+    deinit_prepared: *const fn (prepared: *ConstrainedPrepared) void,
 };
 
 /// The arch drives its own rounds over its module-owned state; the host dispatches, stops and emits. Every round

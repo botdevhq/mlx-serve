@@ -11,6 +11,7 @@ const io_util = @import("../../../sdk/util/io_util.zig");
 const Transformer = transformer_mod.Transformer;
 const ForwardCtx = transformer_mod.ForwardCtx;
 const Constraint = @import("../grammar/constraint.zig").Constraint;
+const greedy_grammar = @import("../grammar/greedy.zig");
 const Generator = @import("generator.zig").Generator;
 const applyGrammarMask = @import("../sampling/sampler.zig").applyGrammarMask;
 const computeLogprobs = @import("../sampling/logprobs.zig").computeLogprobs;
@@ -475,53 +476,62 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
     }
     const s = self.xfm.s;
 
-    var allowed = (try token_mask.buildMask(constraint.grammar, constraint.token_bytes, constraint.mask_buf)).allowed;
-    // The tokenizer's EOS is not necessarily the model's only stop id.
-    if (constraint.grammar.isComplete()) {
-        for (self.eos_token_ids) |eos_id| {
-            if (eos_id < constraint.mask_buf.len and !constraint.mask_buf[eos_id]) {
-                constraint.mask_buf[eos_id] = true;
-                allowed += 1;
-            }
-        }
-    }
-    if (allowed == 0) {
-        log.warn("[grammar] no token satisfies the schema at this position — disabling further mask enforcement\n", .{});
-        constraint.grammar.dead = true;
-        @memset(constraint.mask_buf, true);
-    }
-
     const step_logits = self.pending_logits;
     self.has_pending_logits = false;
     defer _ = mlx.mlx_array_free(step_logits);
 
-    var masked_logits = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(masked_logits);
-    try applyGrammarMask(allocator, &masked_logits, step_logits, constraint.mask_buf, s);
-
-    // The next forward is built on the still-lazy sample so the CPU graph
-    // build overlaps this step's GPU work; the token is realized after
-    // dispatch and only then advances the grammar (the mask for the next
-    // logits is built on the next call, off the realized state).
-    const lazy = self.sampleLazy(masked_logits);
-    defer _ = mlx.mlx_array_free(lazy);
     var next_logits: ?mlx.mlx_array = null;
-    if (self.step + 1 < self.max_tokens) {
-        if (lazyForward(self.xfm, &self.ctx, lazy)) |nl| {
-            const arr = [_]mlx.mlx_array{ lazy, nl };
-            const vec = mlx.mlx_vector_array_new_data(&arr, 2);
-            _ = mlx.mlx_async_eval(vec);
-            _ = mlx.mlx_vector_array_free(vec);
-            next_logits = nl;
-        } else |_| {}
-    }
     errdefer if (next_logits) |nl| {
         _ = mlx.mlx_array_free(nl);
     };
-    try mlx.check(mlx.mlx_array_eval(lazy));
-    var val: i32 = 0;
-    try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
-    const token: u32 = @intCast(val);
+    const fast_greedy = self.logprobs_n == 0 and
+        !self.sampling.penalized() and
+        (self.sampling.temperature < 0.01 or self.sampling.top_k == 1) and
+        !constraint.grammar.isDead();
+    const token: u32 = if (fast_greedy) blk: {
+        self.sampling.draw +%= 1;
+        break :blk try greedy_grammar.pickConstrainedSingle(allocator, step_logits, constraint, self.eos_token_ids, self.sampling.suppress_mask, s);
+    } else blk: {
+        var allowed = (try token_mask.buildMask(constraint.grammar, constraint.token_bytes, constraint.mask_buf)).allowed;
+        // The tokenizer's EOS is not necessarily the model's only stop id.
+        if (constraint.grammar.isComplete()) {
+            for (self.eos_token_ids) |eos_id| {
+                if (eos_id < constraint.mask_buf.len and !constraint.mask_buf[eos_id]) {
+                    constraint.mask_buf[eos_id] = true;
+                    allowed += 1;
+                }
+            }
+        }
+        if (allowed == 0) {
+            log.warn("[grammar] no token satisfies the schema at this position — disabling further mask enforcement\n", .{});
+            constraint.grammar.dead = true;
+            @memset(constraint.mask_buf, true);
+        }
+
+        var masked_logits = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(masked_logits);
+        try applyGrammarMask(allocator, &masked_logits, step_logits, constraint.mask_buf, s);
+
+        // The next forward is built on the still-lazy sample so the CPU graph
+        // build overlaps this step's GPU work; the token is realized after
+        // dispatch and only then advances the grammar (the mask for the next
+        // logits is built on the next call, off the realized state).
+        const lazy = self.sampleLazy(masked_logits);
+        defer _ = mlx.mlx_array_free(lazy);
+        if (self.step + 1 < self.max_tokens) {
+            if (lazyForward(self.xfm, &self.ctx, lazy)) |nl| {
+                const arr = [_]mlx.mlx_array{ lazy, nl };
+                const vec = mlx.mlx_vector_array_new_data(&arr, 2);
+                _ = mlx.mlx_async_eval(vec);
+                _ = mlx.mlx_vector_array_free(vec);
+                next_logits = nl;
+            } else |_| {}
+        }
+        try mlx.check(mlx.mlx_array_eval(lazy));
+        var val: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
+        break :blk @intCast(val);
+    };
     self.next_token_id = token;
 
     // Stop on EOS — do not advance grammar or include in output. A

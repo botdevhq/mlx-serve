@@ -128,13 +128,17 @@ pub fn initWithOptions(
         const native = plugin_driver.nativeDrafter(xfm) != null;
         const ds_block = if (intree.dsv4(xfm)) |d| d.ds_block else if (intree.dsv41(xfm)) |d| d.ds_block else if (native) xfm.config.plugin.?.parsed.spec.native_block else mlx_stream.blockSize(xfm.mlx_stream_ext.?);
         const dspark_env_off = !dsparkEnabled();
+        const raw_arm = dsparkArmFor(sampling, options.logprobs_n);
+        const supports_constrained = intree.dsv41(xfm) != null or xfm.mlx_stream_ext != null;
         // A plugin whose drafter cannot hand the verify back accepts greedily: a sampled request runs serial.
         const arm = if (!options.mtp_enabled or xfm.config.mtp_override == false)
             DsparkArm.off
-        else if (native and !plugin_driver.nativeSplit(xfm) and dsparkArmFor(sampling, options.logprobs_n) == .stochastic)
+        else if (sampling.constraint != null and !supports_constrained)
+            DsparkArm.off
+        else if (native and !plugin_driver.nativeSplit(xfm) and raw_arm == .stochastic)
             DsparkArm.off
         else
-            dsparkArmFor(sampling, options.logprobs_n);
+            raw_arm;
         const lane_sampling: ?mlx_stream.SamplingParams = if (dspark_env_off or arm == .off) null else .{
             .temperature = sampling.temperature,
             .top_p = sampling.top_p,
@@ -149,6 +153,8 @@ pub fn initWithOptions(
             dspark_stochastic = arm == .stochastic;
             if (dspark_stochastic) {
                 log.info("  spec=dspark (stochastic; {s} native draft stages, block={d})\n", .{ xfm.config.model_type, ds_block });
+            } else if (sampling.constraint != null) {
+                log.info("  spec=dspark (constrained greedy; {s} native draft stages, block={d})\n", .{ xfm.config.model_type, ds_block });
             } else {
                 log.info("  spec=dspark ({s} native draft stages, block={d})\n", .{ xfm.config.model_type, ds_block });
             }
@@ -951,12 +957,16 @@ pub fn initWithOptions(
         }
     }.f;
 
+    if (dspark_active) if (intree.dsv41(xfm)) |m41| {
+        m41.ds_want_conf = true;
+    };
+
     // Constrained generation skips the lazy first-sample fast path: we cannot
-    // sample the first token until we have applied the grammar mask, and we
-    // cannot pipeline because grammar advancement depends on the realized id.
+    // sample the first token until we have applied the grammar mask (or
+    // reasoning protocol phase), so `pending_logits` stays armed. Eligible
+    // greedy DSpark / mlx-stream requests still keep `dspark_enabled` so
+    // speculative decoding kicks in once `.json_body` starts.
     if (sampling.constraint != null) {
-        // Grammar-constrained requests never speculate; release the MTP
-        // history cache / DFlash context if dispatch enabled them anyway.
         if (mtp_cache) |*mc| {
             mc.deinit();
             mtp_cache = null;
@@ -986,6 +996,9 @@ pub fn initWithOptions(
             .has_last_hidden = has_captured_hidden,
             .prompt_ids_owned = prompt_owned,
             .prompt_ids_alloc = allocator,
+            .dspark_enabled = dspark_active,
+            .dspark_stochastic = false,
+            .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else null,
         };
         gen.pending_logits = logits;
         gen.has_pending_logits = true;
@@ -993,9 +1006,6 @@ pub fn initWithOptions(
         return gen;
     }
 
-    if (dspark_active) if (intree.dsv41(xfm)) |m41| {
-        m41.ds_want_conf = true;
-    };
     // Drafter / PLD-v2 / MTP path: sample synchronously and DO NOT
     // pre-forward the sampled token. The first nextDrafter / nextPld /
     // nextMtp call needs the cache at exactly prompt_len (last prompt

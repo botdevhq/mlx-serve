@@ -253,6 +253,11 @@ pub fn roundSlot(m: *Module, slot_id: u32, a: std.mem.Allocator, t1: u32, accept
     return m.roundSlot(slot_id, a, t1, accepted_cap, sampling);
 }
 
+pub fn roundSlotConstrained(m: *Module, slot_id: u32, a: std.mem.Allocator, t1: u32, accepted_cap: u32, sampling: sdk.SamplingParams, hooks: sdk.ConstrainedHooks) !sdk.DraftRound {
+    if (comptime !host_caps.glm) unreachable;
+    return m.roundSlotConstrained(slot_id, a, t1, accepted_cap, sampling, hooks);
+}
+
 pub fn roundBatchSlots(
     m: *Module,
     slot_ids: []const u32,

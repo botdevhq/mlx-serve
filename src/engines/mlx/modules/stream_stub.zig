@@ -69,10 +69,22 @@ pub fn laneName(_: *const Model) []const u8 {
     return "serial";
 }
 pub const SamplingParams = struct { temperature: f32 = 1.0, top_p: f32 = 1.0, top_k: u32 = 0, min_p: ?f32 = null, seed: u64 = 0 };
+pub const ConstrainedDecision = struct { accepted: u32 = 0, next: u32 = 0 };
+pub const ConstrainedPrepared = struct { top_vals: mlx.mlx_array = .{ .ctx = null }, top_ids: mlx.mlx_array = .{ .ctx = null } };
+pub const ConstrainedHooks = struct {
+    ctx: *anyopaque,
+    filter_drafts: *const fn (ctx: *anyopaque, drafts: []const u32, out_len: *u32) bool,
+    prepare: *const fn (ctx: *anyopaque, logits: mlx.mlx_array, out: *ConstrainedPrepared) bool,
+    decide: *const fn (ctx: *anyopaque, logits: mlx.mlx_array, drafts: []const u32, prepared: *const ConstrainedPrepared, out: *ConstrainedDecision) bool,
+    deinit_prepared: *const fn (prepared: *ConstrainedPrepared) void,
+};
 pub fn arm(_: *Model, _: u32, _: ?SamplingParams) bool {
     return false;
 }
 pub fn round(_: *Model, _: u32, _: std.mem.Allocator, _: u32, _: u32) !Model.DraftRound {
+    return error.MlxStreamNotBuilt;
+}
+pub fn roundConstrained(_: *Model, _: u32, _: std.mem.Allocator, _: u32, _: u32, _: ConstrainedHooks) !Model.DraftRound {
     return error.MlxStreamNotBuilt;
 }
 pub fn roundBatch(_: *Model, _: []const u32, _: []const std.mem.Allocator, _: []const u32, _: []const u32, _: []Model.DraftRound) !void {

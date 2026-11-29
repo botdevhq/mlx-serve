@@ -140,6 +140,7 @@ pub const SlotState = struct {
     active: bool = false,
     allocated: bool = false,
     decoding: bool = false,
+    draft_armed: bool = false,
     last_used: u64 = 0,
     decode_positions: u64 = 0,
 

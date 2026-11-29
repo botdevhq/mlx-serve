@@ -28,6 +28,7 @@ const table: host.Table = .{
     .lane_name = laneName,
     .arm = arm,
     .round = round,
+    .round_constrained = roundConstrained,
     .round_batch = roundBatch,
     .lane_receipt = laneReceipt,
 };
@@ -116,6 +117,50 @@ fn arm(m: *host.Model, slot_id: u32, sampling: ?host.SamplingParams) bool {
 
 fn round(m: *host.Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32, out: *host.Model.DraftRound) ?[]const u8 {
     const r = glue.round(of(m), slot_id, gpa, t1, accepted_cap) catch |e| return @errorName(e);
+    out.* = .{ .tokens = r.tokens, .accepted = r.accepted, .next_token = r.next_token };
+    return null;
+}
+
+fn roundConstrained(m: *host.Model, slot_id: u32, gpa: std.mem.Allocator, t1: u32, accepted_cap: u32, hooks: host.ConstrainedHooks, out: *host.Model.DraftRound) ?[]const u8 {
+    const Bridge = struct {
+        inner: host.ConstrainedHooks,
+
+        fn filterDrafts(raw: *anyopaque, drafts: []const u32, out_len: *u32) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.inner.filter_drafts(self.inner.ctx, drafts, out_len);
+        }
+
+        fn prepare(raw: *anyopaque, logits: mlx.mlx_array, p: *glue.ConstrainedPrepared) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var hp: host.ConstrainedPrepared = .{};
+            const ok = self.inner.prepare(self.inner.ctx, logits, &hp);
+            p.* = .{ .top_vals = hp.top_vals, .top_ids = hp.top_ids };
+            return ok;
+        }
+
+        fn decide(raw: *anyopaque, logits: mlx.mlx_array, drafts: []const u32, p: *const glue.ConstrainedPrepared, d: *glue.ConstrainedDecision) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const hp: host.ConstrainedPrepared = .{ .top_vals = p.top_vals, .top_ids = p.top_ids };
+            var hd: host.ConstrainedDecision = .{};
+            const ok = self.inner.decide(self.inner.ctx, logits, drafts, &hp, &hd);
+            d.* = .{ .accepted = hd.accepted, .next = hd.next };
+            return ok;
+        }
+
+        fn deinitPrepared(p: *glue.ConstrainedPrepared) void {
+            if (p.top_vals.ctx != null) _ = mlx.mlx_array_free(p.top_vals);
+            if (p.top_ids.ctx != null) _ = mlx.mlx_array_free(p.top_ids);
+            p.* = .{};
+        }
+    };
+    var bridge: Bridge = .{ .inner = hooks };
+    const r = glue.roundConstrained(of(m), slot_id, gpa, t1, accepted_cap, .{
+        .ctx = &bridge,
+        .filter_drafts = Bridge.filterDrafts,
+        .prepare = Bridge.prepare,
+        .decide = Bridge.decide,
+        .deinit_prepared = Bridge.deinitPrepared,
+    }) catch |e| return @errorName(e);
     out.* = .{ .tokens = r.tokens, .accepted = r.accepted, .next_token = r.next_token };
     return null;
 }

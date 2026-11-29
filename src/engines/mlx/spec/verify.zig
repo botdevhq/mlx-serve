@@ -72,6 +72,24 @@ pub fn specDecodeUnsupported(sampling: SamplingParams, logprobs_n: u32) bool {
     return sampling.constraint != null or logprobs_n != 0;
 }
 
+/// Request-level gate for bit-exact greedy speculative decoding under a JSON grammar
+/// constraint (armed at init so pre-payload reasoning/choice/header phases seamlessly
+/// hand off to speculative decoding the moment `.json_body` starts).
+pub fn constrainedGreedySpecEligible(sampling: SamplingParams, logprobs_n: u32) bool {
+    if (sampling.constraint == null) return false;
+    if (sampling.penalized() or logprobs_n != 0) return false;
+    return sampling.temperature < 0.01 or sampling.top_k == 1;
+}
+
+/// Per-tick gate for bit-exact greedy constrained speculative decoding: request is
+/// eligible, protocol (if present) has reached `.json_body`, and grammar is still live.
+pub fn constrainedGreedySpecActive(sampling: SamplingParams, logprobs_n: u32) bool {
+    if (!constrainedGreedySpecEligible(sampling, logprobs_n)) return false;
+    const c = sampling.constraint.?;
+    if (c.proto != null and c.pstate.phase != .json_body) return false;
+    return !c.grammar.isDead();
+}
+
 /// Number of accepted draft tokens that may accompany the always-committed
 /// anchor token without crossing the request's output-token ceiling.
 pub fn capAcceptedForTokenBudget(accepted: u32, completion: u32, max_tokens: u32) u32 {
@@ -169,4 +187,57 @@ test "a block decoder's entry token stops the round before it drafts" {
     try testing.expect(!tokenStops(0, &eos, &pad));
     try testing.expect(!tokenStops(9, &eos, &pad));
     try testing.expectEqual(@as(u32, 0), pad);
+}
+
+test "constrainedGreedySpecEligible and constrainedGreedySpecActive enforce greedy, clean, phase, and live-grammar gates" {
+    const json_grammar = @import("../../../sdk/grammar/json_grammar.zig");
+    const json_schema = @import("../../../sdk/grammar/json_schema.zig");
+    const rp_mod = @import("../../../sdk/grammar/protocol.zig");
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"type\":\"boolean\"}", .{});
+    defer parsed.deinit();
+    var schema = try json_schema.parse(testing.allocator, parsed.value);
+    defer schema.deinit();
+    var g = try json_grammar.Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    var dummy_proto: rp_mod.Protocol = undefined;
+    var c: Constraint = .{
+        .grammar = &g,
+        .token_bytes = undefined,
+        .mask_buf = &.{},
+        .proto = null,
+        .pstate = .{},
+    };
+
+    // Unconstrained is not constrained-spec eligible.
+    try testing.expect(!constrainedGreedySpecEligible(.{ .temperature = 0.0 }, 0));
+
+    // Greedy clean (temp < 0.01 or top_k == 1) with no protocol -> eligible & active.
+    try testing.expect(constrainedGreedySpecEligible(.{ .temperature = 0.0, .constraint = &c }, 0));
+    try testing.expect(constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
+    try testing.expect(constrainedGreedySpecEligible(.{ .temperature = 0.7, .top_k = 1, .constraint = &c }, 0));
+    try testing.expect(constrainedGreedySpecActive(.{ .temperature = 0.7, .top_k = 1, .constraint = &c }, 0));
+
+    // Non-greedy, penalized, or logprobs -> rejected.
+    try testing.expect(!constrainedGreedySpecEligible(.{ .temperature = 0.6, .constraint = &c }, 0));
+    try testing.expect(!constrainedGreedySpecEligible(.{ .temperature = 0.0, .repeat_penalty = 1.1, .constraint = &c }, 0));
+    try testing.expect(!constrainedGreedySpecEligible(.{ .temperature = 0.0, .presence_penalty = 0.5, .constraint = &c }, 0));
+    try testing.expect(!constrainedGreedySpecEligible(.{ .temperature = 0.0, .constraint = &c }, 1));
+
+    // Protocol phases: only `.json_body` is active; `.reasoning`/`.choice`/`.header` stay serial.
+    c.proto = &dummy_proto;
+    c.pstate.phase = .reasoning;
+    try testing.expect(constrainedGreedySpecEligible(.{ .temperature = 0.0, .constraint = &c }, 0));
+    try testing.expect(!constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
+    c.pstate.phase = .choice;
+    try testing.expect(!constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
+    c.pstate.phase = .header;
+    try testing.expect(!constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
+    c.pstate.phase = .json_body;
+    try testing.expect(constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
+
+    // Dead grammar disables spec decoding cleanly.
+    g.dead = true;
+    try testing.expect(!constrainedGreedySpecActive(.{ .temperature = 0.0, .constraint = &c }, 0));
 }
