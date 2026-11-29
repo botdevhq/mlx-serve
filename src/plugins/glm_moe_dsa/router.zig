@@ -39,7 +39,7 @@ pub const Kernels = struct {
     /// model's normalized top-k); the chain otherwise.
     pub fn takesRows(rk: *const Kernels, g: *G, w: T, bias: T, x: T) bool {
         const xs = g.shapeOf(x);
-        if (!rk.norm or xs.n != 2 or xs.dim(0) < 1 or xs.dim(0) > 8 or xs.dim(1) != rk.hidden) return false;
+        if (!rk.norm or xs.n != 2 or xs.dim(0) < 1 or xs.dim(0) > 16 or xs.dim(1) != rk.hidden) return false;
         return g.dtypeOf(x) == .bfloat16 and
             g.dtypeOf(w) == .bfloat16 and g.shapeOf(w).numel() == @as(usize, rk.hidden) * rk.experts and
             (g.dtypeOf(bias) == .float32 or g.dtypeOf(bias) == .bfloat16) and g.shapeOf(bias).numel() == rk.experts;

@@ -1,9 +1,9 @@
 // 3D batched multi-head 4-bit affine projection (group 64) for K = 1..8 rows across B heads (`grid.y = B`).
 // Loads each row's input `x` ONCE per 512/256-block and shares it across all `NR` output weight rows (4x less
 // `glm_dec_load` ALU and L1 traffic, zero register spill). 100% bit-exact to MLX 1-row `quantizedMatmul`.
-// NR = 4 for K <= 4, NR = 2 for K = 5..8, TG = 64 (2 simdgroups/TG).
+// NR = 4 for K <= 4, NR = 2 for K = 5..8, NR = 1 for K = 9..16, TG = 64 (2 simdgroups/TG).
 // params[0..4]: H (multiple of 64), N (multiple of 8), B (heads), in_rm (0: [1,B,K,H], 1: [K,B,H]), out_rm (0: [1,B,K,N], 1: [K,B,N]).
-constexpr uint NR = (K <= 4) ? 4u : 2u;
+constexpr uint NR = (K <= 4) ? 4u : ((K <= 8) ? 2u : 1u);
 const uint lane = thread_index_in_simdgroup;
 const uint row0 = (thread_position_in_grid.x / 32u) * NR;
 const uint head = threadgroup_position_in_grid.y;

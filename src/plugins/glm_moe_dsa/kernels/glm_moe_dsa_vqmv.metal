@@ -3,7 +3,7 @@
 // optional fused residual add `out = res + y` (`params[2] != 0`, bit-exact T add). 0 bit diffs vs MLX `qmv_fast`.
 // params[0..2]: H (mult of 512), N (mult of 8), has_res (0 or 1).
 // Launch: grid (256 * ((N + 15) / 16), 1, 1), threadgroup (256, 1, 1). Output `out` [K, N] (T).
-constexpr int NB = (K <= 4) ? 2 : 1;
+constexpr int NB = (K <= 6) ? 2 : 1;
 const uint lane = thread_index_in_simdgroup;
 const uint sgi = simdgroup_index_in_threadgroup;
 const uint row0 = (thread_position_in_grid.x / 32u) * 2u;
@@ -13,7 +13,7 @@ const int has_res = params[2];
 const bool active = (row0 < uint(N));
 const ulong in_w = ulong(H) / 2, in_g = ulong(H) / 64;
 const ulong safe_row = active ? ulong(row0) : 0ul;
-threadgroup float4 tg_xv[NB * K * 128];
+threadgroup vec<T, 4> tg_xv[NB * K * 128];
 threadgroup float tg_xs[NB * K * 32];
 float r[K][2];
 glm_dec_qmv2_tg_h<T, K>(

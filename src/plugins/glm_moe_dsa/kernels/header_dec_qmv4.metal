@@ -341,17 +341,30 @@ inline void glm_dec_load_tg_row(const device T* row_ptr, uint lane, threadgroup 
   dst_xs[lane] = sum;
 }
 
-// Runtime-H 1-barrier double-buffered TG-shared NR=2 4-bit affine GEMV (`TG = 256` = 8 SGs):
-// - Pre-issues DRAM weight loads (`w0/w1/sc/bi`) BEFORE the single `threadgroup_barrier` to overlap DRAM latency!
-// - Double-buffered conflict-free `[4][32]` float4 TG SRAM (`NB=2` for K<=4 -> 1 barrier/512-block, 8x less `glm_dec_load`!)
-// - Bit-exact `half` unpack (`wh0`+`wh1` = 16 regs) + SINGLE TG SRAM read per row `i` reused for both `w0` and `w1`!
+// Runtime-H 1-barrier double-buffered TG-shared NR=2 4-bit affine GEMV (`TG = 256` = 8 SGs, K = 2..16):
+// - Stores raw `vec<T, 4>` in TG SRAM (1152 B/row: <= 13.5 KiB double-buffered for K<=6, 9.0 KiB at K=8, <= 18 KiB at K=16)
+//   so K=2..14 stay strictly under 16 KiB TG SRAM (2x higher TG occupancy on Apple M5 Ultra vs float4's 17 KiB at K=4,8!).
+// - Pre-issues DRAM weight loads (`w0/w1/sc/bi`) BEFORE the single `threadgroup_barrier` to overlap DRAM latency.
+// - Scales nibbles on read with exact powers of 2 (`1/16, 1/256, 1/4096`): 0 bit diffs vs MLX `qmv_fast`.
+template <typename T>
+inline void glm_dec_load_tg_row_t(const device T* row_ptr, uint lane, threadgroup vec<T, 4>* dst_xv, threadgroup float* dst_xs) {
+  const device vec<T, 4>* xv = (const device vec<T, 4>*)(row_ptr + ulong(lane) * 16ul);
+  float sum = 0.0f;
+  for (int i = 0; i < 4; i++) {
+    const vec<T, 4> v = xv[i];
+    dst_xv[uint(i) * 32u + lane] = v;
+    sum += float(v[0]) + float(v[1]) + float(v[2]) + float(v[3]);
+  }
+  dst_xs[lane] = sum;
+}
+
 template <typename T, int K>
 inline void glm_dec_qmv2_tg_h(
     const device uint8_t* w, const device T* sc, const device T* bi,
     const device T* x, int H, uint sgi, uint lane, bool active,
-    threadgroup float4* tg_xv, threadgroup float* tg_xs,
+    threadgroup vec<T, 4>* tg_xv, threadgroup float* tg_xs,
     thread float (&r)[K][2]) {
-  constexpr int NB = (K <= 4) ? 2 : 1;
+  constexpr int NB = (K <= 6) ? 2 : 1;
   const ulong in_w = ulong(H) / 2, in_g = ulong(H) / 64;
   w += lane * 8;
   sc += lane / 4;
@@ -379,19 +392,23 @@ inline void glm_dec_qmv2_tg_h(
     }
     const uint xv_off = uint(buf) * uint(K) * 128u;
     const uint xs_off = uint(buf) * uint(K) * 32u;
-    if (sgi < uint(K)) {
-      glm_dec_load_tg_row<T>(x + ulong(sgi) * ulong(H) + ulong(k), lane, tg_xv + xv_off + sgi * 128u, tg_xs + xs_off + sgi * 32u);
+    for (uint ri = sgi; ri < uint(K); ri += 8u) {
+      glm_dec_load_tg_row_t<T>(x + ulong(ri) * ulong(H) + ulong(k), lane, tg_xv + xv_off + ri * 128u, tg_xs + xs_off + ri * 32u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (active) {
       glm_dec_unpack_h16(w0, wh0);
       glm_dec_unpack_h16(w1, wh1);
       for (int i = 0; i < K; i++) {
-        const threadgroup float4* rx = tg_xv + xv_off + uint(i) * 128u;
-        const float4 x0 = rx[0u * 32u + lane];
-        const float4 x1 = rx[1u * 32u + lane];
-        const float4 x2 = rx[2u * 32u + lane];
-        const float4 x3 = rx[3u * 32u + lane];
+        const threadgroup vec<T, 4>* rx = tg_xv + xv_off + uint(i) * 128u;
+        const vec<T, 4> v0 = rx[0u * 32u + lane];
+        const vec<T, 4> v1 = rx[1u * 32u + lane];
+        const vec<T, 4> v2 = rx[2u * 32u + lane];
+        const vec<T, 4> v3 = rx[3u * 32u + lane];
+        const float4 x0 = float4(float(v0[0]), float(v0[1]) * (1.0f / 16.0f), float(v0[2]) * (1.0f / 256.0f), float(v0[3]) * (1.0f / 4096.0f));
+        const float4 x1 = float4(float(v1[0]), float(v1[1]) * (1.0f / 16.0f), float(v1[2]) * (1.0f / 256.0f), float(v1[3]) * (1.0f / 4096.0f));
+        const float4 x2 = float4(float(v2[0]), float(v2[1]) * (1.0f / 16.0f), float(v2[2]) * (1.0f / 256.0f), float(v2[3]) * (1.0f / 4096.0f));
+        const float4 x3 = float4(float(v3[0]), float(v3[1]) * (1.0f / 16.0f), float(v3[2]) * (1.0f / 256.0f), float(v3[3]) * (1.0f / 4096.0f));
         const float sum = tg_xs[xs_off + uint(i) * 32u + lane];
         r[i][0] += glm_dec_qdot_h16_v4(wh0, x0, x1, x2, x3, s0, b0, sum);
         r[i][1] += glm_dec_qdot_h16_v4(wh1, x0, x1, x2, x3, s1, b1, sum);

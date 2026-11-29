@@ -26,7 +26,7 @@ const Want = graph.Want;
 const Out = graph.Out;
 
 pub const max_batch_slots: usize = 8;
-pub const max_batch_rows: usize = 8;
+pub const max_batch_rows: usize = 16;
 
 /// Run one 1-token-per-slot decode step across `B` independent slots (`2 <= B <= 8`): slot `i` forwards token `ids[i]`
 /// at RoPE offset `starts[i]` against `caches[i]`. Thin wrapper over `forwardBatchedSpans`.
@@ -502,12 +502,17 @@ fn selectBatchedSpans(
         const m = g.mark();
         defer g.resetTo(m);
         if (tk) |ks| {
-            // One GPU launch over all heterogeneous-length held rows (`topkRows`).
-            const ids = try ks.topkRows(g, held_s[0..n_held], topk);
-            for (0..n_held) |j| {
-                const jr: c_int = @intCast(j);
-                const row_ids = try g.reshape(try g.slice(ids, &.{ jr, 0 }, &.{ jr + 1, kk }, &.{ 1, 1 }), &.{ 1, 1, 1, kk });
-                setRowTopk(row_topk, g, held_row[j], row_ids);
+            // Launch heterogeneous-length held rows in chunks of <= `topk_mod.max_rows` (8).
+            var off: usize = 0;
+            while (off < n_held) {
+                const chunk = @min(n_held - off, topk_mod.max_rows);
+                const ids = try ks.topkRows(g, held_s[off .. off + chunk], topk);
+                for (0..chunk) |j| {
+                    const jr: c_int = @intCast(j);
+                    const row_ids = try g.reshape(try g.slice(ids, &.{ jr, 0 }, &.{ jr + 1, kk }, &.{ 1, 1 }), &.{ 1, 1, 1, kk });
+                    setRowTopk(row_topk, g, held_row[off + j], row_ids);
+                }
+                off += chunk;
             }
         } else {
             for (0..n_held) |j| {
@@ -828,6 +833,12 @@ test "glm batched spans: forwardBatchedSpans matches serial 1-row forwardRows bi
             .slots = .{ 1, 3, 0, 0 },
             .spans = .{ &.{91}, &.{ 92, 93, 94, 95 }, &.{ 96, 97 }, &.{} },
             .keep = .{ 1, 3, 2, 0 },
+        },
+        .{
+            .n = 4,
+            .slots = .{ 0, 1, 2, 3 },
+            .spans = .{ &.{ 11, 12, 13, 14 }, &.{ 21, 22, 23, 24 }, &.{ 31, 32, 33, 34 }, &.{ 41, 42, 43, 44 } },
+            .keep = .{ 3, 2, 4, 1 },
         },
     };
 

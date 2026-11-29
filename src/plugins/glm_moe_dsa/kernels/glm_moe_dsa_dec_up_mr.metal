@@ -1,4 +1,4 @@
-// Multi-row deduplicated resident fused gate + up + SwiGLU for R = 2..8 rows (R = params[0], R * K <= 64).
+// Multi-row deduplicated resident fused gate + up + SwiGLU for R = 2..16 rows (R = params[0], R * K <= 128).
 // ZERO-barrier-in-K-loop split-SG expert-major grid (`TG = 64`: SG 0 = gate, SG 1 = up, NR = 2, G <= 4) with
 // bit-exact `half` unpack (`wh0`+`wh1` = 16 regs) and SINGLE `glm_dec_load` per row `m` (2x less L1/ALU!).
 // Launch: grid (64 * (N / 2) * (R * K + (R + 3) / 4), 1, 1), threadgroup (64, 1, 1). Output `out` [R * (K + 1), N].
@@ -25,20 +25,34 @@ const bool is_shared = (slot >= picks);
 
 if (!is_shared) {
   const uint my_e = lut[inds[slot]];
-  const uint ea = (lane < picks) ? lut[inds[lane]] : 0xFFFFFFFFu;
-  const uint eb = (lane + 32u < picks) ? lut[inds[lane + 32u]] : 0xFFFFFFFFu;
-  const ulong mask = ulong(static_cast<simd_vote::vote_t>(simd_ballot(ea == my_e))) |
-                     (ulong(static_cast<simd_vote::vote_t>(simd_ballot(eb == my_e))) << 32);
-  const ulong prev = mask & ((1ul << slot) - 1ul);
-  const uint pc = popcount(uint(prev)) + popcount(uint(prev >> 32));
+  const uint e0 = (lane < picks) ? lut[inds[lane]] : 0xFFFFFFFFu;
+  const uint e1 = (lane + 32u < picks) ? lut[inds[lane + 32u]] : 0xFFFFFFFFu;
+  const uint e2 = (lane + 64u < picks) ? lut[inds[lane + 64u]] : 0xFFFFFFFFu;
+  const uint e3 = (lane + 96u < picks) ? lut[inds[lane + 96u]] : 0xFFFFFFFFu;
+  const ulong mask_lo = ulong(static_cast<simd_vote::vote_t>(simd_ballot(e0 == my_e))) |
+                        (ulong(static_cast<simd_vote::vote_t>(simd_ballot(e1 == my_e))) << 32);
+  const ulong mask_hi = ulong(static_cast<simd_vote::vote_t>(simd_ballot(e2 == my_e))) |
+                        (ulong(static_cast<simd_vote::vote_t>(simd_ballot(e3 == my_e))) << 32);
+  const ulong prev_lo = (slot < 64u) ? (mask_lo & ((1ul << slot) - 1ul)) : mask_lo;
+  const ulong prev_hi = (slot < 64u) ? 0ul : (mask_hi & ((1ul << (slot - 64u)) - 1ul));
+  const uint pc = popcount(uint(prev_lo)) + popcount(uint(prev_lo >> 32)) +
+                  popcount(uint(prev_hi)) + popcount(uint(prev_hi >> 32));
   if ((pc & 3u) != 0u) return;
-  ulong rest = mask & ~prev;
-  while (rest != 0ul && cnt < 4u) {
-    const uint b = uint(metal::ctz(rest));
+  ulong rest_lo = mask_lo & ~prev_lo;
+  ulong rest_hi = mask_hi & ~prev_hi;
+  while (rest_lo != 0ul && cnt < 4u) {
+    const uint b = uint(metal::ctz(rest_lo));
     g_slots[cnt] = b;
     g_rows[cnt] = b / uint(K);
     cnt++;
-    rest &= rest - 1ul;
+    rest_lo &= rest_lo - 1ul;
+  }
+  while (rest_hi != 0ul && cnt < 4u) {
+    const uint b = 64u + uint(metal::ctz(rest_hi));
+    g_slots[cnt] = b;
+    g_rows[cnt] = b / uint(K);
+    cnt++;
+    rest_hi &= rest_hi - 1ul;
   }
   const ulong at = ulong(my_e) * ulong(N) + ulong(row0);
   if (sgi == 0u) {

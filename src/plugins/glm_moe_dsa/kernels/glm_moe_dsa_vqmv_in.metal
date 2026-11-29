@@ -3,7 +3,7 @@
 //   + optional full-layer indexer wk [K, N_wk] & weights_proj [K, N_wp] (`params[6] != 0`).
 // params[0..6]: H, N_qa, N_lat, N_pe, N_wk, N_wp, has_idx (0 or 1).
 // Launch: grid (256 * ((N_tot + 15) / 16), 1, 1), threadgroup (256, 1, 1).
-constexpr int NB = (K <= 4) ? 2 : 1;
+constexpr int NB = (K <= 6) ? 2 : 1;
 const uint lane = thread_index_in_simdgroup;
 const uint sgi = simdgroup_index_in_threadgroup;
 const uint row0 = (thread_position_in_grid.x / 32u) * 2u;
@@ -71,7 +71,7 @@ if (active) {
   }
 }
 
-threadgroup float4 tg_xv[NB * K * 128];
+threadgroup vec<T, 4> tg_xv[NB * K * 128];
 threadgroup float tg_xs[NB * K * 32];
 float r[K][2];
 glm_dec_qmv2_tg_h<T, K>(wp_w, wp_s, wp_b, x, H, sgi, lane, active, tg_xv, tg_xs, r);

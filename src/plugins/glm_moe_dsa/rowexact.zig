@@ -185,7 +185,7 @@ pub const RowExact = struct {
 pub fn perRow(g: *G, x: T, w: T, s: T, b: T, bits: u32, transpose: bool) !T {
     const sh = g.shapeOf(x);
     const rows: usize = @intCast(sh.dim(-2));
-    var parts: [8]T = undefined;
+    var parts: [16]T = undefined;
     std.debug.assert(rows <= parts.len);
     var start: [ops.max_dims]c_int = @splat(0);
     var stop: [ops.max_dims]c_int = undefined;
@@ -340,7 +340,7 @@ test "glm verify rows: glm_moe_dsa_vqmv3d matches MLX quantizedMatmul bit-for-bi
         const w = try g.hostArray(std.mem.sliceAsBytes(wb), &.{ @intCast(heads), @intCast(cs.n), @intCast(cs.h / 8) }, .uint32);
         const sa = try g.hostArray(std.mem.sliceAsBytes(sb), &.{ @intCast(heads), @intCast(cs.n), @intCast(cs.h / 64) }, .bfloat16);
         const ba = try g.hostArray(std.mem.sliceAsBytes(bb), &.{ @intCast(heads), @intCast(cs.n), @intCast(cs.h / 64) }, .bfloat16);
-        for ([_]u32{ 1, 2, 4, 8 }) |rows| {
+        for ([_]u32{ 1, 2, 4, 8, 12, 16 }) |rows| {
             const m1 = g.mark();
             defer g.resetTo(m1);
             const xb = try a.alloc(u16, @as(usize, rows) * heads * cs.h);
@@ -434,7 +434,7 @@ test "glm verify fused projections: vqmv_in, vqmv_qb, and vqmv(res) match perRow
             return d;
         }
     }.f;
-    for ([_]u32{ 2, 3, 4, 8 }) |rows| {
+    for ([_]u32{ 2, 3, 4, 8, 12, 16 }) |rows| {
         const m1 = g.mark();
         defer g.resetTo(m1);
         const rn: c_int = @intCast(rows);

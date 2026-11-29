@@ -1,13 +1,13 @@
-// The router's logits of R decode rows (1 <= R <= 8, R = params[0]): `out` [R, N] = `x` [R, H] @ `w` [N, H]^T in f32,
+// The router's logits of R decode rows (1 <= R <= 16, R = params[0]): `out` [R, N] = `x` [R, H] @ `w` [N, H]^T in f32,
 // reading `w` ONCE across all R rows with the exact MLX `gemv` reduction order per row (bit-identical to rt_gemv).
 // One threadgroup of 8 simdgroups per TWO output rows (128 TGs at N=256 -> saturates all 80 M5 Ultra cores, halves
 // static register footprint); H a multiple of 1024, N of 2.
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint R = uint(params[0]);
-threadgroup float tgp[8 * 8 * 2];
-float result[8][2];
-for (uint r = 0u; r < 8u; ++r) {
+threadgroup float tgp[16 * 8 * 2];
+float result[16][2];
+for (uint r = 0u; r < R; ++r) {
   result[r][0] = 0.0f;
   result[r][1] = 0.0f;
 }

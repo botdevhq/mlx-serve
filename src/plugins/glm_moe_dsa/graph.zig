@@ -851,7 +851,7 @@ fn attentionWith(g: *G, c: *const glm.Config, lw: *const Layer, l: u32, x: T, st
     var q: Query = undefined;
     var k: Keys = undefined;
     var wp_pre: ?T = null;
-    const fused_in = if (row_exact) |re| (if (rows >= 2 and rows <= 8)
+    const fused_in = if (row_exact) |re| (if (rows >= 2 and rows <= 16)
         try re.projectIn(g, x, lw.q_a, lw.kv_a, if (lw.indexer) |ix| ix.wk else null, if (lw.indexer) |ix| ix.weights_proj else null, c.kv_lora_rank, c.qk_rope_head_dim)
     else
         null) else null;
@@ -1145,7 +1145,7 @@ pub fn routeRow(g: *G, c: *const glm.Config, r: Router, x: T, rk: ?*const router
             return .{ .indices = o.indices, .weights = o.weights };
         }
         const xs = g.shapeOf(x);
-        if (xs.n == 2 and xs.dim(0) > 8 and xs.dim(0) <= 65535 and xs.dim(1) == k.hidden) {
+        if (xs.n == 2 and xs.dim(0) > 16 and xs.dim(0) <= 65535 and xs.dim(1) == k.hidden) {
             const logits = try g.matmul(try g.astype(x, .float32), try g.transpose(try g.astype(r.w, .float32)));
             if (k.takesPick(g, r.bias, logits)) {
                 const o = try k.pickRows(g, logits, r.bias);
@@ -1575,12 +1575,12 @@ pub const MoeRowsResult = struct { y: T, added_res: bool };
 
 pub fn moeRows(g: *G, c: *const glm.Config, lw: *const Layer, x2: T, rows: u32, ex: anytype, rt: Routes, h1: T) !MoeRowsResult {
     if (comptime @hasDecl(ExOf(@TypeOf(ex)), "fusedRowsRes")) {
-        if (rows >= 2 and rows <= 8) {
+        if (rows >= 2 and rows <= 16) {
             const r_mr = if (rt.router != null)
                 try routeRow(g, c, lw.router.?, x2, rt.router)
             else blk: {
-                var id_p: [8]T = undefined;
-                var wt_p: [8]T = undefined;
+                var id_p: [16]T = undefined;
+                var wt_p: [16]T = undefined;
                 for (0..rows) |i| {
                     const ir: c_int = @intCast(i);
                     const ri = try route(g, c, lw.router.?, try rowSlice(g, x2, ir, ir + 1));
@@ -1594,7 +1594,7 @@ pub fn moeRows(g: *G, c: *const glm.Config, lw: *const Layer, x2: T, rows: u32, 
             }
         }
     }
-    var parts: [8]T = undefined;
+    var parts: [16]T = undefined;
     std.debug.assert(rows <= parts.len);
     for (parts[0..rows], 0..) |*p, i| {
         const ir: c_int = @intCast(i);

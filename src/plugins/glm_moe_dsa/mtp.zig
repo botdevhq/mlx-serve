@@ -866,9 +866,9 @@ pub fn Lane(comptime kind: BankKind) type {
             return self.rowWithQuery(g, x, q, topk);
         }
 
-        /// The selection of the cache's last pair's row using already-computed `(a_in, q)` (eliminates duplicate
+        /// The selection of `cache`'s last pair's row using already-computed `(a_in, iq)` (eliminates duplicate
         /// `rmsNorm` + `queryOf` on draft step 0!); kept, the caller releases it.
-        fn ownSelectionFrom(self: *Self, g: *G, a: std.mem.Allocator, a_in: T, iq: T, pos: u32) !?T {
+        fn ownSelectionFromCache(self: *const Self, g: *G, a: std.mem.Allocator, cache: *graph.Cache, a_in: T, iq: T, pos: u32) !?T {
             const c = &self.cfg1;
             const lw = &self.head.layer;
             var carry = try graph.Carry.init(a, c, 1, pos + 1, false);
@@ -877,7 +877,7 @@ pub fn Lane(comptime kind: BankKind) type {
                 const ih: f64 = @floatFromInt(c.index_n_heads);
                 const ihd: f64 = @floatFromInt(c.index_head_dim);
                 const wts = try g.mul(try g.astype(try graph.ixLinear(g, a_in, lw.indexer.?.weights_proj), .float32), try g.scalar(std.math.pow(f64, ih, -0.5) * std.math.pow(f64, ihd, -0.5), .float32));
-                const scores = try tk.scoreRows(g, iq, wts, try self.cache.indexView(g, 0), pos);
+                const scores = try tk.scoreRows(g, iq, wts, try cache.indexView(g, 0), pos);
                 const kk: c_int = @intCast(c.index_topk);
                 const ids = if (tk.parallel and pos + 1 >= tk.parallel_from)
                     try g.reshape(try tk.selectRow(g, try g.reshape(scores, &.{ 1, 1, 1, @intCast(pos + 1) }), c.index_topk), &.{ 1, 1, 1, kk })
@@ -885,8 +885,334 @@ pub fn Lane(comptime kind: BankKind) type {
                     try g.reshape(try tk.topk(g, scores, c.index_topk), &.{ 1, 1, 1, kk });
                 return g.keep(ids);
             };
-            try graph.select(g, c, lw.indexer.?, a_in, iq, try self.cache.indexView(g, 0), null, pos, 1, &carry, self.topk);
+            try graph.select(g, c, lw.indexer.?, a_in, iq, try cache.indexView(g, 0), null, pos, 1, &carry, self.topk);
             return if (carry.topk[0]) |t| g.keep(t) else null;
+        }
+
+        fn ownSelectionFrom(self: *Self, g: *G, a: std.mem.Allocator, a_in: T, iq: T, pos: u32) !?T {
+            return self.ownSelectionFromCache(g, a, &self.cache, a_in, iq, pos);
+        }
+
+        /// Per-slot inputs/state for `draftBatch`.
+        pub const BatchSlot = struct {
+            cache: *graph.Cache,
+            pending: *?T,
+            n_pending: *u32,
+            after: []const u32,
+            t1: u32,
+            max_depth: u32,
+            out: []u32,
+            top_p: *[max_depth]f32,
+        };
+
+        /// Append pending pairs for an arbitrary slot cache/pending pair without syncing the final chunk.
+        fn appendSlotOpt(self: *const Self, g: *G, tw: *const graph.Weights, cache: *graph.Cache, pending: *?T, n_pending: *u32, tokens: []const u32) !void {
+            const n: u32 = @intCast(@min(tokens.len, n_pending.*));
+            if (n == 0) return;
+            const lw = &self.head.layer;
+            var at: u32 = 0;
+            while (at < n) {
+                const end = @min(at + append_rows, n);
+                const m = g.mark();
+                defer g.resetTo(m);
+                const x = try self.input(g, tw, tokens[at..end], try graph.rowSlice(g, pending.*.?, @intCast(at), @intCast(end)));
+                const a_in = try graph.rmsNorm(g, x, lw.input_norm, self.cfg1.rms_norm_eps);
+                const k = try graph.keysOf(g, &self.cfg1, lw, a_in, cache.len, end - at);
+                try cache.append(g, 0, k.latent, k.k_pe, k.index);
+                cache.commit(end - at);
+                if (end < n) {
+                    var bufs: [4]T = undefined;
+                    try g.evalAll(cache.buffers(0, &bufs));
+                }
+                at = end;
+            }
+            const m = g.mark();
+            defer g.resetTo(m);
+            const old = pending.*.?;
+            pending.* = if (n == n_pending.*) null else g.keep(try rowCopy(g, old, n, n_pending.*));
+            g.release(old);
+            n_pending.* -= n;
+        }
+
+        /// Batched depth-by-depth MTP drafting across `1..8` active slots: shares `eh_proj`, `o_proj`, router,
+        /// MTP MoE experts, shared MLP, and the 475 MB `lm_head` across all active slots at each depth step
+        /// (1 `evalAll` per depth step instead of `N * depth`). Spends up to `base_budget` draft rows at normal
+        /// adaptive thresholds, plus up to `bonus_budget` extra rows (past `R = 8`) strictly for high-confidence
+        /// extensions (`cum_p >= bonus_min_cum_p`) so 744B MoE never wastes unique-expert bandwidth on low-p drafts.
+        pub fn draftBatch(
+            self: *Self,
+            g: *G,
+            a: std.mem.Allocator,
+            tw: *const graph.Weights,
+            slots: []BatchSlot,
+            base_budget: u32,
+            bonus_budget: u32,
+            bonus_min_cum_p: f32,
+            out_depths: []u32,
+        ) !void {
+            const n = slots.len;
+            std.debug.assert(n >= 1 and n <= 8 and out_depths.len == n);
+            @memset(out_depths, 0);
+            if (base_budget == 0 and bonus_budget == 0) return;
+
+            const c = &self.cfg1;
+            const lw = &self.head.layer;
+            const m0 = g.mark();
+            defer g.resetTo(m0);
+
+            var x_cur: [8]?T = @splat(null);
+            defer for (x_cur[0..n]) |xo| if (xo) |arr| g.release(arr);
+            var q0: [8]graph.Query = undefined;
+            var topk: [8]?T = @splat(null);
+            defer for (topk[0..n]) |to| if (to) |arr| g.release(arr);
+            var pos: [8]u32 = @splat(0);
+            var active_mask: [8]bool = @splat(false);
+            var max_d: u32 = 0;
+
+            // 1. Append each eligible slot's pending pairs into its MTP KV cache, sharing `eh_proj` when all fit.
+            var all_small = true;
+            var tot_pend: usize = 0;
+            var n_elig: usize = 0;
+            for (slots) |sl| {
+                if (sl.max_depth == 0) continue;
+                std.debug.assert(sl.after.len + 1 == sl.n_pending.* and sl.out.len >= sl.max_depth);
+                n_elig += 1;
+                tot_pend += sl.n_pending.*;
+                if (sl.n_pending.* > append_rows) all_small = false;
+            }
+            if (n_elig == 0) return;
+
+            if (all_small and tot_pend <= 8 * append_rows) {
+                const flat_toks = try a.alloc(u32, tot_pend);
+                defer a.free(flat_toks);
+                var pend_arrs: [8]T = undefined;
+                var np_arr: usize = 0;
+                var off: usize = 0;
+                for (slots) |sl| {
+                    if (sl.max_depth == 0) continue;
+                    @memcpy(flat_toks[off .. off + sl.after.len], sl.after);
+                    flat_toks[off + sl.after.len] = sl.t1;
+                    off += sl.n_pending.*;
+                    pend_arrs[np_arr] = sl.pending.*.?;
+                    np_arr += 1;
+                }
+                const flat_pend = if (np_arr == 1) pend_arrs[0] else try g.concat(pend_arrs[0..np_arr], 0);
+                const x_all = try self.input(g, tw, flat_toks, flat_pend);
+                const a_all = try graph.rmsNorm(g, x_all, lw.input_norm, c.rms_norm_eps);
+                off = 0;
+                for (slots, 0..) |sl, i| {
+                    if (sl.max_depth == 0) continue;
+                    const np: u32 = sl.n_pending.*;
+                    const lo: c_int = @intCast(off);
+                    const hi: c_int = @intCast(off + np);
+                    const x_sl = try graph.rowSlice(g, x_all, lo, hi);
+                    const a_sl = try graph.rowSlice(g, a_all, lo, hi);
+                    const k = try graph.keysOf(g, c, lw, a_sl, sl.cache.len, np);
+                    try sl.cache.append(g, 0, k.latent, k.k_pe, k.index);
+                    sl.cache.commit(np);
+                    g.release(sl.pending.*.?);
+                    sl.pending.* = null;
+                    sl.n_pending.* = 0;
+                    const last_i: c_int = @intCast(np - 1);
+                    x_cur[i] = g.keep(try graph.rowSlice(g, x_sl, last_i, last_i + 1));
+                    const a_last = try graph.rowSlice(g, a_sl, last_i, last_i + 1);
+                    pos[i] = sl.cache.len - 1;
+                    q0[i] = try graph.queryOf(g, c, lw, a_last, pos[i], 1);
+                    topk[i] = try self.ownSelectionFromCache(g, a, sl.cache, a_last, q0[i].iq.?, pos[i]);
+                    active_mask[i] = true;
+                    max_d = @max(max_d, sl.max_depth);
+                    off += np;
+                }
+            } else {
+                for (slots, 0..) |sl, i| {
+                    if (sl.max_depth == 0) continue;
+                    const tokens = try a.alloc(u32, sl.n_pending.*);
+                    defer a.free(tokens);
+                    @memcpy(tokens[0..sl.after.len], sl.after);
+                    tokens[sl.after.len] = sl.t1;
+                    try self.appendSlotOpt(g, tw, sl.cache, sl.pending, sl.n_pending, tokens[0 .. tokens.len - 1]);
+                    const x_last = try self.input(g, tw, tokens[tokens.len - 1 ..], sl.pending.*.?);
+                    const a_last = try graph.rmsNorm(g, x_last, lw.input_norm, c.rms_norm_eps);
+                    const k = try graph.keysOf(g, c, lw, a_last, sl.cache.len, 1);
+                    try sl.cache.append(g, 0, k.latent, k.k_pe, k.index);
+                    sl.cache.commit(1);
+                    g.release(sl.pending.*.?);
+                    sl.pending.* = null;
+                    sl.n_pending.* = 0;
+                    x_cur[i] = g.keep(x_last);
+                    pos[i] = sl.cache.len - 1;
+                    q0[i] = try graph.queryOf(g, c, lw, a_last, pos[i], 1);
+                    topk[i] = try self.ownSelectionFromCache(g, a, sl.cache, a_last, q0[i].iq.?, pos[i]);
+                    active_mask[i] = true;
+                    max_d = @max(max_d, sl.max_depth);
+                }
+            }
+
+            // 2. Depth-by-depth batched MTP steps across active slots (1 `evalAll` per depth step).
+            const adaptive = self.adaptive_p != null or self.adaptive_cum_p != null;
+            const want_p = (comptime histograms) or adaptive or bonus_budget > 0;
+            var cum_p: [8]f32 = @splat(1.0);
+            var base_rem: u32 = base_budget;
+            var bonus_rem: u32 = bonus_budget;
+
+            for (0..max_d) |step| {
+                const s: u32 = @intCast(step);
+                var act: [8]usize = undefined;
+                var act_n: usize = 0;
+                for (0..n) |i| {
+                    if (active_mask[i] and s < slots[i].max_depth) {
+                        act[act_n] = i;
+                        act_n += 1;
+                    }
+                }
+                if (act_n == 0 or (base_rem == 0 and bonus_rem == 0)) break;
+
+                // Sort descending by cum_p (preserves slot order on ties), then admit up to `base_rem` slots
+                // plus up to `bonus_rem` high-confidence extensions (`step > 0 and cum_p >= bonus_min_cum_p`).
+                for (1..act_n) |ii| {
+                    const key = act[ii];
+                    const kp = cum_p[key];
+                    var jj = ii;
+                    while (jj > 0 and cum_p[act[jj - 1]] < kp) : (jj -= 1) {
+                        act[jj] = act[jj - 1];
+                    }
+                    act[jj] = key;
+                }
+                var kept_n: usize = 0;
+                var b_use: u32 = 0;
+                var x_use: u32 = 0;
+                for (act[0..act_n]) |idx| {
+                    if (b_use < base_rem) {
+                        act[kept_n] = idx;
+                        kept_n += 1;
+                        b_use += 1;
+                    } else if (x_use < bonus_rem and step > 0 and cum_p[idx] >= bonus_min_cum_p) {
+                        act[kept_n] = idx;
+                        kept_n += 1;
+                        x_use += 1;
+                    } else {
+                        active_mask[idx] = false;
+                    }
+                }
+                act_n = kept_n;
+                if (act_n == 0) break;
+
+                const ms = g.mark();
+                defer g.resetTo(ms);
+
+                var x_list: [8]T = undefined;
+                var o_list: [8]T = undefined;
+                for (act[0..act_n], 0..) |idx, k| {
+                    const x_i = x_cur[idx].?;
+                    x_list[k] = x_i;
+                    const q = if (step == 0) q0[idx] else blk: {
+                        const a_in = try graph.rmsNorm(g, x_i, lw.input_norm, c.rms_norm_eps);
+                        break :blk try graph.queryOf(g, c, lw, a_in, pos[idx] + s, 1);
+                    };
+                    const o = try graph.absorbedRowFast(
+                        g,
+                        c,
+                        lw,
+                        q.q_nope,
+                        q.q_pe,
+                        try slots[idx].cache.latentView(g, 0),
+                        try slots[idx].cache.ropeView(g, 0),
+                        topk[idx],
+                        self.fused_attn,
+                        self.exact_attn_nax,
+                    );
+                    o_list[k] = try g.reshape(
+                        try g.transposeAxes(o, &.{ 0, 2, 1, 3 }),
+                        &.{ 1, @as(c_int, @intCast(c.n_heads * c.v_head_dim)) },
+                    );
+                }
+
+                const x_bat = if (act_n == 1) x_list[0] else try g.concat(x_list[0..act_n], 0);
+                const o_bat = if (act_n == 1) o_list[0] else try g.concat(o_list[0..act_n], 0);
+                const attn_bat = try graph.qlinear(g, o_bat, lw.o);
+                const h1_bat = try g.add(x_bat, attn_bat);
+                const x2_bat = try graph.rmsNorm(g, h1_bat, lw.post_norm, c.rms_norm_eps);
+                const r_bat = try graph.routeRow(g, c, lw.router.?, x2_bat, self.router);
+                const f_bat = try g.add(try self.bank.moe(g, x2_bat, r_bat.indices, r_bat.weights), try graph.mlp(g, lw.shared.?, x2_bat));
+                const h_bat = try g.add(h1_bat, f_bat);
+                const normed_bat = g.keep(try graph.rmsNorm(g, h_bat, self.head.head_norm, c.rms_norm_eps));
+                defer g.release(normed_bat);
+                const lg_bat = try graph.qlinear(g, normed_bat, tw.lm_head);
+                const lf_bat = try g.astype(lg_bat, .float32);
+                const am_bat = try g.argmax(lf_bat, 1);
+
+                var toks: [8]u32 = undefined;
+                var tps: [8]f32 = @splat(1.0);
+                if (want_p) {
+                    const top_bat = try g.exp(try g.sub(try g.max(lf_bat, 1, false), try g.logsumexp(lf_bat, 1, false)));
+                    try g.evalAll(&.{ am_bat, top_bat, normed_bat });
+                    _ = try g.hostF32(top_bat, tps[0..act_n]);
+                } else {
+                    try g.evalAll(&.{ am_bat, normed_bat });
+                }
+                _ = try g.hostU32(am_bat, toks[0..act_n]);
+
+                var next_idxs: [8]usize = undefined;
+                var next_rows: [8]usize = undefined;
+                var next_toks: [8]u32 = undefined;
+                var next_n: usize = 0;
+
+                base_rem -= b_use;
+                bonus_rem -= x_use;
+
+                for (act[0..act_n], 0..) |idx, k| {
+                    slots[idx].out[step] = toks[k];
+                    if (want_p) slots[idx].top_p[step] = tps[k];
+                    out_depths[idx] = s + 1;
+                    if (s + 1 >= slots[idx].max_depth) {
+                        active_mask[idx] = false;
+                        continue;
+                    }
+                    cum_p[idx] *= tps[k];
+                    if (adaptive) {
+                        const low_step = self.adaptive_p != null and tps[k] < self.adaptive_p.?;
+                        const low_cum = self.adaptive_cum_p != null and (step >= 1 or self.adaptive_p == null) and cum_p[idx] < self.adaptive_cum_p.?;
+                        if (low_step or low_cum) {
+                            active_mask[idx] = false;
+                            continue;
+                        }
+                    }
+                    if (base_rem == 0 and (bonus_rem == 0 or cum_p[idx] < bonus_min_cum_p)) {
+                        active_mask[idx] = false;
+                        continue;
+                    }
+                    next_idxs[next_n] = idx;
+                    next_rows[next_n] = k;
+                    next_toks[next_n] = toks[k];
+                    next_n += 1;
+                }
+
+                if (next_n > 0 and s + 1 < max_d and (base_rem > 0 or bonus_rem > 0)) {
+                    const next_normed = if (next_n == act_n) normed_bat else blk: {
+                        var nr_arr: [8]T = undefined;
+                        for (next_rows[0..next_n], 0..) |rk, j| {
+                            const rci: c_int = @intCast(rk);
+                            nr_arr[j] = try graph.rowSlice(g, normed_bat, rci, rci + 1);
+                        }
+                        break :blk if (next_n == 1) nr_arr[0] else try g.concat(nr_arr[0..next_n], 0);
+                    };
+                    const next_x = try self.input(g, tw, next_toks[0..next_n], next_normed);
+                    for (next_idxs[0..next_n], 0..) |idx, j| {
+                        const jci: c_int = @intCast(j);
+                        const row_j = if (next_n == 1) next_x else try graph.rowSlice(g, next_x, jci, jci + 1);
+                        const kept = g.keep(row_j);
+                        if (x_cur[idx]) |old| g.release(old);
+                        x_cur[idx] = kept;
+                    }
+                }
+            }
+
+            // 3. Kick off async evaluation of every updated MTP cache buffer.
+            for (slots) |sl| {
+                if (sl.max_depth == 0) continue;
+                var bufs: [4]T = undefined;
+                try g.asyncEval(sl.cache.buffers(0, &bufs));
+            }
         }
 
         /// A round's drafts after `t1` (the token after the target's last position): the pending pairs appended (their

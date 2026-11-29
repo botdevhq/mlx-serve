@@ -1393,11 +1393,12 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
                 self.mtpRound(a, t1, accepted_cap, sampling);
         }
 
-        /// One batched speculative decode round across `2..max_slots` active slots (`total_rows <= 8`): drafts per
-        /// slot via its Q4 MTP lane (round-robin allocating the `8 - n` spare verify rows across slots, e.g. `4+4` at
-        /// N=2, `3+3+2` at N=3, `2+2+2+2` at N=4), verifies all slots together in ONE row-exact `forwardBatchedSpans`
-        /// pass and ONE `evalAll`, truncates each slot's KV cache to accepted rows, and keeps both MTP and DFlash2
-        /// states contiguous for instant N=1 <-> N>=2 transitions.
+        /// One batched speculative decode round across `2..max_slots` active slots (`total_rows <= 16`): drafts across
+        /// all active slots depth-by-depth via `mtp.draftBatch` (sharing `eh_proj`, `o_proj`, router, MTP MoE, shared
+        /// MLP, and `lm_head`, allocating up to `16 - n` draft rows by confidence — full `4+4+4+4` at N=4 and `4+4+4`
+        /// at N=3), verifies all slots together in ONE row-exact `forwardBatchedSpans` pass and ONE `evalAll`,
+        /// truncates each slot's KV cache to accepted rows, and keeps MTP and DFlash2 states contiguous for instant
+        /// N=1 <-> N>=2 transitions.
         pub fn roundBatchSlots(
             self: *Self,
             slot_ids: []const u32,
@@ -1441,55 +1442,67 @@ pub fn ModuleOf(comptime Bk: type, comptime Q: type, comptime mtp_kind: mtp_mod.
             }
             self.unbindCurrent();
 
-            // 2. Reserve 1 anchor row per slot and round-robin allocate the remaining `8 - n` rows.
-            var target_d: [slot_pool.max_slots]u32 = @splat(0);
-            var spare: u32 = @intCast(graph.max_batch_rows - n);
-            var progressed = true;
-            while (spare > 0 and progressed) {
-                progressed = false;
-                for (0..n) |i| {
-                    if (spare == 0) break;
-                    if (target_d[i] < slot_max[i]) {
-                        target_d[i] += 1;
-                        spare -= 1;
-                        progressed = true;
-                    }
-                }
-            }
-
-            // 3. Per-slot MTP / PLD drafting; redistribute any unused adaptive rows to later slots.
+            // 2. Reserve 1 anchor row per slot (`16 - n` draft rows available), run zero-cost PLD first, then
+            //    draft remaining slots depth-by-depth in ONE batched MTP pass (`draftBatch`).
             var ids: [slot_pool.max_slots][mtp_mod.max_depth + 1]u32 = undefined;
             var depths: [slot_pool.max_slots]u32 = @splat(0);
             var slot_draft_ns: [slot_pool.max_slots]u64 = @splat(0);
-            var leftover: u32 = spare;
-            for (idxs[0..n], 0..) |idx, i| {
-                const t_d0 = self.nowNs();
-                ids[i][0] = t1s[i];
-                const bud = @min(slot_max[i], target_d[i] + leftover);
-                if (bud > 0) {
-                    self.bindSlot(idx);
-                    const ln = self.mtp.?;
-                    const pld_n: u32 = if (self.cfg.mtpPld() and bud >= 2 and ln.n_pending + bud + 2 < mtp_mod.max_pending)
-                        mtp_mod.pldDraft(self.history.items, t1s[i], bud, ids[i][1..][0..bud])
-                    else
-                        0;
-                    if (pld_n >= 2) {
-                        depths[i] = pld_n;
-                        for (ln.top_p[0..pld_n]) |*tp| tp.* = 1.0;
-                    } else {
-                        depths[i] = try ln.draft(&self.g, allocs[i], &self.w, self.history.items[ln.cache.len + 1 .. self.cache.len], t1s[i], bud, ids[i][1..][0..bud], &.{}, null);
-                    }
-                }
-                if (depths[i] > target_d[i]) {
-                    leftover -= depths[i] - target_d[i];
-                } else {
-                    leftover += target_d[i] - depths[i];
-                }
-                slot_draft_ns[i] = self.nowNs() - t_d0;
-            }
-            self.unbindCurrent();
+            var spare: u32 = @intCast(graph.max_batch_rows - n);
+            var batch_top_p: [slot_pool.max_slots][mtp_mod.max_depth]f32 = undefined;
+            var batch_slots: [slot_pool.max_slots]@TypeOf(self.mtp.?.*).BatchSlot = undefined;
+            var batch_map: [slot_pool.max_slots]usize = undefined;
+            var n_batch: usize = 0;
 
-            // 4. ONE shared row-exact batched verify pass across all slots (`R <= 8` rows).
+            for (idxs[0..n], 0..) |idx, i| {
+                ids[i][0] = t1s[i];
+                const sm = &self.pool[idx];
+                const bud = @min(slot_max[i], spare);
+                if (bud == 0) continue;
+                const pld_n: u32 = if (self.cfg.mtpPld() and bud >= 2 and sm.mtp_n_pending + bud + 2 < mtp_mod.max_pending)
+                    mtp_mod.pldDraft(sm.history.items, t1s[i], bud, ids[i][1..][0..bud])
+                else
+                    0;
+                if (pld_n >= 2) {
+                    depths[i] = pld_n;
+                    spare -= pld_n;
+                    for (batch_top_p[i][0..pld_n]) |*tp| tp.* = 1.0;
+                } else {
+                    const mc = &(sm.mtp_cache orelse continue);
+                    batch_slots[n_batch] = .{
+                        .cache = mc,
+                        .pending = &sm.mtp_pending,
+                        .n_pending = &sm.mtp_n_pending,
+                        .after = sm.history.items[mc.len + 1 .. sm.cache.len],
+                        .t1 = t1s[i],
+                        .max_depth = slot_max[i],
+                        .out = ids[i][1..][0..slot_max[i]],
+                        .top_p = &batch_top_p[i],
+                    };
+                    batch_map[n_batch] = i;
+                    n_batch += 1;
+                }
+            }
+
+            if (n_batch > 0 and spare > 0) {
+                const t_d0 = self.nowNs();
+                var b_depths: [slot_pool.max_slots]u32 = @splat(0);
+                // Keep total rows within the 8-row MoE sweet spot by default, unlocking up to +2 bonus rows
+                // (total <= 10) strictly for >=94%-confidence extensions so 744B MoE never burns expert bandwidth on misses.
+                const pld_used: u32 = @intCast(graph.max_batch_rows - n - spare);
+                const base_cap: u32 = @intCast(8 -| n);
+                const base_bud: u32 = base_cap -| pld_used;
+                const bonus_bud: u32 = @min(spare -| base_bud, 2);
+                try self.mtp.?.draftBatch(&self.g, self.gpa, &self.w, batch_slots[0..n_batch], base_bud, bonus_bud, 0.94, b_depths[0..n_batch]);
+                const dt_ns = self.nowNs() - t_d0;
+                const per_slot_ns = dt_ns / n_batch;
+                for (0..n_batch) |bi| {
+                    const i = batch_map[bi];
+                    depths[i] = b_depths[bi];
+                    slot_draft_ns[i] = per_slot_ns;
+                }
+            }
+
+            // 3. ONE shared row-exact batched verify pass across all slots (`R <= 16` rows).
             var spans: [slot_pool.max_slots][]const u32 = undefined;
             var caches: [slot_pool.max_slots]*graph.Cache = undefined;
             var starts: [slot_pool.max_slots]u32 = undefined;

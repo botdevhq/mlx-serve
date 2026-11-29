@@ -17,7 +17,7 @@ pub const selfcheck = @import("trunk_selfcheck.zig");
 const Allocator = std.mem.Allocator;
 
 /// sha256 of kernels/glm_moe_dsa/manifest.json: pins every text.
-pub const manifest_sha256 = "0bb278561b643762e6eb929a0ae1238024c2cf0fe985c52f934a6f480cbde35e";
+pub const manifest_sha256 = "7a8ad4ff009e8696e4becc52ddff42641d4c3ea129f622b43fef8ae6ccc54d0f";
 pub const format = "mlx-stream-glm-trunk-kernels-v1";
 const dir = "kernels/";
 
@@ -152,10 +152,17 @@ pub const score_instances = [_]Instance{.{ .k = 32 }};
 pub const router_instances = [_]Instance{ .{ .k = 8, .hidden = 6144, .inter = 256 }, .{ .k = 8, .hidden = 1024, .inter = 64 } };
 
 /// The row-exact verify's projection (`rowexact.zig`, the draft lane's verify): `K` rows of a 4-bit affine weight at
-/// group 64 in one launch, each row MLX's one-row `qmv_fast` (H a multiple of 512, N of 8, both runtime): 2 to 8 rows
-/// (covers both MTP up to depth 5 and DFlash2 up to block_size 8).
-pub const verify_instances = [_]Instance{ .{ .k = 2 }, .{ .k = 3 }, .{ .k = 4 }, .{ .k = 5 }, .{ .k = 6 }, .{ .k = 7 }, .{ .k = 8 } };
-pub const verify3d_instances = [_]Instance{ .{ .k = 1 }, .{ .k = 2 }, .{ .k = 3 }, .{ .k = 4 }, .{ .k = 5 }, .{ .k = 6 }, .{ .k = 7 }, .{ .k = 8 } };
+/// group 64 in one launch, each row MLX's one-row `qmv_fast` (H a multiple of 512, N of 8, both runtime): 2 to 16 rows
+/// (covers solo MTP/DFlash2 up to 8 and batched multi-slot spec verify up to 16).
+pub const verify_instances = [_]Instance{
+    .{ .k = 2 },  .{ .k = 3 },  .{ .k = 4 },  .{ .k = 5 },  .{ .k = 6 },
+    .{ .k = 7 },  .{ .k = 8 },  .{ .k = 9 },  .{ .k = 10 }, .{ .k = 11 },
+    .{ .k = 12 }, .{ .k = 13 }, .{ .k = 14 }, .{ .k = 15 }, .{ .k = 16 },
+};
+pub const verify3d_instances = [_]Instance{
+    .{ .k = 1 },  .{ .k = 2 },  .{ .k = 3 },  .{ .k = 4 },  .{ .k = 5 },  .{ .k = 6 },  .{ .k = 7 },  .{ .k = 8 },
+    .{ .k = 9 },  .{ .k = 10 }, .{ .k = 11 }, .{ .k = 12 }, .{ .k = 13 }, .{ .k = 14 }, .{ .k = 15 }, .{ .k = 16 },
+};
 pub const attn_instances = [_]Instance{.{ .k = 64, .hidden = 512, .inter = 64 }};
 
 /// Whether the verify's projection serves `rows` rows in one launch.
@@ -579,7 +586,7 @@ pub fn vqmvLaunch(rows: u32, n: u32, dt: mlx.mlx_dtype) LaunchConfig {
 /// 3D batched multi-head 4-bit affine projection (`embed_q`, `unembed_out`): `rows` rows across `heads` heads.
 pub fn vqmv3dLaunch(rows: u32, heads: u32, n: u32, out_rm: bool, dt: mlx.mlx_dtype) LaunchConfig {
     std.debug.assert(n % 8 == 0);
-    const nr: u32 = if (rows <= 4) 4 else 2;
+    const nr: u32 = if (rows <= 4) 4 else if (rows <= 8) 2 else 1;
     var c: LaunchConfig = .{ .grid = .{ 32 * (n / nr), heads, 1 }, .threadgroup = .{ 64, 1, 1 }, .dtype = dt };
     c.ints[1] = @intCast(rows);
     c.out_dtypes[0] = dt;
@@ -593,9 +600,9 @@ pub fn vqmv3dLaunch(rows: u32, heads: u32, n: u32, out_rm: bool, dt: mlx.mlx_dty
     return c;
 }
 
-/// Multi-row router logits launch (`rows` in 1..8): 2 output rows per TG (128 TGs at N=256).
+/// Multi-row router logits launch (`rows` in 1..16): 2 output rows per TG (128 TGs at N=256).
 pub fn routerGemvMrLaunch(rows: u32, k: u32, hidden: u32, experts: u32, dt: mlx.mlx_dtype) LaunchConfig {
-    std.debug.assert(rows >= 1 and rows <= 8 and hidden % 1024 == 0 and experts % 2 == 0);
+    std.debug.assert(rows >= 1 and rows <= 16 and hidden % 1024 == 0 and experts % 2 == 0);
     var c: LaunchConfig = .{ .grid = .{ 256 * (experts / 2), 1, 1 }, .threadgroup = .{ 256, 1, 1 }, .dtype = dt };
     c.ints[1] = @intCast(hidden);
     c.ints[2] = @intCast(experts);
@@ -653,9 +660,9 @@ pub fn prefillCombineLaunch(n: u32, k: u32, hidden: u32, inter: u32, dt: mlx.mlx
     return c;
 }
 
-/// Multi-row deduplicated resident fused gate/up launch (`rows` in 2..8, TG=64 split-SG, half-unpacked NR=2, G <= 4): `out` [rows * (k + 1), inter].
+/// Multi-row deduplicated resident fused gate/up launch (`rows` in 2..16, TG=64 split-SG, half-unpacked NR=2, G <= 4): `out` [rows * (k + 1), inter].
 pub fn decUpMrLaunch(rows: u32, k: u32, hidden: u32, inter: u32, dt: mlx.mlx_dtype) LaunchConfig {
-    std.debug.assert(rows >= 2 and rows <= 8 and rows * k <= 64 and hidden % 512 == 0 and inter % 8 == 0);
+    std.debug.assert(rows >= 2 and rows <= 16 and rows * k <= 128 and hidden % 512 == 0 and inter % 8 == 0);
     const n_shared = (rows + 3) / 4;
     const slots = rows * k + n_shared;
     var c: LaunchConfig = .{ .grid = .{ 64 * (inter / 2) * slots, 1, 1 }, .threadgroup = .{ 64, 1, 1 }, .dtype = dt };
@@ -668,9 +675,9 @@ pub fn decUpMrLaunch(rows: u32, k: u32, hidden: u32, inter: u32, dt: mlx.mlx_dty
     return c;
 }
 
-/// Expert-major deduplicated resident fused down launch (`rows` in 1..8, TG=64 zero-barrier, half-unpacked NR=2): writes L2-resident `part` [rows * (k + 1), hidden].
+/// Expert-major deduplicated resident fused down launch (`rows` in 1..16, TG=64 zero-barrier, half-unpacked NR=2): writes L2-resident `part` [rows * (k + 1), hidden].
 pub fn decDownMrLaunch(rows: u32, k: u32, hidden: u32, inter: u32, dt: mlx.mlx_dtype) LaunchConfig {
-    std.debug.assert(rows >= 1 and rows <= 8 and rows * k <= 64 and inter % 512 == 0 and hidden % 8 == 0);
+    std.debug.assert(rows >= 1 and rows <= 16 and rows * k <= 128 and inter % 512 == 0 and hidden % 8 == 0);
     const n_shared = (rows + 3) / 4;
     const slots = rows * k + n_shared;
     var c: LaunchConfig = .{ .grid = .{ 32 * (hidden / 2) * slots, 1, 1 }, .threadgroup = .{ 64, 1, 1 }, .dtype = dt };
@@ -683,9 +690,9 @@ pub fn decDownMrLaunch(rows: u32, k: u32, hidden: u32, inter: u32, dt: mlx.mlx_d
     return c;
 }
 
-/// Exact L2 combine + shared add after `decDownMrLaunch` (`rows` in 1..8): `out` [rows, hidden].
+/// Exact L2 combine + shared add after `decDownMrLaunch` (`rows` in 1..16): `out` [rows, hidden].
 pub fn decCombLaunch(rows: u32, k: u32, hidden: u32, inter: u32, dt: mlx.mlx_dtype) LaunchConfig {
-    std.debug.assert(rows >= 1 and rows <= 8 and hidden % 4 == 0);
+    std.debug.assert(rows >= 1 and rows <= 16 and hidden % 4 == 0);
     const h4: u32 = hidden / 4;
     const tg: u32 = @min(h4, 256);
     var c: LaunchConfig = .{ .grid = .{ h4, rows, 1 }, .threadgroup = .{ tg, 1, 1 }, .dtype = dt };

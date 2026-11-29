@@ -492,7 +492,7 @@ pub fn Experts(comptime G: type, comptime Bk: type, comptime M: type) type {
             const dt = g.dtypeOf(x);
             const rows: u32 = @intCast(g.shapeOf(x).dim(0));
             const k: u32 = @intCast(g.shapeOf(indices).dim(1));
-            if (rows < 2 or rows > 8 or rows * k > 64 or dt != .bfloat16) return null;
+            if (rows < 2 or rows > 16 or rows * k > 128 or dt != .bfloat16) return null;
             if (shared.gate.bits != 4 or shared.up.bits != 4 or shared.down.bits != 4) return null;
             const out = try fusedMrOnGpu(kern, g, x, indices, map, scores, bank, shared, res);
             self.host.fused += rows;
@@ -1500,9 +1500,9 @@ test "glm experts: the resident fused decode launches give the stock route's bit
         std.debug.print("GLM-FUSED kernels at H {d}, N {d}, K {d}: 6 rows, {d} of {d} values differ from the stock route; expert-major: {d} differ from the fused route's bits\n", .{ inst.hidden, inst.inter, k, differ, 6 * inst.hidden, differ_em });
         try std.testing.expectEqual(@as(u32, 0), differ);
         try std.testing.expectEqual(@as(u32, 0), differ_em);
-        // Multi-row deduplicated verify (`dec_up_mr` + `dec_down_mr`) for R = 2, 3, 4, 6, 8 with 0%, ~50%, and 100% expert collisions.
+        // Multi-row deduplicated verify (`dec_up_mr` + `dec_down_mr`) for R = 2, 3, 4, 6, 8, 12, 16 with 0%, ~50%, and 100% expert collisions.
         var differ_mr: u32 = 0;
-        for ([_]u32{ 2, 3, 4, 6, 8 }) |rows| {
+        for ([_]u32{ 2, 3, 4, 6, 8, 12, 16 }) |rows| {
             for (0..3) |pat| {
                 const m = g.mark();
                 defer g.resetTo(m);
@@ -1527,7 +1527,7 @@ test "glm experts: the resident fused decode launches give the stock route's bit
                 const indices = try g.hostArray(std.mem.sliceAsBytes(ids_v), &.{ @intCast(rows), 8 }, .int32);
                 const scores = try g.hostArray(std.mem.sliceAsBytes(w_v), &.{ @intCast(rows), 8 }, .float32);
                 const got_mr = try fusedMrOnGpu(&set.bound, &g, x, indices, map, scores, bank, shared, x);
-                var want_parts: [8]ops.MlxOps.T = undefined;
+                var want_parts: [16]ops.MlxOps.T = undefined;
                 for (0..rows) |r| {
                     const ir: c_int = @intCast(r);
                     const xi = try g.slice(x, &.{ ir, 0 }, &.{ ir + 1, hidden }, &.{ 1, 1 });
