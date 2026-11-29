@@ -17,7 +17,7 @@ pub const selfcheck = @import("trunk_selfcheck.zig");
 const Allocator = std.mem.Allocator;
 
 /// sha256 of kernels/glm_moe_dsa/manifest.json: pins every text.
-pub const manifest_sha256 = "7a8ad4ff009e8696e4becc52ddff42641d4c3ea129f622b43fef8ae6ccc54d0f";
+pub const manifest_sha256 = "07a266dbf57935023e7468e7d0349636703edb99c2d36ab7ee21d61edf0e9647";
 pub const format = "mlx-stream-glm-trunk-kernels-v1";
 const dir = "kernels/";
 
@@ -535,7 +535,7 @@ pub fn headSumMrLaunch(heads: u32, rows: u32, n: u32) LaunchConfig {
     return c;
 }
 
-/// Fused input attention projections (`q_a + kv_a(lat,pe) [+ wk + weights_proj]`) for `rows` in 2..8 (TG=256, 1-barrier double-buf SRAM).
+/// Fused input attention projections (`q_a + kv_a(lat,pe) [+ wk + weights_proj]`) for `rows` in 2..16 (TG=256: zero-barrier L1 for <=4, TG SRAM for >4).
 pub fn vqmvInLaunch(rows: u32, n_qa: u32, n_lat: u32, n_pe: u32, n_wk: u32, n_wp: u32, has_idx: bool, dt: mlx.mlx_dtype) LaunchConfig {
     const n_tot = n_qa + n_lat + n_pe + (if (has_idx) n_wk + n_wp else 0);
     std.debug.assert(n_tot % 2 == 0);
@@ -554,7 +554,7 @@ pub fn vqmvInLaunch(rows: u32, n_qa: u32, n_lat: u32, n_pe: u32, n_wk: u32, n_wp
 }
 
 /// Fused `q_b (+ optional wq_b)` scattering directly into `q_nope [rows, heads, nope]`, `q_pe [1, heads, rows, rope]`,
-/// and `iq [1, iheads, rows, ihd]` for `rows` in 2..8 (TG=256, 1-barrier double-buf SRAM).
+/// and `iq [1, iheads, rows, ihd]` for `rows` in 2..16 (TG=256: zero-barrier L1 for <=4, TG SRAM for >4).
 pub fn vqmvQbLaunch(rows: u32, heads: u32, nope: u32, rope: u32, iheads: u32, ihd: u32, has_idx: bool, dt: mlx.mlx_dtype) LaunchConfig {
     const n_tot = heads * (nope + rope) + (if (has_idx) iheads * ihd else 0);
     std.debug.assert(n_tot % 2 == 0);
@@ -572,7 +572,7 @@ pub fn vqmvQbLaunch(rows: u32, heads: u32, nope: u32, rope: u32, iheads: u32, ih
     return c;
 }
 
-/// The verify's projection of `rows` rows over an `[n, h]` weight (TG=256, 1-barrier double-buf SRAM, half-unpacked NR=2, optional res add).
+/// The verify's projection of `rows` rows over an `[n, h]` weight (TG=256: zero-barrier L1 for <=4, TG SRAM for >4, optional res add).
 pub fn vqmvLaunch(rows: u32, n: u32, dt: mlx.mlx_dtype) LaunchConfig {
     std.debug.assert(n % 8 == 0);
     var c: LaunchConfig = .{ .grid = .{ 256 * ((n + 15) / 16), 1, 1 }, .threadgroup = .{ 256, 1, 1 }, .dtype = dt };

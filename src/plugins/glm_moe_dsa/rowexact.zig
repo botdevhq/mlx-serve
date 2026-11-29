@@ -690,7 +690,7 @@ test "glm verify breakdown: exact 78-layer GPU time split on GLM-5.3 shapes for 
         const yw = try g.quantizedMatmul(xw, lm[0], lm[1], lm[2], true, 4, 64, .affine);
         try g.evalAll(&.{yw});
     }
-    for ([_]u32{ 1, 3, 4 }) |rows| {
+    for ([_]u32{ 1, 3, 4, 8 }) |rows| {
         const rn: c_int = @intCast(rows);
         const x_h = try g.zeros(&.{ rn, 6144 }, .bfloat16);
         const x_q = try g.zeros(&.{ rn, 2048 }, .bfloat16);
