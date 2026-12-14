@@ -61,7 +61,7 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernel, ly: *co
     const topk: usize = @intCast(is[1]);
     const k: usize = @intCast(hs[1]);
     const bits = gu.qp.bits;
-    if (rows < 1 or rows > decode.rowsCap() or topk < 1 or rows * topk > 64 or k % 1024 != 0) return null;
+    if (rows < 1 or rows > decode.max_rows or topk < 1 or rows * topk > 64 or k % 1024 != 0) return null;
     const gs = gu.qp.group_size;
     if (gu.qp.mode != .affine or (gs != 64 and gs != 128) or (bits != 2 and bits != 3) or gw[2] != ci(k * bits / 32) or @rem(gw[1], 2) != 0) return null;
     if (sgu.qp.mode != .mxfp8 or sgu.qp.bits != 8 or sgu.qp.group_size != 32) return null;
@@ -140,7 +140,7 @@ const MoeUp = struct {
     pub const Params = struct { bits: u32, gs: u32 = 64, experts: usize = 8, lim: f64 = 10 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > decode.rowsCap() or s.n == 0 or s.k == 0 or s.k % 1024 != 0) return null;
+        if (s.rows == 0 or s.rows > decode.max_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0) return null;
         var g = metal.Geometry{ .grid = .{ ci(32 * s.n * (TOPK * s.rows + 1)), 1, 1 }, .tg = .{ tg_threads, 1, 1 } };
         g.out(&.{ ci(s.rows), TOPK + 1, ci(s.n) }, act);
         g.int("R", s.rows);
@@ -486,6 +486,7 @@ fn equivalence(lo: usize, hi: usize, li: usize, bits: u32, affine: ?u32) !void {
 }
 
 test "dsv41 dec moe_up: 2-bit routed experts, rows 1 2 4 6, against today's path and f32 truth" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try equivalence(20, 25, 20, 2, null);
 }
 
@@ -520,7 +521,7 @@ test "dsv41 dec moe_up: the declared launch is the wrapper's, byte for byte" {
 }
 
 test "dsv41 dec moe_up: formats and shapes it does not serve are declined" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 16, .ctx = 0 });
     defer fx.deinit();
@@ -530,11 +531,11 @@ test "dsv41 dec moe_up: formats and shapes it does not serve are declined" {
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     const k = m.cfg.hidden_size;
-    var ids: [(decode.max_rows + 1) * 6]u32 = undefined;
+    var ids: [42]u32 = undefined;
     for (&ids, 0..) |*e, i| e.* = @intCast(i % 6);
-    const ws: [(decode.max_rows + 1) * 6]f32 = @splat(0.1);
+    const ws: [42]f32 = @splat(0.1);
     var served: ?A = null;
-    for ([_]usize{ 2, decode.max_rows + 1 }) |rows| {
+    for ([_]usize{ 2, 7 }) |rows| {
         const h2 = try sc.keep(try fx.normal(&.{ ci(rows), ci(k) }, .bfloat16, 0, 1));
         const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), 6 }, 2, .uint32));
         const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), 6 }, 2, .float32));
@@ -837,7 +838,7 @@ pub fn firstCallMs(ctx: anytype) !f64 {
 }
 
 test "dsv41 dec moe_up: ubench, R = 1 and 6 against today's chain (DSV41_DEC_UBENCH)" {
-    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     for ([_]u32{ 2, 3 }) |bits| for ([_][2]usize{ .{ 1, 0 }, .{ 6, 0 }, .{ 6, 1 } }) |case| {
         const rows = case[0];

@@ -156,6 +156,8 @@ pub fn computeQuantParams(model: QuantParams, w: mlx.mlx_array, sc: mlx.mlx_arra
 
     // A GGUF weight's scales are its ggml type sentinel (`sdk/quant/gguf` kernels.infoOf): no geometry to solve.
     if (mlx.mlx_array_dtype(sc) == .bool_) return .{ .bits = model.bits, .group_size = model.group_size, .mode = .gguf };
+    // A FITQ 1.0 weight's scales are its handle sentinel (`sdk/quant/fitq` registry.claims): no geometry to solve.
+    if (mlx.mlx_array_dtype(sc) == .int64 and s_shape.len == 1 and s_shape[0] == 2) return .{ .bits = 0, .group_size = 0, .mode = .fitq };
     if (mlx.mlx_array_dtype(sc) == .uint8) {
         if (model.mode != .affine) {
             // A per-tensor override can live INSIDE the fp family: LFM2.5-2.6B-MLX's
@@ -219,6 +221,8 @@ pub const QuantMode = enum {
     /// Raw ggml blocks (src/sdk/quant/gguf). Never reaches an MLX quantized op:
     /// the per-tensor type rides on the weight, see `mlx_gguf.kernels.Info`.
     gguf,
+    /// FITQ 1.0 trellis-coded / plain8 / mixed-width MoE blocks (src/sdk/quant/fitq).
+    fitq,
 
     pub fn fromString(name: []const u8) ?QuantMode {
         return std.meta.stringToEnum(QuantMode, name);
@@ -232,6 +236,7 @@ pub const QuantMode = enum {
             .mxfp4 => "mxfp4",
             .mxfp8 => "mxfp8",
             .gguf => "gguf",
+            .fitq => "fitq",
         };
     }
 

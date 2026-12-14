@@ -91,6 +91,7 @@ pub const Geo = struct {
 pub const GatedAttention = struct {
     pub const kind: block.Kind = .mixer;
     pub const supports_batched_rows = true;
+    pub const serves_bidirectional = true;
     pub const Weights = struct {
         q: Proj,
         k: Proj,
@@ -183,6 +184,19 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
         };
         k_rope = try g.adopt(pair[1]);
     }
+    // The hd-128 wide sibling serves verify widths; YaRN's factor rides the SCALED mscale table as at s==1.
+    if (q_rope == null and fusable and hd == 128 and s <= 32) blk: {
+        const tree_rows: ?c_int = if (c.tree) |t| t.attn.max_depth + 1 else null;
+        var ang = qk_rope.angles(c, w.angles, family, rd, geo.base(), geo.yarn_freqs, off, tree_rows orelse s, 1.0, geo.rope_scale) catch break :blk;
+        if (c.tree) |t| ang = try g.reshape(try g.take(try g.reshape(ang, &.{ tree_rows.?, rd }), t.attn.depth, 0), &.{s * rd});
+        const ms: ?Array = if (geo.yarn_mscale.ctx != null) geo.yarn_mscale else null;
+        const pair = (qk_norm_rope.fusedQkNormRope128Wide(g.s, queries, k_r, w.q_norm, w.k_norm, ang, ms, c.shared.eps_arr, h, kvh, s, rd) catch null) orelse break :blk;
+        q_rope = g.adopt(pair[0]) catch |e| {
+            _ = mlx.mlx_array_free(pair[1]);
+            return e;
+        };
+        k_rope = try g.adopt(pair[1]);
+    }
     // The hd-256 kernel serves decode and verify widths; YaRN's factor rides the angle rows. A tree row sits at the
     // slot's position + its depth.
     if (q_rope == null and fusable and hd == 256 and s <= 32) blk: {
@@ -234,7 +248,8 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     var view = try kv.append(c, k, v, 0);
     defer kv.release(c, &view);
     const dv = kv.dense(view);
-    const mode: []const u8 = if (c.wide()) "causal" else "";
+    const causal = c.wide() and !c.bidirectional;
+    const mode: []const u8 = if (causal) "causal" else "";
     const none = Array{ .ctx = null };
     var out: ?Array = null;
     // A tree's rows read their own ancestors' keys only (the packed kernels read a chain).
@@ -248,12 +263,12 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     if (out) |o| return o;
     if (try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, null)) |o| return o;
     if (try row_exact.attend(c.row_exact, g, q, dv.k, dv.v, scale, s)) |o| return o;
-    if (c.wide()) {
+    if (causal) {
         if (try own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0))) |o| return o;
         if (try own(g, try sdpa.splitCausalSdpa(g.s, q, dv.k, dv.v, scale))) |o| return o;
         return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "causal", none, none, sdpa.sdpaForceFused(q, dv.k) });
     }
-    return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "", none, none, false });
+    return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "", none, none, c.wide() and sdpa.sdpaForceFused(q, dv.k) });
 }
 
 fn batchedRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array {

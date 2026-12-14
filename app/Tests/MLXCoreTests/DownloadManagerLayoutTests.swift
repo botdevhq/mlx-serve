@@ -348,11 +348,9 @@ final class DownloadManagerLayoutTests: XCTestCase {
 
     // MARK: - GGUF classification & discovery
 
-    func testGgufModelTypeRoutesDsv4ToDs4AndOthersToLlama() {
-        // DeepSeek-V4-Flash → ds4 engine (case-insensitive).
-        XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "DeepSeek-V4-Flash-Q4_K_M.gguf"), "deepseek_v4")
-        XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "deepseek-v4-flash-bf16.gguf"), "deepseek_v4")
-        // Any other GGUF → llama.cpp engine ("gguf").
+    func testGgufModelTypeRoutesEveryGgufToLlama() {
+        // Every GGUF → llama.cpp engine ("gguf"), DeepSeek-V4-Flash included.
+        XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "DeepSeek-V4-Flash-Q4_K_M.gguf"), "gguf")
         XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "qwen2.5-0.5b-instruct-q4_k_m.gguf"), "gguf")
         XCTAssertEqual(DownloadManager.ggufModelType(forBasename: "Meta-Llama-3.1-8B-Instruct.Q4_K_M.gguf"), "gguf")
         // Not a GGUF → nil (won't be surfaced via the GGUF fast-path).
@@ -402,9 +400,9 @@ final class DownloadManagerLayoutTests: XCTestCase {
         XCTAssertFalse(unknown.isChatPickable)
     }
 
-    func testLfm2MoeKolibriAndFlintAreChatPickable() {
-        // LFM2.5-8B-A1B / 24B-A2B ship "lfm2_moe", Kolibri-1 "kolibri1", Recursive Flint "flint"; the server serves all three.
-        for mt in ["lfm2_moe", "kolibri1", "flint"] {
+    func testLfm2MoeAndFlintAreChatPickable() {
+        // LFM2.5-8B-A1B / 24B-A2B ship "lfm2_moe", Recursive Flint "flint"; the server serves both.
+        for mt in ["lfm2_moe", "flint"] {
             let m = LocalModel(
                 id: "test:\(mt)", name: mt, path: "/tmp/\(mt)",
                 sizeFormatted: "1 GB", modelType: mt, source: .custom, kind: .base

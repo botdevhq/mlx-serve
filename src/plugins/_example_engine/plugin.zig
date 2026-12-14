@@ -1,6 +1,6 @@
 //! The example engine plugin, built from the kit as a dylib: a whole engine of its own (`kit.abi.engine`) for the
 //! models it names. It never calls MLX and runs its own thread: the server hands it requests and renders its tokens,
-//! as it does for the in-tree ds4 (raw Metal) and llama.cpp. This one streams `config.reply`; a real engine runs its
+//! as it does for the in-tree llama.cpp. This one streams `config.reply`; a real engine runs its
 //! runtime in `round`. `mlx-serve plugin new <name> --engine` copies this folder.
 
 const std = @import("std");
@@ -34,7 +34,17 @@ pub const table = abi.Engine{
     .token_bytes = null,
     .chat_template = null,
     .render = null,
+    .context_for = &contextFor,
 };
+
+/// The most it holds, prompt + reply.
+const window = 4096;
+
+/// What `open` holds for `o`, answered before any open: the host's `/v1/models` row shows it unloaded.
+fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+    out.* = if (o.context > 0) @min(o.context, window) else window;
+    return .{};
+}
 
 const gpa = std.heap.c_allocator;
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -86,7 +96,7 @@ fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
     return .{};
 }
 
-fn open(_: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     const st = gpa.create(State) catch {
         out.* = .{ .code = .failed, .why = abi.span(u8, "out of memory") };
         return null;
@@ -105,7 +115,7 @@ fn open(_: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
         .version = abi.span(u8, version),
         .caps = caps,
         .threading = .own_thread,
-        .context_window = 4096,
+        .context_window = if (o.context > 0) @min(o.context, window) else window,
         .max_concurrent = max_concurrent,
         .embedding_dims = 0,
         .eos = .{},

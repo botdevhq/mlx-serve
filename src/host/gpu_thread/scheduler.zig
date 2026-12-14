@@ -30,9 +30,13 @@ const EmbedRequest = requests.EmbedRequest;
 const LoadRequest = requests.LoadRequest;
 const GenRequest = requests.GenRequest;
 const UnloadRequest = requests.UnloadRequest;
+const CacheExportRequest = requests.CacheExportRequest;
+const CacheExportOutcome = requests.CacheExportOutcome;
+const CacheImportRequest = requests.CacheImportRequest;
+const CacheImportOutcome = requests.CacheImportOutcome;
 
 /// Most slots one batched decode tick advances.
-pub const MAX_BATCH_GROUP = 32;
+pub const MAX_BATCH_GROUP = @import("../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 
 /// Why a slot decodes serially beside company (`decode_serial_total{reason}`).
 pub const BatchVerdict = enum {
@@ -47,6 +51,8 @@ pub const BatchVerdict = enum {
     pad_waste,
     /// A spoken reply: one row a slot, its frames drawn between forwards.
     speech,
+    /// The request names a `--lora-module` adapter: one forward serves one adapter, so it decodes alone.
+    adapter,
 };
 
 /// Options for re-clamping the hot-cache budgets after residency changed.
@@ -187,12 +193,6 @@ pub const Scheduler = struct {
     mtp_head_kv_quant: bool,
     mtp_depth: u32,
     llama: LlamaSettings,
-    /// Launch-flag ds4 speculative settings, retained for cold loads (same
-    /// class as `mtp_enabled` above — `--no-ds4-mtp` / `--dspark` must
-    /// survive an on-demand GGUF load, not just the `--model` primary).
-    ds4_mtp: bool,
-    ds4_dspark: bool,
-    ds4_ssd_streaming: bool,
     /// `--ane-prefill`, retained for cold loads (same class as `mtp_enabled`).
     ane_prefill: bool,
     ane: bool,
@@ -204,7 +204,7 @@ pub const Scheduler = struct {
     /// started probing `<model_dir>/drafter` at load: without it here, a server
     /// launched with speculation off re-enabled it on every model switched to.
     /// `drafter_dir` is the launch `--drafter` path and `primary_model_dir` the
-    /// `--model` it belongs to — see `coldLoadDrafterDir` for why it is not
+    /// `--model` (or headless `--dist-model`) it belongs to — see `coldLoadDrafterDir` for why it is not
     /// simply copied across.
     no_drafter: bool,
     drafter_dir: []const u8,
@@ -271,6 +271,10 @@ pub const Scheduler = struct {
     digest_mu: std.Io.Mutex = .init,
 
     max_concurrent: u32,
+    /// The launch's `--no-batched-decode` (`LoadParams`), read by admission.
+    no_batched_decode: bool,
+    /// The launch's cache transfer (`LoadParams.cache_transfer`): a load then hashes its pack for peers.
+    cache_transfer: bool = false,
     /// Phase A7 test hook: when true, `runDecodeTick` forces the batched
     /// kernel even at `active.len == 1`. Set via the `MLX_SERVE_FORCE_BATCHED`
     /// environment variable (`=1` to enable). Test-only — production uses
@@ -296,6 +300,8 @@ pub const Scheduler = struct {
     /// Pending embedding requests (encoder-only models). Same shape as
     /// vision_queue; serviced inline between decode ticks.
     embed_queue: std.ArrayList(*EmbedRequest),
+    cache_export_queue: std.ArrayList(*CacheExportRequest) = .empty,
+    cache_import_queue: std.ArrayList(*CacheImportRequest) = .empty,
     /// Phase D: pending cold-load requests. Conn threads post here via
     /// `scheduler.ensureLoaded`; the inference thread drains between ticks
     /// (load runs after cleanup + vision/embed, before prefill). Multiple
@@ -368,7 +374,7 @@ pub const Scheduler = struct {
     /// The batch the inference thread took out of `pending` and is prefilling (`queue_mu`): in
     /// neither queue, so `cancelAllInFlight` reads it here or SIGTERM waits out the whole prefill.
     /// Live entries are `[prefilling_from, n_prefilling)`; each holds `in_pass` while listed.
-    prefilling: [16]*Slot = undefined,
+    prefilling: [MAX_BATCH_GROUP]*Slot = undefined,
     prefilling_from: usize = 0,
     n_prefilling: usize = 0,
     started: std.atomic.Value(bool),
@@ -424,6 +430,10 @@ pub const Scheduler = struct {
         return mlx_engine.unloadModelIfIdle(self, id, window_ms);
     }
 
+    pub fn unloadModelOnlyIfIdle(self: *Scheduler, id: []const u8) !void {
+        return mlx_engine.unloadModelOnlyIfIdle(self, id);
+    }
+
     /// Runs a media job on the GPU thread; returns when it is done.
     pub fn runGeneration(self: *Scheduler, req: *GenRequest) !void {
         return mlx_engine.runGeneration(self, req);
@@ -435,6 +445,14 @@ pub const Scheduler = struct {
 
     pub fn encodeVision(self: *Scheduler, req: *VisionEncodeRequest) !mlx.mlx_array {
         return mlx_engine.encodeVision(self, req);
+    }
+
+    pub fn exportCache(self: *Scheduler, req: *CacheExportRequest) !CacheExportOutcome {
+        return mlx_engine.exportCache(self, req);
+    }
+
+    pub fn importCache(self: *Scheduler, req: *CacheImportRequest) !CacheImportOutcome {
+        return mlx_engine.importCache(self, req);
     }
 };
 

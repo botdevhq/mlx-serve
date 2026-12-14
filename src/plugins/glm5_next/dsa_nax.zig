@@ -83,7 +83,6 @@ const SPARSE_NAX_SOURCE = kernelSource("plugins/glm5_next/kernels/dsa_sparse_nax
 
 var sparse_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sparse_rope_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var sparse_rope64_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sparse_engaged = false;
 var sparse_rope_engaged = false;
 
@@ -126,8 +125,7 @@ fn sparse(s: mlx.mlx_stream, q_abs: mlx.mlx_array, q_pe: ?mlx.mlx_array, latent:
         if (ks.len != 4 or ks[0] != 1 or ks[1] != 1 or ks[2] != k or ks[3] != 64) return null;
         if (mlx.mlx_array_dtype(q_pe.?) != dt or mlx.mlx_array_dtype(k_pe.?) != dt) return null;
     }
-    const rope64 = rope and h == 64;
-    const slot = if (rope64) &sparse_rope64_kernel else if (rope) &sparse_rope_kernel else &sparse_kernel;
+    const slot = if (rope) &sparse_rope_kernel else &sparse_kernel;
     const kern = slot.* orelse blk: {
         const ins_plain = [_][*:0]const u8{ "q", "kv", "idx", "params", "scale" };
         const ins_rope = [_][*:0]const u8{ "q", "qpe", "kv", "pe", "idx", "params", "scale" };
@@ -137,9 +135,7 @@ fn sparse(s: mlx.mlx_stream, q_abs: mlx.mlx_array, q_pe: ?mlx.mlx_array, latent:
         defer _ = mlx.mlx_vector_string_free(iv);
         const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
         defer _ = mlx.mlx_vector_string_free(ov);
-        const kn = if (rope64)
-            mlx.mlx_fast_metal_kernel_new("msv_dsa_sparse_mla_rope64_nax", iv, ov, "#define MSV_DSA_ROPE\n#define MSV_DSA_64H\n" ++ SPARSE_NAX_SOURCE, SPARSE_NAX_HEADER, true, false)
-        else if (rope)
+        const kn = if (rope)
             mlx.mlx_fast_metal_kernel_new("msv_dsa_sparse_mla_rope_nax", iv, ov, "#define MSV_DSA_ROPE\n" ++ SPARSE_NAX_SOURCE, SPARSE_NAX_HEADER, true, false)
         else
             mlx.mlx_fast_metal_kernel_new("msv_glm5_sparse_mla_nax", iv, ov, "#define MSV_DSA_TWO_P\n" ++ SPARSE_NAX_SOURCE, SPARSE_NAX_HEADER, true, false);
@@ -170,13 +166,8 @@ fn sparse(s: mlx.mlx_stream, q_abs: mlx.mlx_array, q_pe: ?mlx.mlx_array, latent:
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ h, l, 512 }, 3, dt));
-    if (rope64) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, l * 512, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 512, 1, 1));
-    } else {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, l * 256, @divExact(h, 32), 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, l * 256, @divExact(h, 32), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     const iv = mlx.mlx_vector_array_new_data(&arrays, n);
     defer _ = mlx.mlx_vector_array_free(iv);

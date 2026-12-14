@@ -13,16 +13,14 @@ const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const finishSlot = @import("../finish.zig").finishSlot;
+const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const batchedTickAction = @import("../spec/mtp_groups.zig").batchedTickAction;
 const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
+const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
-const publishSpeculativeBlock = @import("../spec/wiring.zig").publishSpeculativeBlock;
-const capAcceptedForTokenBudget = @import("../spec/verify.zig").capAcceptedForTokenBudget;
-const specDecodeUnsupported = @import("../spec/verify.zig").specDecodeUnsupported;
-const mlx_stream = @import("../modules/stream.zig");
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
@@ -54,7 +52,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // The forward records its attention and MoE arms on qwen4_exp's trunk.
     const plain_trunk = xfm_ptr.qwen4Trunk();
     const observe_plain = Planner.enabled() and plain_trunk != null and N <= Planner.MAX_ROWS;
-    var price_watch = io_util.Stopwatch.init(active[0].io);
+    var price_watch = io_util.Stopwatch.init(if (active[0].legacy_gen) |*g| g.timer.io else active[0].io);
     var price_key: group_cost_mod.GroupShape = .{};
     var price_clean = observe_plain;
     if (observe_plain) {
@@ -67,6 +65,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             const gen = &slot.legacy_gen.?;
             if (gen.has_pending_logits or gen.has_pending_token or slot.planner_plain_transition or slot.mtp_plain_tick) price_clean = false;
         }
+        price_clean = price_clean and tickPriceable(active);
     }
     defer if (observe_plain) {
         plain_trunk.?.cost_trace_active = false;
@@ -124,11 +123,6 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
     if (live_n == 0) return;
     const batch = live[0..live_n];
-
-    if (xfm_ptr.mlx_stream_ext) |m| {
-        try runMlxStreamBatchedTick(sch, xfm_ptr, m, batch);
-        return;
-    }
 
     // Build inputs.
     const next_tokens = try allocator.alloc(u32, live_n);
@@ -222,6 +216,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
 
     // Sample per slot, emit prev id, set new next_token_id.
+    var finishers: [MAX_BATCH_GROUP]struct { slot: *Slot, reason: []const u8 } = undefined;
+    var n_fin: usize = 0;
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
         const act = batchedTickAction(slot.cancelled.load(.acquire));
@@ -255,21 +251,53 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         }
 
         if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-            finishSlot(sch, slot, "stop");
+            finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
+            n_fin += 1;
             continue;
         }
         if (gen.next_token_id == 0) {
             gen.consecutive_pad += 1;
             if (gen.consecutive_pad >= 3) {
-                finishSlot(sch, slot, "stop");
+                finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
+                n_fin += 1;
                 continue;
             }
         } else {
             gen.consecutive_pad = 0;
         }
         if (slot.completion_tokens >= slot.max_tokens) {
-            finishSlot(sch, slot, "length");
+            finishers[n_fin] = .{ .slot = slot, .reason = "length" };
+            n_fin += 1;
             continue;
+        }
+    }
+    if (n_fin > 0) {
+        // When many slots finish on the same tick against a RAM-only hot cache, earlier commits
+        // past the cache's entry or byte capacity would be evicted before any later request can
+        // observe them. Size each eligible finisher individually from newest to oldest so a large
+        // final slot never drops smaller entries that still fit beside it.
+        var do_commit: [MAX_BATCH_GROUP]bool = @splat(true);
+        if (n_fin > 1) {
+            if (finishers[0].slot.prefix_cache) |hc| {
+                if (hc.disk == null) {
+                    const commitSlotEligible = @import("../commit.zig").commitSlotEligible;
+                    var slot_bytes: [MAX_BATCH_GROUP]u64 = @splat(0);
+                    var eligible: [MAX_BATCH_GROUP]bool = @splat(false);
+                    for (finishers[0..n_fin], 0..) |f, idx| {
+                        eligible[idx] = commitSlotEligible(f.slot);
+                        if (!eligible[idx]) continue;
+                        var b = f.slot.cache.residentBytes();
+                        if (f.slot.ssm_entries) |ents| for (ents) |*e| {
+                            b += transformer_mod.ssmEntryBytes(e);
+                        };
+                        slot_bytes[idx] = b;
+                    }
+                    selectSameTickCommits(hc.max_entries, hc.max_kv_bytes, slot_bytes[0..n_fin], eligible[0..n_fin], do_commit[0..n_fin]);
+                }
+            }
+        }
+        for (finishers[0..n_fin], 0..) |f, idx| {
+            finishSlotWithCommit(sch, f.slot, f.reason, do_commit[idx]);
         }
     }
     if (price_clean and live_n == N) {
@@ -286,141 +314,38 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
 }
 
-/// Multi-slot batched decode tick for `mlx_stream_ext` (GLM-5.3): runs `2..max_slots` active slots in one
-/// `forwardBatchedSlots` pass while keeping each slot's drafter stashes contiguous for instant solo spec resume.
-fn runMlxStreamBatchedTick(sch: *Scheduler, xfm_ptr: *Transformer, m: *mlx_stream.Model, batch: []*Slot) !void {
-    var ready: [MAX_BATCH_GROUP]*Slot = undefined;
-    var ready_n: usize = 0;
-    for (batch) |slot| {
-        const gen = &slot.legacy_gen.?;
-        if (gen.done or try gen.checkStop()) {
-            slot.completion_tokens = gen.completion_tokens;
-            finishSlot(sch, slot, gen.finish_reason);
-            continue;
-        }
-        ready[ready_n] = slot;
-        ready_n += 1;
+/// Select which same-tick finishers survive in a RAM-only hot cache without immediately evicting
+/// each other, sizing each eligible slot individually from newest to oldest.
+pub fn selectSameTickCommits(max_entries: u32, max_kv_bytes: u64, slot_bytes: []const u64, eligible: []const bool, out: []bool) void {
+    @memset(out, false);
+    if (max_entries == 0) return;
+    var kept: usize = 0;
+    var used_bytes: u64 = 0;
+    var idx = slot_bytes.len;
+    while (idx > 0 and kept < max_entries) {
+        idx -= 1;
+        if (!eligible[idx]) continue;
+        const b = slot_bytes[idx];
+        if (max_kv_bytes > 0 and kept > 0 and used_bytes +| b > max_kv_bytes) continue;
+        out[idx] = true;
+        kept += 1;
+        used_bytes +|= b;
     }
-    if (ready_n == 0) return;
-    if (ready_n == 1) {
-        try runSingleDecodeTick(sch, ready[0]);
-        return;
-    }
+}
 
-    const max_b: usize = @min(@as(usize, mlx_stream.maxSlots(m)), MAX_BATCH_GROUP);
-    const can_batch_spec = mlx_stream.batchesSpec(m);
-    const spec_max_b: usize = @min(max_b, 4);
-    var slot_ids: [MAX_BATCH_GROUP]u32 = undefined;
-    var next_toks: [MAX_BATCH_GROUP]u32 = undefined;
-    var out_logits: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
-    var sample_params: [MAX_BATCH_GROUP]generate_mod.SamplingParams = undefined;
-    var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
-    var allocs: [MAX_BATCH_GROUP]std.mem.Allocator = undefined;
-    var caps: [MAX_BATCH_GROUP]u32 = undefined;
-    var rounds: [MAX_BATCH_GROUP]mlx_stream.Model.DraftRound = undefined;
+test "selectSameTickCommits: sizes each slot individually so a large final finisher keeps smaller entries that fit" {
+    // 3 slots of different sizes [100, 100, 900] in a 1000-byte cache: newest (900) + middle (100) fit; oldest (100) exceeds 1000.
+    var out3: [3]bool = undefined;
+    selectSameTickCommits(4, 1000, &.{ 100, 100, 900 }, &.{ true, true, true }, &out3);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true }, &out3);
 
-    var off: usize = 0;
-    while (off < ready_n) {
-        const cap_b = if (can_batch_spec and ready_n - off <= spec_max_b) spec_max_b else max_b;
-        const chunk_n = @min(cap_b, ready_n - off);
-        const sub = ready[off .. off + chunk_n];
-        if (chunk_n == 1) {
-            try runSingleDecodeTick(sch, sub[0]);
-            off += 1;
-            continue;
-        }
-        var all_spec = can_batch_spec and chunk_n <= spec_max_b;
-        if (all_spec) {
-            for (sub) |slot| {
-                const gen = &slot.legacy_gen.?;
-                if (!slot.enable_mtp or !gen.dspark_enabled or gen.has_pending_logits or gen.has_pending_token or specDecodeUnsupported(gen.sampling, gen.logprobs_n)) {
-                    all_spec = false;
-                    break;
-                }
-            }
-        }
-        if (all_spec) {
-            for (sub, 0..) |slot, i| {
-                const gen = &slot.legacy_gen.?;
-                slot_ids[i] = gen.ctx.plugin_slot;
-                next_toks[i] = gen.next_token_id;
-                allocs[i] = slot.allocator;
-                caps[i] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
-            }
-            try mlx_stream.roundBatch(m, slot_ids[0..chunk_n], allocs[0..chunk_n], next_toks[0..chunk_n], caps[0..chunk_n], rounds[0..chunk_n]);
-            for (sub, 0..) |slot, i| {
-                const gen = &slot.legacy_gen.?;
-                const r = rounds[i];
-                const pos = mlx_stream.position(m, slot.ctx.plugin_slot);
-                slot.cache.step = pos;
-                const committed = (gen.commitDsparkRound(slot.allocator, .{
-                    .tokens = r.tokens,
-                    .accepted = r.accepted,
-                    .next_token = r.next_token,
-                }, pos) catch |err| {
-                    slot.markError(@errorName(err));
-                    continue;
-                }).?;
-                defer slot.allocator.free(committed.tokens);
-                publishSpeculativeBlock(sch, slot, gen, committed.tokens);
-            }
-            off += chunk_n;
-            continue;
-        }
-        for (sub, 0..) |slot, i| {
-            const gen = &slot.legacy_gen.?;
-            slot_ids[i] = gen.ctx.plugin_slot;
-            next_toks[i] = gen.next_token_id;
-        }
-        try mlx_stream.stepBatch(m, slot_ids[0..chunk_n], next_toks[0..chunk_n], xfm_ptr.s, out_logits[0..chunk_n]);
-        defer for (out_logits[0..chunk_n]) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        for (sub) |slot| {
-            const pos = mlx_stream.position(m, slot.ctx.plugin_slot);
-            slot.cache.step = pos;
-            slot.legacy_gen.?.ctx.cache.step = pos;
-        }
-        for (sub, 0..) |slot, i| sample_params[i] = slot.legacy_gen.?.sampling;
-        try generate_mod.sampleRows(sample_ids[0..chunk_n], out_logits[0..chunk_n], sample_params[0..chunk_n], xfm_ptr.s);
-        for (sub, 0..) |slot, i| slot.legacy_gen.?.sampling.draw = sample_params[i].draw;
+    // Entry-count cap respected even when byte budget is unlimited (0).
+    var out4: [4]bool = undefined;
+    selectSameTickCommits(2, 0, &.{ 100, 100, 100, 100 }, &.{ true, true, true, true }, &out4);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, &out4);
 
-        for (sub, 0..) |slot, i| {
-            const gen = &slot.legacy_gen.?;
-            const act = batchedTickAction(slot.cancelled.load(.acquire));
-            const sampled: ?i32 = if (act.publish) sample_ids[i] else null;
-
-            const emit = gen.next_token_id;
-            gen.generated_ids.append(slot.allocator, emit) catch |err| {
-                slot.markError(@errorName(err));
-                continue;
-            };
-            gen.advanceStep(1);
-            if (emit != 0) slot.was_pad_only = false;
-            const val = sampled orelse continue;
-            gen.next_token_id = @intCast(val);
-
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-
-            if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-                finishSlot(sch, slot, "stop");
-                continue;
-            }
-            if (gen.next_token_id == 0) {
-                gen.consecutive_pad += 1;
-                if (gen.consecutive_pad >= 3) {
-                    finishSlot(sch, slot, "stop");
-                    continue;
-                }
-            } else {
-                gen.consecutive_pad = 0;
-            }
-            if (slot.completion_tokens >= slot.max_tokens) {
-                finishSlot(sch, slot, "length");
-                continue;
-            }
-        }
-        off += chunk_n;
-    }
+    // Ineligible final slot does not consume budget; a single entry larger than budget still commits.
+    var out_inel: [3]bool = undefined;
+    selectSameTickCommits(2, 500, &.{ 200, 900, 100 }, &.{ true, true, false }, &out_inel);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &out_inel);
 }

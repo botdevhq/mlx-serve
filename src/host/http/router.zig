@@ -3,6 +3,7 @@
 const request_options = @import("../api/request_options.zig");
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const startup_work = @import("../../sdk/util/startup_work.zig");
 const log = @import("../../sdk/util/log.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const instr = @import("../metrics/metrics.zig");
@@ -48,8 +49,14 @@ const handleStatusPage = @import("../api/props.zig").handleStatusPage;
 const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
 const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
-const handleChatCompletions = @import("../api/chat_completions.zig").handleChatCompletions;
-const handleCompletions = @import("../api/completions.zig").handleCompletions;
+const handleChatCompletions = chat_completions_api.handleChatCompletions;
+pub const chat_completions_api = @import("../api/chat_completions.zig");
+pub const completions_api = @import("../api/completions.zig");
+pub const anthropic_api = @import("../api/anthropic.zig");
+const handleCompletions = completions_api.handleCompletions;
+const handleCacheImport = @import("../api/cache_transfer.zig").handleCacheImport;
+const handleCacheExportRoute = @import("../api/cache_transfer.zig").handleExportRoute;
+const cache_rdma = @import("../api/cache_rdma.zig");
 const sendResponse = @import("respond.zig").sendResponse;
 const sendResponseQuiet = @import("respond.zig").sendResponseQuiet;
 const logHttpRequest = @import("respond.zig").logHttpRequest;
@@ -58,6 +65,8 @@ const logSafeBody = @import("respond.zig").logSafeBody;
 const findHeaderValue = @import("request.zig").findHeaderValue;
 const apiKeyGateApplies = @import("auth.zig").apiKeyGateApplies;
 const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+const checkCacheTransferAuth = @import("auth.zig").checkCacheTransferAuth;
+const sendCacheTransferDenial = @import("auth.zig").sendCacheTransferDenial;
 const lanGateApplies = @import("../lan/http.zig").lanGateApplies;
 const isTunneledRequest = @import("../lan/http.zig").isTunneledRequest;
 const lanShareDenial = @import("../lan/http.zig").lanShareDenial;
@@ -77,12 +86,13 @@ const sendUnauthorized = @import("auth.zig").sendUnauthorized;
 const sendEnsureLoadedError = @import("errors.zig").sendEnsureLoadedError;
 const sendErrorResponse = @import("errors.zig").sendErrorResponse;
 const ablation = @import("../api/ablation.zig");
-const sendAnthropicError = @import("../api/anthropic.zig").sendAnthropicError;
-const handleAnthropicMessages = @import("../api/anthropic.zig").handleAnthropicMessages;
-const handleResponsesGet = @import("../api/responses/handler.zig").handleResponsesGet;
-const handleResponsesDelete = @import("../api/responses/handler.zig").handleResponsesDelete;
-const handleResponsesCompact = @import("../api/responses/handler.zig").handleResponsesCompact;
-const handleResponses = @import("../api/responses/handler.zig").handleResponses;
+const sendAnthropicError = anthropic_api.sendAnthropicError;
+const handleAnthropicMessages = anthropic_api.handleAnthropicMessages;
+pub const responses = @import("../api/responses/handler.zig");
+const handleResponsesGet = responses.handleResponsesGet;
+const handleResponsesDelete = responses.handleResponsesDelete;
+const handleResponsesCompact = responses.handleResponsesCompact;
+const handleResponses = responses.handleResponses;
 const handleResponsesWebSocket = @import("../api/responses/ws.zig").handleResponsesWebSocket;
 
 /// Every path `handleConnection` dispatches. Kept beside the chain rather than
@@ -116,6 +126,8 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/audio/sound-generations",
     "/v1/audio/speech",
     "/v1/audio/transcriptions",
+    "/v1/cache/export",
+    "/v1/cache/import",
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/decisions",
@@ -130,6 +142,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/models/rescan",
     "/v1/providers",
     "/v1/providers/reload",
+    "/v1/recall",
     "/v1/responses",
     "/v1/responses/compact",
     "/v1/unload-model",
@@ -142,6 +155,13 @@ fn routeExists(path: []const u8) bool {
     if (std.mem.startsWith(u8, path, "/v1/responses/")) return true;
     for (ROUTE_PATHS) |p| if (std.mem.eql(u8, path, p)) return true;
     return false;
+}
+
+/// `/health`: `ok` only once the model serves at full speed, so a client that waits for it measures no start-up.
+pub fn healthReply(gpu_lost: bool, startup_pending: u32) struct { status: []const u8, body: []const u8 } {
+    if (gpu_lost) return .{ .status = "503 Service Unavailable", .body = "{\"status\":\"gpu context lost\"}" };
+    if (startup_pending > 0) return .{ .status = "503 Service Unavailable", .body = "{\"status\":\"warming\"}" };
+    return .{ .status = "200 OK", .body = "{\"status\":\"ok\"}" };
 }
 
 /// `path == p` for a dispatched literal `p`; a `p` missing from ROUTE_PATHS does not compile.
@@ -161,6 +181,8 @@ pub const max_request_bytes: usize = max_media_request_bytes;
 /// A decision prompt keeps at most `max_len` state tokens, so a larger body only
 /// buys tokenizer work on the inference thread.
 pub const max_decision_request_bytes: usize = 4 * 1024 * 1024;
+pub const max_cache_transfer_body_bytes: usize = 4 * 1024 * 1024 * 1024;
+pub const max_cache_export_bytes: usize = max_cache_transfer_body_bytes;
 
 /// Per-route request-body cap. Media bodies are base64 payloads — a single
 /// ref2va reference video is ~100 MB of JPEG frames, three plus full-res
@@ -168,6 +190,8 @@ pub const max_decision_request_bytes: usize = 4 * 1024 * 1024;
 /// history carries its screenshots the same way. Only a decision prompt is small.
 pub fn maxRequestBytesFor(target: []const u8) usize {
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    if (isRoute(path, "/v1/cache/import")) return max_cache_transfer_body_bytes + 16 * 1024;
+    if (cache_rdma.isRdmaPath(path)) return 1024 * 1024;
     for ([_][]const u8{ "/v1/images/", "/v1/video/", "/v1/audio/", "/v1/3d/" }) |p|
         if (std.mem.startsWith(u8, path, p)) return max_media_request_bytes;
     if (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone")) return max_decision_request_bytes;
@@ -200,6 +224,14 @@ fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_heade
 /// The login form's POST carries a key of at most 512 encoded bytes.
 const LOGIN_FORM_MAX_BYTES = 4096;
 
+fn isCacheRoute(path: []const u8) bool {
+    return isRoute(path, "/v1/cache/export") or isRoute(path, "/v1/cache/import");
+}
+
+fn isCacheTransferPath(path: []const u8) bool {
+    return isCacheRoute(path) or cache_rdma.isRdmaPath(path);
+}
+
 /// The key gate on the head alone, so a client without the key gets no `100 Continue` and no
 /// buffer for its body. Only the login form, which carries its key in the body, is let through.
 fn refusedBeforeBody(stream: *Conn, head: *const RequestHead) !bool {
@@ -209,6 +241,7 @@ fn refusedBeforeBody(stream: *Conn, head: *const RequestHead) !bool {
     const method = it.next() orelse return false;
     const raw_path = it.next() orelse return false;
     const path = raw_path[0 .. std.mem.indexOfScalar(u8, raw_path, '?') orelse raw_path.len];
+    if (isCacheTransferPath(path)) return false;
     if (!keyGateCovers(stream, method, path) or apiKeyAuthorized(raw_headers, raw_path)) return false;
     const content_type = findHeaderValue(raw_headers, "content-type") orelse "";
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/") and
@@ -235,7 +268,7 @@ pub fn handleConnection(
     if (!try readHead(stream, &head, REQUEST_READ_LIMIT_MS)) return;
     if (try refusedBeforeBody(stream, &head)) return drainBody(stream, &head, REQUEST_READ_LIMIT_MS);
     const raw = (try readBody(allocator, stream, &head, REQUEST_READ_LIMIT_MS)) orelse return;
-    defer allocator.free(raw.buf);
+    defer raw.deinit(allocator);
     // The request's ablation key points into `raw.buf`.
     defer stream.clearAblation();
     const total_read = raw.len;
@@ -255,11 +288,31 @@ pub fn handleConnection(
     // boundary lets us find (`parseModelFromRequest`).
     const request_content_type = findHeaderValue(request[0..header_end_pos], "content-type") orelse "";
     logHttpRequest(method, logSafePath(raw_path), logSafeBody(method, path, request_content_type, request_body));
-    if (multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
+    if (!isRoute(path, "/v1/cache/import") and multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request JSON nests deeper than 4096 levels", 400);
         return;
     }
-    stream.noteRequestHeaders(request[0..header_end_pos]);
+    stream.noteRequestHeadersAt(request[0..header_end_pos], raw.header_read_ms);
+    if (cache_rdma.isRdmaPath(path)) {
+        try cache_rdma.handleRequest(allocator, stream, method, raw_path, path, request[0..header_end_pos], request_body);
+        return;
+    }
+    const cache_internal = isCacheRoute(path);
+    if (cache_internal) {
+        const verdict = checkCacheTransferAuth(http_server.g_cache_transfer, stream.stream.socket.address, request[0..header_end_pos], raw_path);
+        if (verdict != .allowed) {
+            try sendCacheTransferDenial(allocator, stream, verdict);
+            return;
+        }
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
+            return;
+        }
+        if (stream.cache_deadline_invalid) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "X-Cache-Deadline-Ms must be a positive decimal integer", 400);
+            return;
+        }
+    }
 
     // ── API-key auth gate. When --api-key is set, every NON-LOOPBACK request
     //    requires the key (the OpenAI/Anthropic/Ollama APIs AND the index page
@@ -270,7 +323,7 @@ pub fn handleConnection(
     //    exposure. Browser-facing pages get a `WWW-Authenticate: Basic`
     //    challenge so the index + metrics panel prompt for the key; API clients
     //    pass Bearer / x-api-key. null key ⇒ fully open. See `apiKeyAuthorized`.
-    if (keyGateCovers(stream, method, path)) {
+    if (!cache_internal and keyGateCovers(stream, method, path)) {
         const raw_headers = request[0..header_end_pos];
         if (loginFormKey(method, path, request_content_type, request_body)) |k| {
             if (encodedKeyMatches(k, http_server.g_api_key.?)) return sendKeyCookie(stream, k);
@@ -290,7 +343,7 @@ pub fn handleConnection(
     //    (lan.routeClass) on shared models only. With a key set, unauthorized
     //    non-loopback requests already died above and key-holders keep full
     //    access — so this gate only exists in keyless mode.
-    if (lanGateApplies(stream)) {
+    if (!cache_internal and lanGateApplies(stream)) {
         if (lanShareDenial(http_server.g_lan.?, registry, method, path, request_body, request_content_type, isTunneledRequest(request[0..header_end_pos]))) |denial| {
             log.debug("{s} {s} -> 403 (lan: {s})\n", .{ method, path, denial });
             try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", denial, 403);
@@ -310,9 +363,9 @@ pub fn handleConnection(
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/health")) {
-        if (mlx.gpuContextLost()) return sendResponse(stream, "503 Service Unavailable", "application/json", "{\"status\":\"gpu context lost\"}");
-        log.debug("GET  /health -> 200\n", .{});
-        try sendResponse(stream, "200 OK", "application/json", "{\"status\":\"ok\"}");
+        const reply = healthReply(mlx.gpuContextLost(), startup_work.pending());
+        log.debug("GET  /health -> {s}\n", .{reply.status});
+        try sendResponse(stream, reply.status, "application/json", reply.body);
         return;
     }
     // The console. It belongs here, above resolution, for the same reason
@@ -430,6 +483,22 @@ pub fn handleConnection(
         try sendResponse(stream, "200 OK", "application/json", body);
         return;
     }
+    if (isRoute(path, "/v1/recall")) {
+        // A status read over the persistent token-id records: dispatched
+        // before any model resolution (like /v1/providers) so a poll never
+        // cold-loads a model, and answers with no model at all.
+        const recall_api = @import("../api/recall.zig");
+        if (std.mem.eql(u8, method, "GET")) {
+            try recall_api.handleGet(allocator, stream);
+            return;
+        }
+        if (std.mem.eql(u8, method, "DELETE")) {
+            try recall_api.handleDelete(allocator, stream);
+            return;
+        }
+        try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET or DELETE /v1/recall", 405);
+        return;
+    }
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/models/rescan")) {
         // Absorb models downloaded AFTER boot (the Model Browser pulls while
         // the server runs; discovery only walks the roots at startup).
@@ -474,7 +543,7 @@ pub fn handleConnection(
     var model_id_buf: [512]u8 = undefined;
     var query_model_buf: [512]u8 = undefined;
     // The proxies splice over the value as written, so they also get the raw slice.
-    const body_model = parseModelFromRequest(request_body, request_content_type);
+    const body_model = if (isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
     var requested_model_id = lan_mod.unescapeJsonSlashes(
         &model_id_buf,
         body_model orelse queryModel(&query_model_buf, raw_path) orelse "",
@@ -490,14 +559,18 @@ pub fn handleConnection(
     // ── Configured provider (`<id>@<provider>`) → proxied to its
     //    /v1/chat/completions with the provider's key. Checked before the LAN
     //    table: a provider is a URL the user typed, a peer is discovered.
-    if (http_server.g_providers) |prov| if (lan_mod.splitRemoteId(requested_model_id)) |rid| if (prov.isProvider(rid.peer) and
+    if (cache_internal and lan_mod.splitRemoteId(requested_model_id) != null and registry.peek(requested_model_id) == null) {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cache transfer cannot target a remote proxied model", 400);
+        return;
+    }
+    if (!cache_internal) if (http_server.g_providers) |prov| if (lan_mod.splitRemoteId(requested_model_id)) |rid| if (prov.isProvider(rid.peer) and
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
         try handleProviderProxy(allocator, stream, prov, path, request_body, body_model, requested_model_id);
         return;
     };
-    if (http_server.g_lan != null and lan_mod.splitRemoteId(requested_model_id) != null and
+    if (!cache_internal and http_server.g_lan != null and lan_mod.splitRemoteId(requested_model_id) != null and
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
@@ -511,6 +584,10 @@ pub fn handleConnection(
     defer if (text_gen) {
         _ = request_options.text_gen_live.fetchSub(1, .monotonic);
     };
+    // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
+    // entry): every submit surface reads it off the conn.
+    stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
+    stream.fallback_from = null;
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
@@ -518,15 +595,23 @@ pub fn handleConnection(
             return;
         },
         // Unknown name — fall back to the default model rather than 404, so
-        // off-the-shelf SDK clients keep working.
-        .unknown_name => requested_model_id = "",
+        // off-the-shelf SDK clients keep working, unless the operator opted out.
+        .unknown_name => {
+            if (http_server.g_strict_model_ids and routeExists(path)) {
+                try sendUnknownModel(allocator, stream, path);
+                return;
+            }
+            if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
+            if (requested_model_id.len > 0) stream.fallback_from = requested_model_id;
+            requested_model_id = "";
+        },
     }
     // Text-gen route aimed at a KNOWN non-text model: reject before
     // ensureLoaded, or the request cold-loads a multi-GB media model just
     // to earn its 400. The post-load `text_gen_reject` below stays the
     // authoritative crash barrier (this peek can't see `--model` primaries
     // with no arch hint until they're resident).
-    if (requested_model_id.len > 0 and isTextGenRoute(method, path)) {
+    if (requested_model_id.len > 0 and (isTextGenRoute(method, path) or cache_internal)) {
         // Entry and snapshot under ONE hold — plain `peek` unlocks before it
         // returns. `arch_hint` outlives the unlock: entry-owned, freed in
         // `deinit`.
@@ -567,13 +652,21 @@ pub fn handleConnection(
     // tray polls every 3s). Nothing resident means nothing to report — the same
     // body the `NoDefaultModel` arm below already sends.
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
-        const resident = if (registry.resolveEntry(requested_model_id)) |e| blk: {
-            registry.mutex.lockUncancelable(stream.io);
-            defer registry.mutex.unlock(stream.io);
-            break :blk e.state == .ready;
-        } else |_| false;
-        if (!resident) {
+        if (!isResident(registry, stream.io, requested_model_id)) {
             try handlePropsNoModel(allocator, stream);
+            return;
+        }
+    }
+    // A body its handler can only refuse must not load a model to earn that 400 (a client's probe
+    // reloaded the 70 GB default its user had just unloaded). Parsed only when a load would follow.
+    if (text_gen and !isResident(registry, stream.io, requested_model_id)) {
+        if (bodyRejectReason(allocator, path, request_body)) |reason| {
+            log.warn("{s} {s} -> 400 ({s}, no model loaded)\n", .{ method, path, reason });
+            if (isRoute(path, "/v1/messages")) {
+                try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
+            } else {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            }
             return;
         }
     }
@@ -591,12 +684,6 @@ pub fn handleConnection(
     // A status read must not look like use — see `isStatusRoute`.
     const status_read = isStatusRoute(method, path);
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
-
-    // A model loaded on demand freezes its own auto-context here, for the same
-    // reason the `--model` primary does at startup: the number we advertise is
-    // what clients budget against, and each model has its own dims. Idempotent,
-    // and a no-op under `--ctx-size`.
-    if (lm.config) |c| _ = admission.pinAutoContext(c, false);
 
     // ── Phase C: handlers take `lm` directly and extract their own
     //    locals. handleConnection only needs one decision for every
@@ -629,7 +716,19 @@ pub fn handleConnection(
         }
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
-        try handleChatCompletions(allocator, stream, body, lm);
+        try handleChatCompletions(allocator, stream, body, lm, false);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/cache/export")) {
+        if (text_gen_reject) |reason| {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            return;
+        }
+        try handleCacheExportRoute(allocator, stream, request_body, lm, raw.header_read_ms);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/cache/import")) {
+        if (text_gen_reject) |reason| {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            return;
+        }
+        try handleCacheImport(allocator, stream, request_body, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/completions")) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -678,7 +777,11 @@ pub fn handleConnection(
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
         const body = request[header_end + 4 .. total_read];
         const json = media_mod.openaiEditFormToJson(allocator, body, ct) catch |err| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", media_mod.editFormErrorMessage(err), 400);
+            if (err == error.OutOfMemory) {
+                try sendErrorResponse(allocator, stream, "503 Service Unavailable", "out_of_memory", media_mod.editFormErrorMessage(err), 503);
+            } else {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", media_mod.editFormErrorMessage(err), 400);
+            }
             return;
         };
         defer allocator.free(json);
@@ -777,6 +880,27 @@ fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     return std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses");
 }
 
+/// Is the model `id` names (the default for "") resident right now?
+fn isResident(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
+    const e = registry.resolveEntry(id) catch return false;
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    return e.state == .ready;
+}
+
+/// What the handler at `path` would refuse `body` for before reading the model, or null: the handler's own check.
+fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []const u8) ?[]const u8 {
+    const check: *const fn (std.json.ObjectMap) ?[]const u8 =
+        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason
+        else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason
+        else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason
+        else return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
+    defer parsed.deinit();
+    if (parsed.value != .object) return "Request body must be a JSON object";
+    return check(parsed.value.object);
+}
+
 /// Live requests, then every hot-cache entry no live request restored from, each row stamped
 /// with its model's context limit.
 fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Session) []instr.Session {
@@ -815,7 +939,44 @@ fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []co
     return true;
 }
 
+/// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.
+fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) !void {
+    const msg = "Unknown model id; GET /v1/models lists the models this server serves";
+    if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "not_found_error", msg, 404);
+    if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaError(allocator, stream, "404 Not Found", msg);
+    return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", msg, 404);
+}
+
+/// Unknown ids that have already logged at info, as 4096 hashed bits. A collision only demotes a new id's line to debug.
+const SeenIds = struct {
+    bits: [64]std.atomic.Value(u64) = @splat(.init(0)),
+
+    fn firstSight(self: *SeenIds, id: []const u8) bool {
+        const h = std.hash.Wyhash.hash(0, id);
+        const bit = @as(u64, 1) << @as(u6, @truncate(h));
+        return self.bits[@as(u6, @truncate(h >> 6))].fetchOr(bit, .monotonic) & bit == 0;
+    }
+};
+var fallback_seen: SeenIds = .{};
+
+/// Later log lines name only the resolved model, so this is the one place the id a client sent is still known.
+fn noteModelFallback(method: []const u8, path: []const u8, requested: []const u8, default_id: []const u8) void {
+    const level: log.Level = if (fallback_seen.firstSight(requested)) .info else .debug;
+    log.atLevel(level, "[router] unknown model \"{f}\" -> default {s} ({s} {s})\n", .{
+        std.zig.fmtString(requested), default_id, method, path,
+    });
+    if (http_server.g_metrics) |m| m.model_fallback_total.inc();
+}
+
 // ── tests ──
+
+test "/health answers warming while start-up work is owed, ok once none is left" {
+    try std.testing.expectEqualStrings("{\"status\":\"warming\"}", healthReply(false, 1).body);
+    try std.testing.expectEqualStrings("503 Service Unavailable", healthReply(false, 1).status);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", healthReply(false, 0).body);
+    try std.testing.expectEqualStrings("200 OK", healthReply(false, 0).status);
+    try std.testing.expectEqualStrings("{\"status\":\"gpu context lost\"}", healthReply(true, 0).body);
+}
 
 test "routeExists answers endpoint existence without consulting the model" {
     // Whether a path EXISTS has nothing to do with which models are loaded, but
@@ -847,7 +1008,7 @@ test "the index page documents every endpoint the server serves (drift guard)" {
     for (ROUTE_PATHS) |p| {
         // "/" is the page itself — trivially present and not worth documenting
         // as an endpoint row.
-        if (std.mem.eql(u8, p, "/")) continue;
+        if (std.mem.eql(u8, p, "/") or isCacheRoute(p)) continue;
         if (std.mem.indexOf(u8, page, p) == null) {
             std.debug.print("endpoint missing from the index page: {s}\n", .{p});
             return error.EndpointNotDocumented;
@@ -858,7 +1019,7 @@ test "the index page documents every endpoint the server serves (drift guard)" {
 test "the mlx-serve agent skill documents every /v1 endpoint it does not deliberately leave out" {
     // The skill is what an agent reads before writing client code; an endpoint
     // missing there does not exist for it.
-    const left_out = [_][]const u8{ "/v1/completions", "/v1/models/rescan", "/v1/providers", "/v1/providers/reload", "/v1/responses/compact" };
+    const left_out = [_][]const u8{ "/v1/cache/export", "/v1/cache/import", "/v1/completions", "/v1/models/rescan", "/v1/providers", "/v1/providers/reload", "/v1/responses/compact" };
     const skills = @import("agent_skills");
     outer: for (ROUTE_PATHS) |p| {
         if (!std.mem.startsWith(u8, p, "/v1/")) continue;
@@ -885,6 +1046,25 @@ test "isTextGenRoute covers exactly the guarded surfaces" {
     try std.testing.expect(!isTextGenRoute("POST", "/v1/embeddings"));
     try std.testing.expect(!isTextGenRoute("POST", "/api/embed"));
     try std.testing.expect(!isTextGenRoute("GET", "/v1/models"));
+}
+
+test "a body its handler can only refuse is refused without a model" {
+    const a = std.testing.allocator;
+    const R = bodyRejectReason;
+    try std.testing.expectEqualStrings("'messages' is a required field", R(a, "/v1/chat/completions", "{}").?);
+    try std.testing.expectEqualStrings("'messages' must be an array", R(a, "/v1/chat/completions", "{\"messages\":\"hi\"}").?);
+    try std.testing.expectEqualStrings("'prompt' is a required field", R(a, "/v1/completions", "{\"model\":\"m\"}").?);
+    // A null prompt is missing to the handler, so it must not load a model to say so.
+    try std.testing.expectEqualStrings("'prompt' is a required field", R(a, "/v1/completions", "{\"prompt\":null}").?);
+    try std.testing.expectEqualStrings("'messages' is required", R(a, "/v1/messages", "{\"max_tokens\":8}").?);
+    try std.testing.expectEqualStrings("Invalid JSON in request body", R(a, "/v1/chat/completions", "{nope").?);
+    try std.testing.expectEqualStrings("Request body must be a JSON object", R(a, "/v1/completions", "[1]").?);
+    // A well-formed body is the handler's to judge, and Ollama's promptless calls are its load handshake.
+    try std.testing.expect(R(a, "/v1/chat/completions", "{\"messages\":[]}") == null);
+    try std.testing.expect(R(a, "/v1/completions", "{\"prompt\":\"x\"}") == null);
+    try std.testing.expect(R(a, "/api/chat", "{}") == null);
+    try std.testing.expect(R(a, "/api/generate", "{}") == null);
+    try std.testing.expect(R(a, "/v1/responses", "{}") == null);
 }
 
 test "isStatusRoute: only /props reaches the shared release" {
@@ -1000,4 +1180,404 @@ test "an unauthenticated POST under --api-key-strict is refused before its body 
     try std.testing.expect(std.mem.startsWith(u8, chat, "HTTP/1.1 401"));
     const form = try keylessStrictReply("POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 104857600\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, form, "HTTP/1.1 401"));
+}
+
+test "cache transfer routes accept bodies above 512 MiB under the 4 GiB ceiling" {
+    const body_size: usize = 768 * 1024 * 1024;
+    try std.testing.expect(body_size <= max_cache_export_bytes);
+    try std.testing.expect(body_size <= maxRequestBytesFor("/v1/cache/import"));
+    try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), maxRequestBytesFor("/v1/chat/completions"));
+    try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), maxRequestBytesFor("/v1/images/generations"));
+}
+
+test "cache export takes a JSON request under the normal body cap, and every /v1/cache route skips the key gate" {
+    try std.testing.expectEqual(max_request_bytes, maxRequestBytesFor("/v1/cache/export"));
+    try std.testing.expectEqual(max_request_bytes, maxRequestBytesFor("/v1/cache/export?model=m"));
+    try std.testing.expect(isCacheTransferPath("/v1/cache/export"));
+    try std.testing.expect(isCacheTransferPath("/v1/cache/import"));
+    try std.testing.expect(isCacheTransferPath("/v1/cache/rdma/offer"));
+    try std.testing.expect(!isCacheTransferPath("/v1/chat/completions"));
+}
+
+test "cache import route allows bounded headers around a 4 GiB body" {
+    try std.testing.expectEqual(max_cache_transfer_body_bytes + 16 * 1024, maxRequestBytesFor("/v1/cache/import"));
+    try std.testing.expectEqual(max_cache_transfer_body_bytes, max_cache_export_bytes);
+}
+
+test "POST /tokenize on an evicted model reloads via ensureLoaded before touching tokenizer" {
+    // Bar: after unload drops `entry.tokenizer`, a request must go through `ensureLoaded`
+    // rather than reaching `handleTokenize` with a null tokenizer.
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/evicted-model", 1024);
+    try reg.setDefault("m");
+
+    const tok = try a.create(tokenizer_mod.Tokenizer);
+    tok.* = tokenizer_mod.Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    entry.tokenizer = tok;
+    entry.state = .ready;
+
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    // Evict the model: `unloadModel` drops the tokenizer and marks the entry `.unloaded`.
+    try sch.unloadModel("m");
+    try std.testing.expect(entry.state == .unloaded);
+    try std.testing.expect(entry.tokenizer == null);
+
+    const prev_reg = http_server.global_registry;
+    const prev_sch = http_server.launch().global_scheduler;
+    const prev_key = http_server.g_api_key;
+    defer {
+        http_server.global_registry = prev_reg;
+        http_server.launch().global_scheduler = prev_sch;
+        http_server.g_api_key = prev_key;
+    }
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = sch;
+    http_server.g_api_key = null;
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, io);
+
+    const req_body = "{\"model\":\"m\",\"content\":\"hello\"}";
+    var req_buf: [256]u8 = undefined;
+    const req = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ req_body.len, req_body },
+    );
+    _ = std.c.send(sv[1], req.ptr, req.len, 0);
+
+    const server = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn) void {
+            handleConnection(std.testing.allocator, c) catch {};
+            c.close();
+        }
+    }.run, .{&conn});
+
+    var resp: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < resp.len) {
+        const n = std.c.recv(sv[1], resp[total..].ptr, resp.len - total, 0);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    _ = std.c.close(sv[1]);
+    server.join();
+
+    // `ensureLoaded` tried to reload `/nonexistent/evicted-model` (500 from
+    // `preloadCpuState`) rather than falling through to `handleTokenize` with a null tokenizer.
+    try std.testing.expect(total > 0);
+    const out = resp[0..total];
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 500"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "model_load_failed") != null);
+}
+
+test "--strict-model-ids answers an unknown model id 404 in each API's error shape" {
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/strict-model", 1024);
+    try reg.setDefault("m");
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_api_key, http_server.g_strict_model_ids, http_server.g_metrics };
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.launch().global_scheduler = prev[1];
+        http_server.g_api_key = prev[2];
+        http_server.g_strict_model_ids = prev[3];
+        http_server.g_metrics = prev[4];
+    }
+    var metrics = instr.Metrics.init();
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = sch;
+    http_server.g_api_key = null;
+    http_server.g_strict_model_ids = true;
+    http_server.g_metrics = &metrics;
+
+    const ask = struct {
+        fn reply(route: []const u8, out: []u8) ![]const u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            var req_buf: [512]u8 = undefined;
+            const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
+            _ = std.c.send(sv[1], req.ptr, req.len, 0);
+            const server = try std.Thread.spawn(.{}, struct {
+                fn run(cn: *Conn) void {
+                    handleConnection(std.testing.allocator, cn) catch {};
+                    cn.close();
+                }
+            }.run, .{&conn});
+            var total: usize = 0;
+            while (total < out.len) {
+                const n = std.c.recv(sv[1], out[total..].ptr, out.len - total, 0);
+                if (n <= 0) break;
+                total += @intCast(n);
+            }
+            _ = std.c.close(sv[1]);
+            server.join();
+            return out[0..total];
+        }
+    };
+    var resp: [2048]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "/v1/chat/completions", "\"type\":\"model_not_found\"" },
+        .{ "/v1/messages", "\"type\":\"not_found_error\"" },
+        .{ "/api/chat", "{\"error\":\"" },
+    };
+    for (cases) |c| {
+        const out = try ask.reply(c[0], &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 404"));
+        try std.testing.expect(std.mem.indexOf(u8, out, c[1]) != null);
+    }
+    const no_route = try ask.reply("/v1/load", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, no_route, "HTTP/1.1 404"));
+    try std.testing.expect(std.mem.indexOf(u8, no_route, "Unknown endpoint") != null);
+    try std.testing.expect(entry.state == .unloaded);
+    // A strict 404 is not a fallback, so it is not counted as one.
+    try std.testing.expectEqual(@as(u64, 0), metrics.model_fallback_total.load());
+
+    // Off, the same request goes to the default (whose stub path then fails to load).
+    http_server.g_strict_model_ids = false;
+    const fallback = try ask.reply("/v1/chat/completions", &resp);
+    try std.testing.expect(std.mem.indexOf(u8, fallback, "model_load_failed") != null);
+    try std.testing.expectEqual(@as(u64, 1), metrics.model_fallback_total.load());
+}
+
+test "POST /v1/unload-model with if_idle refuses busy or loading models with 409 and unloads idle models" {
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/idle-guard-model", 1024);
+    try reg.setDefault("m");
+    entry.state = .ready;
+
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    const prev_reg = http_server.global_registry;
+    const prev_sch = http_server.launch().global_scheduler;
+    const prev_key = http_server.g_api_key;
+    defer {
+        http_server.global_registry = prev_reg;
+        http_server.launch().global_scheduler = prev_sch;
+        http_server.g_api_key = prev_key;
+    }
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = sch;
+    http_server.g_api_key = null;
+
+    const sendUnload = struct {
+        fn call(io_arg: std.Io, body: []const u8, resp_buf: []u8) ![]const u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, io_arg);
+
+            var req_buf: [256]u8 = undefined;
+            const req = try std.fmt.bufPrint(
+                &req_buf,
+                "POST /v1/unload-model HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ body.len, body },
+            );
+            _ = std.c.send(sv[1], req.ptr, req.len, 0);
+
+            const server = try std.Thread.spawn(.{}, struct {
+                fn run(c: *Conn) void {
+                    handleConnection(std.testing.allocator, c) catch {};
+                    c.close();
+                }
+            }.run, .{&conn});
+
+            var total: usize = 0;
+            while (total < resp_buf.len) {
+                const n = std.c.recv(sv[1], resp_buf[total..].ptr, resp_buf.len - total, 0);
+                if (n <= 0) break;
+                total += @intCast(n);
+            }
+            _ = std.c.close(sv[1]);
+            server.join();
+            return resp_buf[0..total];
+        }
+    }.call;
+
+    var resp: [2048]u8 = undefined;
+
+    // Non-boolean if_idle -> 400.
+    const bad_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":\"yes\"}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, bad_resp, "HTTP/1.1 400"));
+
+    // Malformed or non-object JSON must never fall back to an unconditional unload.
+    for ([_][]const u8{
+        "{\"model\":\"m\",\"if_idle\":true",
+        "{\"model\":\"m\",\"if_idle\":true,}",
+        "\"m\"",
+    }) |malformed| {
+        const mal_resp = try sendUnload(io, malformed, &resp);
+        try std.testing.expect(std.mem.startsWith(u8, mal_resp, "HTTP/1.1 400"));
+        try std.testing.expect(entry.state == .ready);
+    }
+
+    // Active request (refcount > 0): unloadModelIfIdle remains a no-op for internal callers,
+    // while POST /v1/unload-model with if_idle refuses with 409 model_busy.
+    _ = entry.refcount.fetchAdd(1, .acq_rel);
+    try sch.unloadModelIfIdle("m", 0);
+    try std.testing.expect(entry.state == .ready);
+    const busy_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, busy_resp, "HTTP/1.1 409"));
+    try std.testing.expect(std.mem.indexOf(u8, busy_resp, "model_busy") != null);
+    try std.testing.expect(entry.state == .ready);
+    _ = entry.refcount.fetchSub(1, .acq_rel);
+
+    // Loading entry -> 409 immediately, model stays loading.
+    entry.state = .loading;
+    const loading_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, loading_resp, "HTTP/1.1 409"));
+    try std.testing.expect(std.mem.indexOf(u8, loading_resp, "model_busy") != null);
+    try std.testing.expect(entry.state == .loading);
+
+    // Idle ready entry (refcount == 0) -> 200, model unloads.
+    entry.state = .ready;
+    const ok_resp = try sendUnload(io, "{\"model\":\"m\",\"if_idle\":true}", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, ok_resp, "HTTP/1.1 200"));
+    try std.testing.expect(entry.state == .unloaded);
+}
+
+test "an unknown model id that falls back to the default is counted, and nothing breaks with metrics off" {
+    const saved = http_server.g_metrics;
+    defer http_server.g_metrics = saved;
+    http_server.g_metrics = null;
+    noteModelFallback("POST", "/v1/chat/completions", "gpt-4", "m");
+
+    var m = instr.Metrics.init();
+    http_server.g_metrics = &m;
+    noteModelFallback("POST", "/v1/chat/completions", "gpt-4", "m");
+    noteModelFallback("POST", "/api/chat", "old\nid", "m");
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try instr.renderPrometheus(&m, &w);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..w.end], "mlx_serve:model_fallback_total 2\n") != null);
+}
+
+test "an unknown model id logs at info the first time it is seen, at debug after that" {
+    var seen: SeenIds = .{};
+    try std.testing.expect(seen.firstSight("gpt-4o"));
+    try std.testing.expect(!seen.firstSight("gpt-4o"));
+    try std.testing.expect(!seen.firstSight("gpt-4o"));
+    try std.testing.expect(seen.firstSight("claude-3-opus"));
+}
+
+test {
+    _ = @import("../api/request_options.zig");
+    _ = @import("../api/admission.zig");
+    _ = @import("../api/anthropic.zig");
+    _ = @import("../api/anthropic_stream.zig");
+    _ = @import("../api/audio.zig");
+    _ = @import("../api/chat_completions.zig");
+    _ = @import("../api/cache_transfer.zig");
+    _ = @import("../api/cache_rdma.zig");
+    _ = @import("../api/chat_stream.zig");
+    _ = @import("../api/completions.zig");
+    _ = @import("../api/embeddings.zig");
+    _ = @import("../api/format.zig");
+    _ = @import("../api/logprobs.zig");
+    _ = @import("../api/media_gate.zig");
+    _ = @import("../api/models.zig");
+    _ = @import("../api/ollama_routes.zig");
+    _ = @import("../api/props.zig");
+    _ = @import("../api/recall.zig");
+    _ = @import("../api/request_model.zig");
+    _ = @import("../api/request_text.zig");
+    _ = @import("../api/responses/envelope.zig");
+    _ = @import("../api/responses/events.zig");
+    _ = responses;
+    _ = @import("../api/responses/store.zig");
+    _ = @import("../api/responses/ws.zig");
+    _ = @import("../api/sampling.zig");
+    _ = @import("../api/submit.zig");
+    _ = @import("../api/tokenize.zig");
+    _ = @import("../chat/reasoning/request.zig");
+    _ = @import("../chat/stops.zig");
+    _ = @import("../chat/tools/pipeline.zig");
+    _ = @import("auth.zig");
+    _ = @import("conn.zig");
+    _ = @import("errors.zig");
+    _ = @import("listen.zig");
+    _ = @import("request.zig");
+    _ = @import("respond.zig");
+    _ = @import("sse.zig");
+    _ = @import("../lan/http.zig");
+    _ = @import("../launch/http.zig");
+    _ = @import("../media/decode.zig");
+    _ = @import("../media/encode.zig");
+    _ = @import("../media/placeholders.zig");
+    _ = @import("../media/prepare.zig");
+    _ = @import("../media/request_media.zig");
+    _ = @import("../media_jobs/http.zig");
+    _ = @import("../registry/memory_ceiling.zig");
+    _ = @import("../../mlx/state.zig");
+    _ = @import("../../plugins/deepseek_v4/bill.zig");
+    _ = @import("../../plugins/deepseek_v41/bill.zig");
+    _ = @import("../../plugins/lfm2/media.zig");
+    _ = @import("../../plugins/nemotron_h/media.zig");
+    _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
+    _ = @import("../../plugins/qwen4_exp/bill.zig");
+    _ = @import("../media/qwen_mrope.zig");
 }

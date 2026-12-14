@@ -14,24 +14,16 @@ const Slot = @import("slot.zig").Slot;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plugin_settle = @import("plugin/settle.zig");
 const plugin_driver = @import("plugin/driver.zig");
-const mlx_stream = @import("modules/stream.zig");
+const Transformer = @import("transformer.zig").Transformer;
+
+fn releasesPluginSlotAtFinish(xfm: *const Transformer) bool {
+    return xfm.ownsModuleDecodeState() or plugin_driver.nativeDrafter(xfm) != null;
+}
 
 /// Both contexts name the same plugin slot. Clear them together before either can be destroyed.
 pub fn releasePluginSlot(slot: *Slot) void {
     const xfm = slot.model.transformer orelse return;
-    if (!xfm.ownsModuleDecodeState()) return;
-    if (xfm.mlx_stream_ext) |m| {
-        const id = if (slot.legacy_gen) |*g|
-            (if (g.ctx.plugin_slot != 0) g.ctx.plugin_slot else slot.ctx.plugin_slot)
-        else
-            slot.ctx.plugin_slot;
-        if (id != 0) {
-            mlx_stream.end(m, id);
-            if (slot.legacy_gen) |*g| g.ctx.plugin_slot = 0;
-            slot.ctx.plugin_slot = 0;
-        }
-        return;
-    }
+    if (!releasesPluginSlotAtFinish(xfm)) return;
     if (slot.legacy_gen) |*g| {
         xfm.discardDeferredPle(&g.ctx);
         const id = g.ctx.plugin_slot;
@@ -194,6 +186,10 @@ fn recordSlotFinish(metrics: ?*metrics_mod.Metrics, inflight: *std.atomic.Value(
 }
 
 pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
+    finishSlotWithCommit(sch, slot, reason, true);
+}
+
+pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, commit_cache: bool) void {
     // Emit the `[spec-stats]` summary (no-op for non-speculative slots).
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.
@@ -206,8 +202,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
             g.logQsaArms();
         }
         g.persistRoundCost();
-        // A request the server served itself is nobody's conversation.
-        if (!slot.warm) plugin_driver.noteSequence(g.xfm, g.ctx.plugin_slot, slot.full_prompt, g.generated_ids.items);
+        // A request the server served itself is nobody's conversation. Greedy/seeded requests never adopt GPU state.
+        if (!slot.warm) plugin_driver.noteSequenceWith(g.xfm, g.ctx.plugin_slot, slot.full_prompt, g.generated_ids.items, !g.sampling.repeats());
         g.keepLadder();
         // The cache commit below snapshots the n-gram history: settle the pipelined step's owed advance first.
         g.xfm.flushDeferredPle(&g.ctx) catch g.xfm.discardDeferredPle(&g.ctx);
@@ -217,9 +213,9 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
-    commitSlotIfApplicable(sch, slot);
+    if (commit_cache) commitSlotIfApplicable(sch, slot);
     releasePluginSlot(slot);
-    publishHotCacheResidency(sch);
+    if (commit_cache) publishHotCacheResidency(sch);
     // Restore by move: a slot that ended without committing still holds its checkout, and
     // the record now describes bytes that die with `slot.cache`. Above every early return.
     if (slot.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(slot), reason);
@@ -255,7 +251,12 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    _ = mlx.mlx_clear_cache();
+    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+}
+
+/// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.
+fn finishReturnsPool(sch: *Scheduler) bool {
+    return @import("batching/verdict.zig").liveDecodingCount(sch) == 0;
 }
 
 // ── tests ──
@@ -477,4 +478,47 @@ test "[short-gen] carries both token counts, the ids and what they decode to" {
     @memset(&long, 'x');
     const capped = formatShortGen(&buf, "stop", 1, &.{}, &long, "pld");
     try testing.expectEqual(@as(usize, SHORT_GEN_TEXT_CAP), std.mem.count(u8, capped, "x"));
+}
+
+test "a finish returns the pool only once nobody else decodes" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    defer sch.decoding.deinit(testing.allocator);
+    var slots: [2]Slot = undefined;
+    for (&slots) |*s| {
+        s.cancelled = .init(false);
+        s.finished = false;
+        s.error_code = null;
+        try sch.decoding.append(testing.allocator, s);
+    }
+    slots[0].finished = true;
+    try testing.expect(!finishReturnsPool(&sch));
+    slots[1].finished = true;
+    try testing.expect(finishReturnsPool(&sch));
+}
+
+test "releasePluginSlot gates on module decode state or a native drafter, never plain release_slot plugins" {
+    const abi = @import("../../abi/plugin.zig");
+    const plugin_config = @import("plugin/config.zig");
+    var nd: abi.NativeDrafter = undefined;
+    const plain_spec: abi.SpecHooks = .{};
+    const drafter_spec: abi.SpecHooks = .{ .native_drafter = &nd };
+    var tbl: abi.ModelTable = undefined;
+    tbl.spec = &plain_spec;
+    var bind: plugin_config.Binding = .{ .table = &tbl };
+    var bound: plugin_driver.Bound = .{ .table = &tbl, .model = undefined };
+    var xfm: Transformer = undefined;
+    xfm.config = .{};
+    xfm.plugin = null;
+    try testing.expect(!releasesPluginSlotAtFinish(&xfm));
+    xfm.config.plugin = &bind;
+    xfm.plugin = &bound;
+    try testing.expect(!releasesPluginSlotAtFinish(&xfm));
+    bind.parsed.caps.owns_decode_state = true;
+    try testing.expect(releasesPluginSlotAtFinish(&xfm));
+    bind.parsed.caps.owns_decode_state = false;
+    tbl.spec = &drafter_spec;
+    try testing.expect(releasesPluginSlotAtFinish(&xfm));
 }

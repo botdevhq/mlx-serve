@@ -47,7 +47,7 @@ class DownloadManager: ObservableObject {
         var bytesPerSecond: Double = 0
 
         enum Status: Equatable {
-            case idle, downloading, completed, failed
+            case idle, downloading, paused, completed, failed
         }
 
         var speedFormatted: String {
@@ -77,17 +77,22 @@ class DownloadManager: ObservableObject {
     /// a test driving the download loop against a temp dir must not be steered
     /// by whatever the developer happens to have configured.
     private let pinnedRoot: String?
+    private let retryBaseDelay: TimeInterval
+    private let availableDiskSpace: (String) -> Int64?
 
     /// `modelsRoot` exists so the download loop can be driven against a temp
     /// dir in tests; the app takes the configured destination. Kept in sync
     /// with the Zig resolver via `ModelRoots`, which is the single source of
     /// truth for both this and what the server is told to scan.
-    init(modelsRoot: String? = nil) {
+    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0,
+         availableDiskSpace: @escaping (String) -> Int64? = VolumeCapacity.available(atPath:)) {
         if modelsRoot == nil { Self.reactivateDownloadFolderAccess() }
         let root = modelsRoot ?? ModelRoots().downloadRoot
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         modelsDir = root
         pinnedRoot = modelsRoot
+        self.retryBaseDelay = retryBaseDelay
+        self.availableDiskSpace = availableDiskSpace
     }
 
     /// Security-scoped bookmark for the chosen download folder, re-armed at the
@@ -151,8 +156,6 @@ class DownloadManager: ObservableObject {
     /// True iff a filename is a GGUF mlx-serve can serve — i.e. a language-model
     /// quant, not one of the SIDECARS a GGUF folder ships beside it. As of the
     /// embedded llama.cpp engine that's ANY `.gguf` except `isGgufSidecar`.
-    /// DeepSeek-V4-Flash routes to the ds4 engine, everything else to llama.cpp
-    /// (server-side, by `ggufModelType`).
     nonisolated static func isSupportedGguf(_ filename: String) -> Bool {
         let lower = filename.lowercased()
         guard lower.hasSuffix(".gguf") else { return false }
@@ -168,7 +171,7 @@ class DownloadManager: ObservableObject {
     /// - `*tokenizer*.gguf` — audio/speech tokenizers shipped beside a TTS model
     ///   (live: `qwen3-tts-tokenizer-f16.gguf`, 341 MB, sitting next to
     ///   `qwen3-tts-0.6b-f16.gguf`).
-    /// - `*-MTP-*.gguf` — the speculative-decode DRAFT HEAD (llama.cpp / ds4
+    /// - `*-MTP-*.gguf` — the speculative-decode DRAFT HEAD (llama.cpp
     ///   convention; live: `DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf` in
     ///   antirez/deepseek-v4-gguf). Not loadable as a chat model — it's a
     ///   dependency of the main quant, downloaded alongside it.
@@ -201,13 +204,10 @@ class DownloadManager: ObservableObject {
         return lower.hasSuffix(".gguf") && lower.hasPrefix("mmproj")
     }
 
-    /// Classify a GGUF filename into the `modelType` the server reports / routes
-    /// on: `deepseek_v4` for DeepSeek-V4-Flash (ds4 engine), `gguf` for any other
-    /// `.gguf` (llama.cpp engine), or nil when it isn't a GGUF. Mirrors the Zig
-    /// `model_discovery.isDs4GgufBasename` split so client and server agree.
+    /// The `modelType` the server reports for a GGUF filename: `gguf` (the
+    /// llama.cpp engine), or nil when it isn't a GGUF.
     nonisolated static func ggufModelType(forBasename filename: String) -> String? {
-        guard filename.lowercased().hasSuffix(".gguf") else { return nil }
-        return filename.lowercased().hasPrefix("deepseek-v4-flash") ? "deepseek_v4" : "gguf"
+        filename.lowercased().hasSuffix(".gguf") ? "gguf" : nil
     }
 
     /// Short, human-friendly label for a GGUF file in the quant picker: surfaces a
@@ -369,9 +369,11 @@ class DownloadManager: ObservableObject {
         case "minimax_h3", "minimax_h3_image": return "transformer.safetensors"
         case "minimax_music3": return "vocoder.safetensors"
         case "yue2": return "vae.safetensors"
+        case "heartmula": return "codec.safetensors"
+        case "acemusic": return "dit/weights.safetensors"
         case "acestep": return "text_encoder/model.safetensors"
         case "stable_audio3": return "t5gemma-b-b-ul2/model.safetensors"
-        case "moss_image": return "vae/diffusion_pytorch_model.safetensors"
+        case "moss_image", "bailingmm_moe_v2_lite": return "vae/diffusion_pytorch_model.safetensors"
         case "trellis2": return "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
         case "pixal3d": return "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"
         case "idol": return "vae/model.safetensors"
@@ -390,36 +392,28 @@ class DownloadManager: ObservableObject {
         return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
     }
 
-    /// Laya typed-decision checkpoints ship no root config.json; these two
-    /// files identify one. Twin of the laya plugin's `claims`.
-    nonisolated static let layaMarkers = ["rl_agent_config.json", "encoder/config.json"]
-
-    /// The model_type a marker file decides, or nil. Laya has no root config.json;
-    /// a Kev pack's names its Qwen trunk, so `kev_config.json` wins. Twin of
-    /// the kev plugin's `claims`.
+    /// The model_type a marker file decides, or nil (a pack whose config.json names a trunk it is not served as).
     nonisolated static func markerModelType(inDir dir: String) -> String? {
         let fm = FileManager.default
         if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("joint_head_config.json")) { return "clef" }
-        if layaMarkers.allSatisfy({ fm.fileExists(atPath: (dir as NSString).appendingPathComponent($0)) }) {
-            return "laya"
-        }
-        if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("kev_config.json")) { return "kev" }
         if isD1Config(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "d1" }
         if isStableAudio3Config(atPath: (dir as NSString).appendingPathComponent("model_config.json")) { return "stable_audio3" }
         if isIdolConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "idol" }
+        if isAceMusicConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "acemusic" }
         if isPixal3dPipeline(inDir: dir) { return "pixal3d" }
         if isTrellis2Pipeline(atPath: (dir as NSString).appendingPathComponent("pipeline.json")) { return "trellis2" }
         if qwen3AsrThinker(dir) == "qwen3_forced_aligner" { return "qwen3_forced_aligner" }
         return nil
     }
 
-    /// A D1 decision checkpoint (LiquidAI/d1-3B): its LFM2-VL config's `auto_map` names the card's own class,
-    /// which is what tells it from a chat LFM2.5-VL. Twin of the d1 plugin's `claims`.
+    /// A d1 decision checkpoint (D1-3B, d1-2B, d1-Omni-2B): its config's `auto_map` names one of the cards' own
+    /// classes, which is what tells it from the chat LFM2.5-VL / LFM3 it is built on. Twin of the d1 plugin's `claims`.
     nonisolated static func isD1Config(atPath path: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let map = cfg["auto_map"] as? [String: Any] else { return false }
-        return map["AutoModel"] as? String == "modeling_d1.D1Model"
+        return ["modeling_d1.D1Model", "modeling_d1_lfm3_vl.D1Model", "modeling_d1_lfm3_omni.D1Model"]
+            .contains(map["AutoModel"] as? String ?? "")
     }
 
     /// speridlabs' Idol release: its config.json has no `model_type`, its denoiser's class name tells it. Twin of the
@@ -450,6 +444,14 @@ class DownloadManager: ObservableObject {
               let flowData = FileManager.default.contents(atPath: (dir as NSString).appendingPathComponent(ss + ".json")),
               let flow = try? JSONSerialization.jsonObject(with: flowData) as? [String: Any] else { return false }
         return (flow["args"] as? [String: Any])?["image_attn_mode"] as? String == "proj"
+    }
+
+    /// ACE Music's published repo: its root config.json names the model, not a `model_type`. Twin of the acemusic
+    /// plugin's `claims`.
+    nonisolated static func isAceMusicConfig(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return cfg["model"] as? String == "ace-music-v1-flash"
     }
 
     /// A stable-audio-tools inpainting model conditioned on T5Gemma: the
@@ -530,6 +532,22 @@ class DownloadManager: ObservableObject {
             }
         }
         return out.sorted()
+    }
+
+    /// Quants a download left unfinished: a `.gguf.partial` at the top level or in a quant subfolder, or a
+    /// split quant missing shards. Grouped with their committed shards, so each is one row.
+    nonisolated static func unfinishedGgufQuants(inDir dir: String, committed: [String]) -> [GgufQuant] {
+        let fm = FileManager.default
+        let top = (try? fm.contentsOfDirectory(atPath: dir)) ?? []
+        var partials = top.filter { $0.hasSuffix(".gguf.partial") }
+        for sub in top where !sub.hasPrefix(".") {
+            let names = (try? fm.contentsOfDirectory(atPath: (dir as NSString).appendingPathComponent(sub))) ?? []
+            partials += names.filter { $0.hasSuffix(".gguf.partial") }.map { (sub as NSString).appendingPathComponent($0) }
+        }
+        let pending = Set(partials.map { String($0.dropLast(".partial".count)) })
+        return GgufQuant.groupQuants(committed + pending).filter { q in
+            !q.isComplete || q.allFiles.contains { pending.contains($0) }
+        }
     }
 
     /// If `dir` is a pure quant subfolder — non-empty and every entry a servable
@@ -737,7 +755,7 @@ class DownloadManager: ObservableObject {
 
     /// Check if a model has all required files for loading.
     /// Verifies: config.json, tokenizer files, chat template, and ALL safetensors shards.
-    /// For GGUF-backed models (ds4 engine) the check is just "directory contains
+    /// For GGUF-backed models the check is just "directory contains
     /// at least one non-trivial .gguf" — they ship a single artifact, not the
     /// MLX safetensors tree.
     func isReady(_ repoId: String) -> Bool {
@@ -746,8 +764,7 @@ class DownloadManager: ObservableObject {
 
         // GGUF fast-path. Check BEFORE the safetensors gate so a dir that
         // legitimately has no config.json still resolves as ready. Any COMPLETE
-        // quant makes the repo ready (ds4 for DSV4-Flash, llama.cpp for the
-        // rest). Grouping is shard-aware: a single-file quant is one complete
+        // quant makes the repo ready. Grouping is shard-aware: a single-file quant is one complete
         // group; a sharded quant is ready only once every shard has landed (an
         // interrupted split download must read as not-ready → resume).
         let quantPaths = Self.ggufQuantPaths(inDir: modelDir)
@@ -853,15 +870,21 @@ class DownloadManager: ObservableObject {
                 ])
             }
             try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+            // Written first, so an interrupted folder still names what it is a download of.
+            if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
 
             let totalSize = neededFiles.reduce(Int64(0)) { $0 + $1.1 }
+            let remainingSize = Self.remainingBytesToDownload(
+                files: neededFiles.map { (selection.localPath(forRemote: $0.0), $0.1) },
+                in: destDir
+            )
             var downloadedSize: Int64 = 0
 
-            // Pre-check disk space
-            if let available = VolumeCapacity.available(atPath: destDir),
-               available < totalSize {
+            // Pre-check disk space against only what is left to write
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -932,7 +955,7 @@ class DownloadManager: ObservableObject {
                         // Partial file stays on disk — next attempt resumes from it
                         if attempt < maxRetries - 1 {
                             let isStall = error is DownloadStallError
-                            let delay = isStall ? 2.0 : Double(attempt + 1) * 2.0
+                            let delay = isStall ? retryBaseDelay : Double(attempt + 1) * retryBaseDelay
                             let reason = isStall ? "Download stalled" : "Connection lost"
                             downloads[repoId]?.statusText = "\(reason), retrying in \(Int(delay))s... (\(attempt + 2)/\(maxRetries))"
                             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -946,7 +969,6 @@ class DownloadManager: ObservableObject {
                 downloads[repoId]?.progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
             }
 
-            if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
         } catch {
@@ -998,8 +1020,31 @@ class DownloadManager: ObservableObject {
     /// What a repo's last transfer was started for, so Resume or Retry on its row asks for the same files: a
     /// GGUF repo's quant, an MLX shelf's variant, a bundle's component selection. The whole-repo request finds
     /// nothing in a shelf.
-    enum TransferRequest { case repo, gguf(GgufQuant), mlxVariant(MlxVariant), bundle(MediaBundle) }
+    enum TransferRequest { case repo, gguf(GgufQuant), mlxVariant(MlxVariant), bundle(MediaBundle), update(UpdateCheck) }
     private var lastRequest: [String: TransferRequest] = [:]
+
+    /// Keys (repo or bundle id) whose task is being stopped by `pause`: its cancel cleanup keeps the files.
+    private var pausing: Set<String> = []
+
+    /// Stop a transfer and keep what has arrived; `retry` (or a My Models row's Resume) picks it up.
+    func pause(_ key: String) {
+        guard activeTasks[key] != nil else { return }
+        pausing.insert(key)
+        activeTasks[key]?.cancel()
+    }
+
+    func pauseBundle(_ bundle: MediaBundle) { pause(bundle.id) }
+
+    /// A cancelled transfer that was paused: its row says so and nothing is removed.
+    private func endPaused(_ key: String, repos: [String]) -> Bool {
+        guard pausing.remove(key) != nil else { return false }
+        for repo in repos where downloads[repo]?.status == .downloading {
+            downloads[repo]?.status = .paused
+            downloads[repo]?.bytesPerSecond = 0
+            downloads[repo]?.statusText = "Paused"
+        }
+        return true
+    }
 
     /// Start `repoId` again the way it was last started (`lastRequest`); a repo never started here takes the
     /// whole-repo request.
@@ -1008,6 +1053,7 @@ class DownloadManager: ObservableObject {
         case .gguf(let quant): startGguf(repoId: repoId, quant: quant, onFinish: onFinish)
         case .mlxVariant(let variant): startMlxVariant(repoId: repoId, variant: variant, onFinish: onFinish)
         case .bundle(let bundle): startBundle(bundle, onFinish: onFinish)
+        case .update(let check): startUpdate(check, onFinish: onFinish)
         case .repo, nil: start(repoId: repoId, onFinish: onFinish)
         }
     }
@@ -1226,6 +1272,7 @@ class DownloadManager: ObservableObject {
     func startUpdate(_ check: UpdateCheck, onFinish: @escaping @MainActor () -> Void) {
         let repo = check.repo, dir = check.dir
         guard activeTasks[repo] == nil else { return }
+        lastRequest[repo] = .update(check)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             switch check.selection {
@@ -1238,7 +1285,7 @@ class DownloadManager: ObservableObject {
                     if Task.isCancelled || self.downloads[repo]?.status != .completed { break }
                 }
             }
-            if Task.isCancelled {
+            if Task.isCancelled, !self.endPaused(repo, repos: [repo]) {
                 self.downloads.removeValue(forKey: repo)
                 Self.removePartials(under: dir)
             }
@@ -1347,6 +1394,7 @@ class DownloadManager: ObservableObject {
                 if Task.isCancelled { break }
                 if self.downloads[comp.repo]?.status == .failed { break }
             }
+            _ = self.endPaused(bundle.id, repos: bundle.components.map(\.repo))
             self.activeTasks.removeValue(forKey: bundle.id)
             onFinish()
         }
@@ -1395,7 +1443,7 @@ class DownloadManager: ObservableObject {
         for marker in comp.readyMarkers {
             guard fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) else { return false }
         }
-        // A pack that names its weight index as a marker (Kev) is ready only
+        // A pack that names its weight index as a marker is ready only
         // with every shard the index declares; its head alone is a .safetensors.
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false
@@ -1416,7 +1464,7 @@ class DownloadManager: ObservableObject {
     /// bundle is idle or fully ready.
     func activeBundleComponent(_ bundle: MediaBundle) -> (repo: String, index: Int, count: Int, state: DownloadState)? {
         for (i, comp) in bundle.components.enumerated() {
-            if let st = downloads[comp.repo], st.status == .downloading || st.status == .failed {
+            if let st = downloads[comp.repo], [.downloading, .paused, .failed].contains(st.status) {
                 return (comp.repo, i + 1, bundle.components.count, st)
             }
         }
@@ -1441,7 +1489,7 @@ class DownloadManager: ObservableObject {
         activeGgufShards[repoId] = quant.allFiles
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let files = await self.resolveGgufDownloadFiles(repoId: repoId, quant: quant)
+            let files = quant.allFiles
             self.activeGgufShards[repoId] = files
             await self.downloadGguf(repoId: repoId, files: files)
             self.finalizeIfCancelledGguf(repoId: repoId, shards: files)
@@ -1450,40 +1498,6 @@ class DownloadManager: ObservableObject {
             onFinish()
         }
         activeTasks[repoId] = task
-    }
-
-    /// The full file list to fetch for a GGUF quant: the quant's own shard(s)
-    /// PLUS, for a DeepSeek-V4 (ds4) quant, the repo's MTP draft head — the
-    /// speculative-decode dependency the ds4 engine auto-loads for a faster
-    /// decode. Non-ds4 quants (llama.cpp) don't use an MTP head, so nothing
-    /// extra is pulled.
-    private func resolveGgufDownloadFiles(repoId: String, quant: GgufQuant) async -> [String] {
-        var files = quant.allFiles
-        let primaryBase = (quant.filename as NSString).lastPathComponent
-        guard Self.ggufModelType(forBasename: primaryBase) == "deepseek_v4" else { return files }
-        if let mtp = await repoMtpSidecar(repoId: repoId), !files.contains(mtp) {
-            files.append(mtp)
-        }
-        return files
-    }
-
-    /// Fetch the repo's full tree (NO sidecar filter — the MTP head is filtered
-    /// out of the selectable-quant lists) and return the MTP draft-head path.
-    private func repoMtpSidecar(repoId: String) async -> String? {
-        guard let url = Self.hubURL("/api/models/\(repoId)/tree/main?recursive=true") else { return nil }
-        guard let (data, response) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(url)),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
-        return Self.mtpSidecarPath(in: entries.compactMap { $0["path"] as? String })
-    }
-
-    /// The MTP draft-head path in a repo's file list, if any — the ds4
-    /// speculative-decode dependency (`*-MTP-*.gguf`). Pure + testable.
-    nonisolated static func mtpSidecarPath(in files: [String]) -> String? {
-        files.first { path in
-            let base = (path as NSString).lastPathComponent.lowercased()
-            return base.hasSuffix(".gguf") && (base.contains("-mtp-") || base.contains("-mtp."))
-        }
     }
 
     // MARK: - Multi-variant MLX repos
@@ -1515,13 +1529,13 @@ class DownloadManager: ObservableObject {
     /// Post-await cleanup for `startMlxVariant` — wipes the VARIANT's dir, not
     /// the repo's, so a cancelled 8-bit never takes a finished 4-bit with it.
     private func finalizeIfCancelledVariant(repoId: String, dest: String) {
-        guard Task.isCancelled else { return }
+        guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
         Self.removeModelFiles(at: newLayoutDir(for: dest), roots: [modelsDir])
     }
 
     /// Convenience for callers that name a single-file quant directly (the
-    /// built-in ds4/GGUF catalog entries). Wraps it as a one-file shard group.
+    /// built-in GGUF catalog entries). Wraps it as a one-file shard group.
     func startGguf(repoId: String, ggufFilename: String, onFinish: @escaping @MainActor () -> Void) {
         startGguf(
             repoId: repoId,
@@ -1535,7 +1549,7 @@ class DownloadManager: ObservableObject {
     /// takes the whole subfolder), taking the repo folder down only when nothing
     /// servable is left — never a sibling quant.
     private func finalizeIfCancelledGguf(repoId: String, shards: [String]) {
-        guard Task.isCancelled else { return }
+        guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
         guard let primary = shards.first else { return }
         // Destination-scoped: a cancel cleans up what THIS transfer wrote
@@ -1581,7 +1595,7 @@ class DownloadManager: ObservableObject {
     /// dir. Runs after `download()` has fully returned, so the file handle is
     /// closed and it's safe to delete. On normal completion this is a no-op.
     private func finalizeIfCancelled(repoId: String) {
-        guard Task.isCancelled else { return }
+        guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
         wipeDownloadDir(repoId)
     }
@@ -1701,10 +1715,8 @@ class DownloadManager: ObservableObject {
     }
 
     /// Download a GGUF quant's files from a HuggingFace repo. `files` is one
-    /// repo-relative path for a single-file quant (the ds4-backed entries, e.g.
-    /// DeepSeek-V4-Flash, and single-file GGUF picks), a sharded quant's ordered
-    /// shard list (large GGUFs HF splits over ~50 GB), and/or any auto-download
-    /// dependency (the ds4 MTP draft head). Mirrors `download(repoId:)`'s
+    /// repo-relative path for a single-file quant, or a sharded quant's ordered
+    /// shard list (large GGUFs HF splits over ~50 GB). Mirrors `download(repoId:)`'s
     /// resume/retry/disk-space shape, looped over each file; progress is
     /// `fileIndex/fileCount` and byte progress spans them all. A nested subfolder
     /// (`<quant>/<quant>-00001-of-…`) is created as needed, mirroring HF's layout.
@@ -1715,6 +1727,7 @@ class DownloadManager: ObservableObject {
 
         do {
             try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+            if destDirOverride == nil { PackSource(repo: repoId).write(dir: destDir) }
 
             // HEAD every shard up front so progress + the disk-space precheck see
             // the WHOLE quant, not just the first shard.
@@ -1733,11 +1746,15 @@ class DownloadManager: ObservableObject {
                 sizes.append(sz)
             }
             let totalSize = max(sizes.reduce(Int64(0), +), 1)
+            let remainingSize = Self.remainingBytesToDownload(
+                files: zip(shards, sizes).map { ($0, $1) },
+                in: destDir
+            )
 
-            if let available = VolumeCapacity.available(atPath: destDir),
-               totalSize > 1, available < totalSize {
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -1795,7 +1812,7 @@ class DownloadManager: ObservableObject {
                         if Self.isCancellation(error) { throw CancellationError() }
                         if attempt < maxRetries - 1 {
                             let isStall = error is DownloadStallError
-                            let delay = isStall ? 2.0 : Double(attempt + 1) * 2.0
+                            let delay = isStall ? retryBaseDelay : Double(attempt + 1) * retryBaseDelay
                             let reason = isStall ? "Download stalled" : "Connection lost"
                             downloads[repoId]?.statusText = "\(reason), retrying in \(Int(delay))s... (\(attempt + 2)/\(maxRetries))"
                             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -1809,7 +1826,6 @@ class DownloadManager: ObservableObject {
                 downloads[repoId]?.progress = Double(baseDownloaded) / Double(totalSize)
             }
 
-            if destDirOverride == nil { PackSource(repo: repoId).write(dir: destDir) }
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete", fileIndex: shards.count, fileCount: shards.count)
         } catch {
             if Task.isCancelled { return }
@@ -1832,7 +1848,7 @@ class DownloadManager: ObservableObject {
         return Self.hubURL("/\(repoId)/resolve/main/\(encoded)")!
     }
 
-    private func presentFailureAlert(repoId: String, message: String) {
+    func presentFailureAlert(repoId: String, message: String) {
         let modelName = repoId.components(separatedBy: "/").last ?? repoId
         let alert = NSAlert()
         alert.messageText = L10n.format("Download Failed: %@", modelName)
@@ -1934,18 +1950,24 @@ class DownloadManager: ObservableObject {
         // it instead of merging sibling repos. Only COMPLETE quants (every shard
         // present) become models — an interrupted split stays a resumable partial.
         let quantPaths = ggufQuantPathsForModelDir(resolved)
-        if !quantPaths.isEmpty {
-            let complete = GgufQuant.groupQuants(quantPaths).filter { $0.isComplete }
-            return complete.compactMap { quant -> LocalModel? in
+        let unfinished = unfinishedGgufQuants(inDir: resolved, committed: quantPaths)
+        if !quantPaths.isEmpty || !unfinished.isEmpty {
+            let complete = GgufQuant.groupQuants(quantPaths).filter { q in
+                q.isComplete && !unfinished.contains { $0.filename == q.filename }
+            }
+            return (complete + unfinished).compactMap { quant -> LocalModel? in
                 let primaryBase = (quant.filename as NSString).lastPathComponent
                 guard let modelType = ggufModelType(forBasename: primaryBase) else { return nil }
                 let primaryPath = (resolved as NSString).appendingPathComponent(quant.filename)
-                // Size = the whole quant (sum across every shard on disk).
-                // resolvedFileSize follows symlinks so an HF-cached quant reports
-                // its blob size, not the ~76 B link size.
+                // Size = the whole quant (sum across every shard on disk, an
+                // unfinished one's `.partial` included). resolvedFileSize follows
+                // symlinks so an HF-cached quant reports its blob size, not the
+                // ~76 B link size.
                 let size = quant.allFiles.reduce(UInt64(0)) { acc, rel in
-                    acc + resolvedFileSize((resolved as NSString).appendingPathComponent(rel))
+                    let p = (resolved as NSString).appendingPathComponent(rel)
+                    return acc + max(resolvedFileSize(p), resolvedFileSize(p + ".partial"))
                 }
+                let isUnfinished = unfinished.contains { $0.filename == quant.filename }
                 return LocalModel(
                     // The primary shard, not the folder — two quants of one repo
                     // must not collide on id or SwiftUI collapses them into one row.
@@ -1958,7 +1980,8 @@ class DownloadManager: ObservableObject {
                     kind: .base,
                     quantFile: primaryBase,
                     quantLabel: quant.label,
-                    sizeBytes: Int64(size)
+                    sizeBytes: Int64(size),
+                    defect: isUnfinished ? .interruptedDownload : nil
                 )
             }
         }
@@ -2001,6 +2024,7 @@ class DownloadManager: ObservableObject {
             contextLength: meta.contextLength,
             numExperts: meta.numExperts,
             activeExperts: meta.activeExperts,
+            supportsQwen4Prefill: meta.supportsQwen4Prefill,
             hasMtpHead: dirHasMtpHead(atDir: resolved),
             sizeBytes: Int64(size),
             defect: defect,
@@ -2111,6 +2135,7 @@ class DownloadManager: ObservableObject {
         var contextLength: Int? = nil
         var numExperts: Int? = nil
         var activeExperts: Int? = nil
+        var supportsQwen4Prefill = false
     }
 
     /// Parse the subset of `config.json` the Downloaded tab surfaces. `nonisolated`
@@ -2120,6 +2145,7 @@ class DownloadManager: ObservableObject {
         var meta = ConfigMetadata()
         guard let data = FileManager.default.contents(atPath: configPath),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return meta }
+        meta.supportsQwen4Prefill = Qwen4Prefill.supports(cfg)
         if let mt = cfg["model_type"] as? String {
             meta.modelType = mt
             meta.lacksMediaMarkers = !mediaMarkersHold(modelType: mt, config: cfg)
@@ -2605,6 +2631,31 @@ class DownloadManager: ObservableObject {
         var request = URLRequest(url: url)
         for (key, value) in hfHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
         return request
+    }
+
+    /// Bytes still needed on disk for `files` under `destDir`, excluding files
+    /// already complete at their expected size and resumable `.partial` bytes.
+    nonisolated static func remainingBytesToDownload(
+        files: [(localPath: String, size: Int64)],
+        in destDir: String
+    ) -> Int64 {
+        let fm = FileManager.default
+        var remaining: Int64 = 0
+        for (localPath, fileSize) in files where fileSize > 0 {
+            let destPath = (destDir as NSString).appendingPathComponent(localPath)
+            if let attrs = try? fm.attributesOfItem(atPath: destPath),
+               let existingSize = attrs[.size] as? Int64,
+               existingSize == fileSize {
+                continue
+            }
+            let partialPath = destPath + ".partial"
+            let banked = min(
+                max(ChunkedFileDownloader.resumableBytes(partialPath: partialPath, fileSize: fileSize), 0),
+                fileSize
+            )
+            remaining += fileSize - banked
+        }
+        return remaining
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

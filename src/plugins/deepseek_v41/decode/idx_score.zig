@@ -92,7 +92,7 @@ fn ranges(rows: usize, ncols: usize) usize {
 pub fn scores(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, q: A, w: A, keys: A, p0: usize, ratio: usize, cand: ?A) !?A {
     if (!mlx.streamIsGpu(sc.s) or !nax.naxAvailable() or m.qat_off) return null;
     const rows = dim(q, 0);
-    if (rows == 0 or rows > decode.rowsCap() or ratio == 0) return null;
+    if (rows == 0 or rows > decode.max_rows or ratio == 0) return null;
     const qdt = mlx.mlx_array_dtype(q);
     if ((qdt != .float32 and qdt != .bfloat16) or mlx.mlx_array_dtype(keys) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return null;
     if (mlx.getShape(q).len != 3 or dim(q, 1) != heads or dim(q, 2) != channels) return null;
@@ -146,7 +146,7 @@ fn poolPlan(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, li: usize, rows: A, pe
     const wk = iw.wk orelse return null;
     const ratio: usize = ly.ratio;
     const r = dim(rows, 0);
-    if (r == 0 or r > decode.rowsCap() or (ratio != 1 and ratio != 2) or m.cfg.head_dim != 512 or m.cfg.dsv4_index_head_dim != channels) return null;
+    if (r == 0 or r > decode.max_rows or (ratio != 1 and ratio != 2) or m.cfg.head_dim != 512 or m.cfg.dsv4_index_head_dim != channels) return null;
     if (wk.ext != null or mlx.mlx_array_dtype(wk.w) != .bfloat16 or wk.s.ctx != null or mlx.mlx_array_dtype(cw.norm) != .bfloat16 or mlx.mlx_array_dtype(iw.k_norm) != .bfloat16) return null;
     const pooling = ratio == 2;
     if (dim(rows, 1) != (if (pooling) @as(usize, 1024) else 512) or mlx.mlx_array_dtype(rows) != (if (pooling) mlx.mlx_dtype.float32 else .bfloat16)) return null;
@@ -236,7 +236,7 @@ const ScoreCase = struct {
     }
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > decode.rowsCap() or s.n == 0 or s.k != channels) return null;
+        if (s.rows == 0 or s.rows > decode.max_rows or s.n == 0 or s.k != channels) return null;
         var g = metal.Geometry{ .grid = .{ ci(ranges(s.rows, cols(p, s)) * s.rows * sg_per_tg * 32), 1, 1 }, .tg = .{ sg_per_tg * 32, 1, 1 } };
         g.out(&.{ ci(s.rows), ci(cols(p, s)) }, .float32);
         g.dtype("QT", .bfloat16);
@@ -305,7 +305,7 @@ const PoolCase = struct {
     }
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > decode.rowsCap() or s.k != 512 or s.n > @intFromBool(p.pooling) or groups(p, s) == 0) return null;
+        if (s.rows == 0 or s.rows > decode.max_rows or s.k != 512 or s.n > @intFromBool(p.pooling) or groups(p, s) == 0) return null;
         const G = groups(p, s);
         var g = metal.Geometry{ .grid = .{ ci((G + @intFromBool(leftover(p, s))) * 128), 1, 1 }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ ci(G), 512 }, .bfloat16);
@@ -503,7 +503,7 @@ pub fn register(set: *kc.Set) !void {
 const testing = std.testing;
 
 /// Host copy of `x` as f64 (any float dtype).
-pub fn hostF64(x: A) ![]f64 {
+fn hostF64(x: A) ![]f64 {
     const f = try dsv41.hostF32(x);
     defer testing.allocator.free(f);
     const out = try testing.allocator.alloc(f64, f.len);
@@ -512,7 +512,7 @@ pub fn hostF64(x: A) ![]f64 {
 }
 
 /// Rows [0, n) of the layer's index keys.
-pub fn keyRows(sc: *dsv41.Scope, ls: *const dsv41.LState, n: usize) !A {
+fn keyRows(sc: *dsv41.Scope, ls: *const dsv41.LState, n: usize) !A {
     const rows = ls.idx_k.?;
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_slice(&o, rows.buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), ci(rows.width) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s), &o);
@@ -520,7 +520,7 @@ pub fn keyRows(sc: *dsv41.Scope, ls: *const dsv41.LState, n: usize) !A {
 
 /// The unit roundoff of f32 and the bound on a sum of n terms: gamma_n = n u / (1 - n u).
 const u32_: f64 = 0x1p-24;
-pub fn gamma(n: usize) f64 {
+fn gamma(n: usize) f64 {
     const nu = @as(f64, @floatFromInt(n)) * u32_;
     return nu / (1 - nu);
 }
@@ -528,7 +528,7 @@ pub fn gamma(n: usize) f64 {
 const Truth = struct { val: []f64, mag: []f64 };
 
 /// The scores in float64 from the host copies of q, w and keys (slot `s` of row r reads key `key_of(r, s)` or -inf).
-pub fn truthScores(q: []const f64, w: []const f64, keys: []const f64, rows: usize, nb: usize, p0: usize, ratio: usize, cand: ?[]const i32, ncols: usize) !Truth {
+fn truthScores(q: []const f64, w: []const f64, keys: []const f64, rows: usize, nb: usize, p0: usize, ratio: usize, cand: ?[]const i32, ncols: usize) !Truth {
     const val = try testing.allocator.alloc(f64, rows * ncols);
     const mag = try testing.allocator.alloc(f64, rows * ncols);
     const wsc: f64 = wscale;
@@ -560,7 +560,7 @@ pub fn truthScores(q: []const f64, w: []const f64, keys: []const f64, rows: usiz
 }
 
 /// q `[R, 32, 128]` as the indexer makes it (rope + fp4 round trip, f32), w `[R, 32]` bf16.
-pub fn randomQ(fx: *fixture.Fixture, sc: *dsv41.Scope, rows: usize, p0: usize) !struct { q: A, w: A } {
+fn randomQ(fx: *fixture.Fixture, sc: *dsv41.Scope, rows: usize, p0: usize) !struct { q: A, w: A } {
     const x = try fx.normal(&.{ ci(rows), heads, channels }, .float32, 0, 1.5);
     defer _ = mlx.mlx_array_free(x);
     const off = try sc.keep(mlx.mlx_array_new_int(@intCast(p0)));
@@ -673,7 +673,7 @@ const ByScore = struct {
 
 /// Per row, the picks of `x`'s top half (finite scores, ties to the lower index) that `y`'s top half lacks, and how many
 /// of those lie further from the half's last score than f32 reassociation moves a score (`mag`: its terms' magnitude).
-pub fn pickDiffs(gpa: std.mem.Allocator, x: []const f32, y: []const f32, mag: []const f64, rows: usize, ncols: usize) ![2]usize {
+fn pickDiffs(gpa: std.mem.Allocator, x: []const f32, y: []const f32, mag: []const f64, rows: usize, ncols: usize) ![2]usize {
     const order = try gpa.alloc(usize, ncols);
     defer gpa.free(order);
     const in_y = try gpa.alloc(bool, ncols);
@@ -892,7 +892,7 @@ fn nowUs() i64 {
 
 /// Median over 7 evaluations (after 2) of the `ctx.n` steps `ctx.build` makes off the clock (the arrays it returns
 /// are evaluated), in microseconds in all; the host's graph building is not timed.
-pub fn evalTotalUs(gpa: std.mem.Allocator, s: mlx.mlx_stream, ctx: anytype) !f64 {
+fn evalTotalUs(gpa: std.mem.Allocator, s: mlx.mlx_stream, ctx: anytype) !f64 {
     var times: [7]f64 = undefined;
     for (0..2 + times.len) |rep| {
         var sc = dsv41.Scope.init(gpa, s);

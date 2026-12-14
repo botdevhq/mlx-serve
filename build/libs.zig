@@ -1,6 +1,6 @@
-//! What a graph compiles in and links: the vendored C/C++ sources, the embedded engines (ds4, llama.cpp, ANE), the
-//! staged mlx + mlx-c, the modules the engine imports by name (C headers, embedded sources, Sushi's EXL3), the expert
-//! stream's C sources.
+//! What a graph compiles in and links: the vendored C/C++ sources, the embedded engines (llama.cpp, ANE), the
+//! staged mlx + mlx-c, the modules the engine imports by name (C headers, embedded sources), the expert stream's C
+//! sources.
 
 const std = @import("std");
 
@@ -12,12 +12,15 @@ const std = @import("std");
 /// (`zig build test` is Debug and ran 6 crashed tests without it).
 pub const stb_write_flags: []const []const u8 = &.{ "-O2", "-fno-sanitize=undefined" };
 
-/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode), xatlas UV unwrapping + FQMS decimation (MIT, vendored)
-/// with C shims for the Hunyuan3D texture paint stage (lib/{xatlas,fqms}, src/sdk/mesh/uvwrap.zig): portable C/C++.
-pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode): portable C.
+pub fn addImageVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_write_impl.c"), .flags = stb_write_flags });
     mod.addIncludePath(b.path("lib"));
+}
+
+/// xatlas UV unwrapping + FQMS decimation (MIT, vendored) with C shims for Hunyuan3D texture paint (`src/sdk/mesh/uvwrap.zig`).
+pub fn addMeshVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas_shim.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addIncludePath(b.path("lib/xatlas"));
@@ -25,108 +28,39 @@ pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addIncludePath(b.path("lib/fqms"));
 }
 
-/// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers, the opencode2
-/// plugin and the agent skill.
+/// stb_image + stb_image_write + xatlas + FQMS.
+pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+    addImageVendorSources(b, mod);
+    addMeshVendorSources(b, mod);
+}
+
+/// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers and the agent
+/// skill.
 pub const Embedded = struct {
     mlx_steel_sources: *std.Build.Module,
-    opencode2_plugin: *std.Build.Module,
     agent_skills: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Embedded {
         return .{
             .mlx_steel_sources = b.createModule(.{ .root_source_file = b.path("lib/mlx_steel_sources.zig"), .target = target, .optimize = optimize }),
-            .opencode2_plugin = b.createModule(.{ .root_source_file = b.path("lib/opencode2_plugin.zig"), .target = target, .optimize = optimize }),
             .agent_skills = b.createModule(.{ .root_source_file = b.path("skills/agent_skills.zig"), .target = target, .optimize = optimize }),
         };
     }
 };
 
-/// Translates a single C header into an importable module (`@import("name")`
-/// at the call site) via `addTranslateC`, replacing an inline `@cImport` —
-/// removed as a language builtin in 0.17.0-dev.
-pub fn addCHeaderModule(
-    b: *std.Build,
-    header_path: std.Build.LazyPath,
-    include_dir: std.Build.LazyPath,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    ios_sdk: []const u8,
-) *std.Build.Module {
-    const translate = b.addTranslateC(.{
-        .root_source_file = header_path,
-        .target = target,
-        .optimize = optimize,
-    });
-    translate.addIncludePath(include_dir);
-    // iOS cross-compile: addTranslateC (0.17's @cImport replacement) does NOT
-    // inherit the parent module's SDK include search the way inline @cImport
-    // used to, so a header that pulls in <stdio.h>/<inttypes.h> can't find the
-    // Apple libc and translation fails. Wire the SDK's system include here.
-    // Host builds pass "" (their toolchain resolves the system headers).
-    if (ios_sdk.len > 0)
-        translate.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{ios_sdk}) });
-    return translate.createModule();
-}
+/// Static C extern modules (`@import("stb")`, `@import("webp")`),
+/// avoiding `addTranslateC` invocations on every graph.
+pub const CModules = struct {
+    stb: *std.Build.Module,
+    webp: *std.Build.Module,
 
-pub fn addDs4Sources(b: *std.Build, module: *std.Build.Module) void {
-    // Match ds4's Makefile flags (lib/ds4/Makefile lines 10–11). We drop
-    // `-mcpu=native` so the produced binary stays portable across Apple
-    // Silicon generations — ds4 itself ships portable IR for its Metal
-    // kernels, and the C host code is not perf-critical compared to the GPU
-    // path. `-Wno-unused-parameter` + `-Wno-unused-variable` keep upstream's
-    // warnings from breaking our build without patching the submodule.
-    const c_flags = &[_][]const u8{
-        "-O3",
-        "-ffast-math",
-        "-std=c99",
-        "-Wno-unused-parameter",
-        "-Wno-unused-variable",
-        "-Wno-unused-but-set-variable",
-        "-Wno-unused-function",
-        "-Wno-deprecated-declarations",
-    };
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4.c"), .flags = c_flags });
-    // ds4.c #includes ds4_distributed.h; the engine/session path links its impl.
-    // ds4_gpu.h is implemented in ds4_metal.m; ds4_kvstore/web/help/agent.c and
-    // ds4_gpu_args.c are CLI/server-only and not part of the library path
-    // mlx-serve embeds (upstream Makefile CORE_OBJS is the authority).
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4_distributed.c"), .flags = c_flags });
-    // SSD weight-streaming (issue #39): ds4_ssd.c is a standalone TU (#includes
-    // only ds4_ssd.h) implementing the streaming expert cache the engine_options
-    // ssd_streaming_* fields drive. Added upstream after the previous pin.
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4_ssd.c"), .flags = c_flags });
-    // Two-machine tensor parallelism + multi-GPU layer placement (pin 9139e2a):
-    // ds4.c references ds4_tp_* and ds4_compute_layer_placement/ds4_layer_pack_print
-    // unconditionally, so both TUs must link even though we never enable TP.
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4_tp.c"), .flags = c_flags });
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4_layer_pack.c"), .flags = c_flags });
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4_image.c"), .flags = c_flags });
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4_engram.c"), .flags = c_flags });
-    // Our own shim: exports sizeof/offsetof of the real C structs so the
-    // ds4_ffi.zig layout test catches mirror drift (mid-struct-insert class).
-    module.addCSourceFile(.{ .file = b.path("src/ds4_layout_check.c"), .flags = c_flags });
-
-    const objc_flags = &[_][]const u8{
-        "-O3",
-        "-ffast-math",
-        "-fobjc-arc",
-        "-Wno-unused-parameter",
-        "-Wno-unused-variable",
-        "-Wno-unused-but-set-variable",
-        "-Wno-unused-function",
-        "-Wno-deprecated-declarations",
-    };
-    module.addCSourceFile(.{ .file = b.path("lib/ds4/ds4_metal.m"), .flags = objc_flags });
-}
-
-/// ds4 on its CUDA backend: scripts/build-ds4-linux.sh links upstream's library objects
-/// (nvcc) into lib/ds4-linux/libds4.so, with its GNU C++ runtime and CUDA libraries inside.
-pub fn addDs4LinuxLib(b: *std.Build, module: *std.Build.Module) void {
-    module.addIncludePath(b.path("lib/ds4"));
-    module.addLibraryPath(b.path("lib/ds4-linux"));
-    module.linkSystemLibrary("ds4", .{ .use_pkg_config = .no });
-    module.addCSourceFile(.{ .file = b.path("src/ds4_layout_check.c"), .flags = &.{"-std=c99"} });
-}
+    pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) CModules {
+        return .{
+            .stb = b.createModule(.{ .root_source_file = b.path("src/ffi/stb.zig"), .target = target, .optimize = optimize }),
+            .webp = b.createModule(.{ .root_source_file = b.path("src/ffi/webp.zig"), .target = target, .optimize = optimize }),
+        };
+    }
+};
 
 /// ANE prefill offload sources (lib/ane): the private-framework bridge and
 /// the per-layer MLP program builder, both ARC objc. Runtime-probed —
@@ -140,6 +74,17 @@ pub fn addAneSources(b: *std.Build, module: *std.Build.Module) void {
     module.addCSourceFile(.{ .file = b.path("lib/ane/ane_bridge.m"), .flags = objc_flags });
     module.addCSourceFile(.{ .file = b.path("lib/ane/ane_mlp.m"), .flags = objc_flags });
     module.addIncludePath(b.path("lib/ane"));
+}
+
+/// Dynamic ibverbs shim for macOS Thunderbolt 5 RDMA KV-cache transfer (`lib/rdma_shim`).
+/// Uses `dlopen("librdma.dylib")` at runtime so builds have zero link-time dependency on
+/// Thunderbolt RDMA and degrade cleanly on hosts without it.
+pub fn addRdmaShimSources(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{
+        .file = b.path("lib/rdma_shim/rdma_shim.c"),
+        .flags = &.{ "-O2", "-std=c11", "-Wall", "-Wextra" },
+    });
+    module.addIncludePath(b.path("lib/rdma_shim"));
 }
 
 pub fn addLlamaLib(b: *std.Build, module: *std.Build.Module) void {
@@ -219,20 +164,6 @@ pub fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
 }
 
-/// `src/sdk/quant/exl3/sushi/`: Sushi's EXL3 + STQ module (`sushi_exl3`), kept as upstream ships it. It reaches
-/// mlx, log and io_util through `mlx_host`, so the host root exposes them.
-pub fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
-    const exl3 = b.createModule(.{
-        .root_source_file = b.path("src/sdk/quant/exl3/sushi/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "mlx_host", .module = host }},
-    });
-    host.addImport("sushi_exl3", exl3);
-    return exl3;
-}
-
 /// The expert stream's C side (`src/sdk/weights/streamed/csrc/`, absorbed from davidtai/mlx-stream): the read pool
 /// (pthreads, pread into slot rows), its MTLSharedEvent signal (non-ARC objc), and the MLX event / alloc shims the
 /// `HostGpu` table serves, which include the staged MLX's private headers. `inject`: the read pool's scripted faults
@@ -249,7 +180,6 @@ pub fn addStreamSources(b: *std.Build, m: *std.Build.Module, inject: bool) void 
     m.addCSourceFile(.{ .file = b.path(csrc ++ "/mlx_event_shim.cpp"), .flags = cxx });
     m.addCSourceFile(.{ .file = b.path(csrc ++ "/mlx_alloc_shim.cpp"), .flags = cxx });
     m.addIncludePath(b.path(csrc));
-    m.addIncludePath(b.path("lib/mlx/include"));
     m.addIncludePath(b.path("lib/mlx/include/metal_cpp"));
     m.addIncludePath(b.path("lib/mlxc-src"));
     m.linkSystemLibrary("mlx", .{ .use_pkg_config = .no });
@@ -257,36 +187,4 @@ pub fn addStreamSources(b: *std.Build, m: *std.Build.Module, inject: bool) void 
     // CLI zip in lib/ beside the binary.
     m.addRPath(.{ .cwd_relative = "@executable_path/../Frameworks" });
     m.addRPath(.{ .cwd_relative = "@executable_path/lib" });
-}
-
-/// In-tree Full GLM-5.3 (`glm_moe_dsa`) streaming module rooted at `src/mlx_stream.zig`.
-/// C sources (`addStreamSources`) are compiled onto the host/engine module once; this package imports `mlx_host` and its
-/// isolated `sdk` (`src/plugins/glm_moe_dsa/rt/streamed/sdk/root.zig`).
-pub fn addMlxStreamModule(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
-    host.addImport("mlx_stream", mlxStreamPkg(b, host, "src/mlx_stream.zig", target, optimize, false, false));
-}
-
-pub fn mlxStreamPkg(b: *std.Build, host: *std.Build.Module, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, inject: bool, c_sources: bool) *std.Build.Module {
-    const sdk = b.createModule(.{
-        .root_source_file = b.path("src/plugins/glm_moe_dsa/rt/streamed/sdk/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "mlx_host", .module = host }},
-    });
-    const m = b.createModule(.{
-        .root_source_file = b.path(root),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{ .{ .name = "mlx_host", .module = host }, .{ .name = "sdk", .module = sdk } },
-    });
-    if (c_sources) addStreamSources(b, m, inject);
-    return m;
-}
-
-var plugin_profile_opt: ?bool = null;
-pub fn pluginProfile(b: *std.Build) bool {
-    if (plugin_profile_opt == null) plugin_profile_opt = b.option(bool, "plugin-profile", "Compile the mlx-stream plugin's profile probes in (profile builds only)") orelse false;
-    return plugin_profile_opt.?;
 }

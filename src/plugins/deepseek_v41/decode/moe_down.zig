@@ -69,7 +69,7 @@ pub fn moeDown(sc: *dsv41.Scope, kern: mlx.mlx_fast_metal_kernel, rb: usize, dow
     const K = dims(act, 2);
     const N = dims(x1, 2);
     const nt = rb * (K / 128);
-    if (R < 1 or R > decode.rowsCap() or dims(act, 1) != TOPK + 1 or dims(x1, 0) != R or dims(x1, 1) != HC or dims(idx, 0) != R or dims(idx, 1) != TOPK) return null;
+    if (R < 1 or R > decode.max_rows or dims(act, 1) != TOPK + 1 or dims(x1, 0) != R or dims(x1, 1) != HC or dims(idx, 0) != R or dims(idx, 1) != TOPK) return null;
     if (K == 0 or K % 128 != 0 or K > max_k or N % rb != 0 or sp.post.ctx == null or sp.comb.ctx == null) return null;
     const bits = down.qp.bits;
     const gs = down.qp.group_size;
@@ -80,25 +80,6 @@ pub fn moeDown(sc: *dsv41.Scope, kern: mlx.mlx_fast_metal_kernel, rb: usize, dow
     if (mlx.mlx_array_dtype(down.w) != .uint32 or mlx.mlx_array_dtype(shared.w) != .uint32 or mlx.mlx_array_dtype(shared.s) != .uint8) return null;
     if (mlx.mlx_array_dtype(sp.post) != .float32 or mlx.mlx_array_dtype(sp.comb) != .float32 or mlx.mlx_array_size(sp.post) != R * HC or mlx.mlx_array_size(sp.comb) != R * HC * HC) return null;
     if (dims(down.w, 1) != N or dims(down.w, 2) != K * bits / 32 or dims(down.s, 2) != K / gs or dims(shared.w, 0) != N or dims(shared.w, 1) != K / 4 or dims(shared.s, 1) != K / 32) return null;
-    // `--verify-exact moe`: multi-row `dec_moe_down` sorts (row, pick) pairs by expert id, changing per-row sum order vs R=1.
-    if (@import("../vexact.zig").on(.moe, R) and R <= decode.max_rows) {
-        var ys: [decode.max_rows]A = undefined;
-        for (0..R) |r| {
-            var a1 = mlx.mlx_array_new();
-            const act_r = try sc.res(mlx.mlx_contiguous(&a1, try sc.slice(act, 0, r, r + 1), false, sc.s), &a1);
-            var idx_c = mlx.mlx_array_new();
-            const idx_r = try sc.res(mlx.mlx_contiguous(&idx_c, try sc.slice(idx, 0, r, r + 1), false, sc.s), &idx_c);
-            var x1c = mlx.mlx_array_new();
-            const x1_r = try sc.res(mlx.mlx_contiguous(&x1c, try sc.slice(x1, 0, r, r + 1), false, sc.s), &x1c);
-            var p1 = mlx.mlx_array_new();
-            const post_r = try sc.res(mlx.mlx_contiguous(&p1, try sc.slice(sp.post, 0, r, r + 1), false, sc.s), &p1);
-            var c1 = mlx.mlx_array_new();
-            const comb_r = try sc.res(mlx.mlx_contiguous(&c1, try sc.slice(sp.comb, 0, r, r + 1), false, sc.s), &c1);
-            const sp_r: dsv41.Split = .{ .pre = none, .post = post_r, .comb = comb_r };
-            ys[r] = (try moeDown(sc, kern, rb, down, shared, act_r, idx_r, x1_r, &sp_r)) orelse return null;
-        }
-        return try sc.concat(ys[0..R], 0);
-    }
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ ci(R), HC, ci(N) };
@@ -240,7 +221,7 @@ fn checkRows(gpa: std.mem.Allocator, fx: *fixture.Fixture, li: usize, kern: mlx.
 }
 
 test "dsv41 dec moe_down: 1 to 6 rows are no further from f32 truth than today's chain, distinct and shared picks" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     mlx.installErrorHandler();
     const kern = try build();
@@ -281,7 +262,7 @@ fn serve(sc: *dsv41.Scope, kern: mlx.mlx_fast_metal_kernel, rb: usize, o: struct
 }
 
 test "dsv41 dec moe_down: declines what it does not serve and runs what it does" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const kern = try build();
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
@@ -309,7 +290,7 @@ const Rng = struct {
         return k;
     }
 
-    /// Random words (any bits are valid 3-bit codes and fp8 bytes bar fp8's NaNs, which the kernel reads as 480).
+    /// Random words (any bits are valid 3-bit codes and fp8 bytes bar fp8's NaNs, which the kernel reads as NaN, as MLX does).
     fn bits(self: *Rng, sc: *dsv41.Scope, shape: []const c_int) !A {
         const k = try self.key();
         defer _ = mlx.mlx_array_free(k);
@@ -399,7 +380,7 @@ const Chain = struct {
 };
 
 test "dsv41 dec moe_down: ubench" {
-    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     mlx.installErrorHandler();
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
@@ -519,7 +500,7 @@ const DownK = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         const nt = rows_per_tg * (s.k / 128);
-        if (s.rows < 1 or s.rows > decode.rowsCap() or s.n == 0 or s.n % rows_per_tg != 0 or s.k == 0 or s.k % 128 != 0 or s.k > max_k or p.experts < TOPK or p.experts > 64) return null;
+        if (s.rows < 1 or s.rows > decode.max_rows or s.n == 0 or s.n % rows_per_tg != 0 or s.k == 0 or s.k % 128 != 0 or s.k > max_k or p.experts < TOPK or p.experts > 64) return null;
         var g = metal.Geometry{ .grid = .{ ci(s.n / rows_per_tg * nt), 1, 1 }, .tg = .{ ci(nt), 1, 1 } };
         g.out(&.{ ci(s.rows), HC, ci(s.n) }, adt);
         g.int("K", s.k);
@@ -568,7 +549,7 @@ const DownK = struct {
                 try routed.random(rng, k.scratch());
                 for (bytes) |*b| {
                     b.* = rng.int(u8);
-                    if (b.* & 0x7f == 0x7f) b.* -= 1; // S.1111.111 is fp8's NaN; the kernel reads it as 480
+                    if (b.* & 0x7f == 0x7f) b.* -= 1; // S.1111.111 is fp8's NaN, and the kernel reads it as NaN
                 }
                 for (exps) |*e| e.* = @floatFromInt(rng.intRangeAtMost(u8, 120, 130));
                 if (f == .nonfinite) {
@@ -693,7 +674,7 @@ test "dsv41 dec moe_down: the declared launch is the shipped wrapper's, byte for
 }
 
 test "dsv41 dec moe_down: the registered kernel passes the contract's gates 1-4" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

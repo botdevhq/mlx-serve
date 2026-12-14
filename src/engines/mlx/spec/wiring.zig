@@ -8,10 +8,11 @@ const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
 const testing = std.testing;
 
-const finishSlot = @import("../finish.zig").finishSlot;
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const scheduler_mod = @import("server_root").mlx_scheduler;
+const finishSlot = scheduler_mod.finish.finishSlot;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const Planner = @import("mtp_groups.zig").Planner;
+const Planner = scheduler_mod.Planner;
 
 /// What `runPrefill` arms in a slot's Generator init options.
 pub const SpecInitWiring = struct {
@@ -48,21 +49,24 @@ pub fn specInitWiring(
     has_dflash: bool,
     enable_pld: bool,
 ) SpecInitWiring {
-    if (owns_module_state) return .{
-        // A module-owned arch that CAN rewind its state across a verify runs
-        // its own MTP head like any other target. PLD and the drafters
-        // stay off regardless: the drafters need a bound sidecar (DflashModel
-        // .bind refuses these archs anyway), and PLD's win case is
-        // echo-shaped traffic the n-gram gate rarely opens on a
-        // head this cheap — neither has been measured on this family, and an
-        // unmeasured spec mode is worse than none. Image requests ride the
-        // head too: `qwen4MtpForward` takes the slot's M-RoPE table.
-        .use_mtp = module_spec_rollback and enable_mtp and has_mtp,
-        .use_drafter = false,
-        .use_dflash = false,
-        .use_pld = false,
-        .native_intent = has_native_draft and enable_mtp,
-    };
+    if (owns_module_state) {
+        // A module-owned arch that CAN rewind its state serves the same modes
+        // as a shell-cached one: DFlash, then its MTP head, then PLD. PLD's
+        // re-forward of the accepted prefix is the module's own restore (the
+        // verify's provisional rows are what `spec_verify` marks). The classic
+        // drafter stays off: it needs a bound sidecar (DflashModel.bind refuses
+        // these archs anyway).
+        const use_dflash_mod = module_spec_rollback and enable_drafter and has_dflash;
+        const use_mtp = !use_dflash_mod and module_spec_rollback and enable_mtp and has_mtp;
+        const native_intent = has_native_draft and enable_mtp;
+        return .{
+            .use_mtp = use_mtp,
+            .use_drafter = false,
+            .use_dflash = use_dflash_mod,
+            .use_pld = module_spec_rollback and enable_pld and !use_mtp and !use_dflash_mod and !native_intent,
+            .native_intent = native_intent,
+        };
+    }
     // A plugin's own block drafter over the shell's caches verifies and commits by itself: no shell mode beside it.
     if (has_native_draft) return .{ .use_mtp = false, .use_drafter = false, .use_dflash = false, .use_pld = false, .native_intent = enable_mtp };
     // enable_drafter is the request-level "assistant sidecar" switch for BOTH
@@ -173,15 +177,8 @@ pub fn publishFirstToken(slot: *Slot) void {
 }
 
 pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32) void {
-    publishSpeculativeBlockOpt(sch, slot, gen, tokens, false);
-}
-
-pub fn publishSpeculativeBlockOpt(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32, skip_eos_check: bool) void {
     if (gen.mtp != null and tokens.len > 0) {
         plannerOutputClock(slot, gen);
-    }
-    if (gen.takeConstraintSpan()) |span| {
-        slot.publishConstraintSpan(span.token_index, span.byte_offset);
     }
     // The Generator has already committed the whole block internally. Publish
     // it incrementally so streaming, cancellation, EOS and usage all observe
@@ -192,7 +189,7 @@ pub fn publishSpeculativeBlockOpt(sch: *Scheduler, slot: *Slot, gen: *Generator,
             if (gen.mtp != null) log.debug("[mtp-publish] cancelled after round: discarded={d}\n", .{tokens.len - i});
             return;
         }
-        if (!skip_eos_check and generate_mod.isEosId(t, slot.eos_token_ids)) {
+        if (generate_mod.isEosId(t, slot.eos_token_ids)) {
             finishSlot(sch, slot, "stop");
             return;
         }
@@ -330,26 +327,42 @@ test "specInitWiring: a module-owned arch only gets the spec modes it can roll b
         try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld and !w.native_intent);
     }
 
-    // Module-owned WITH rollback: its own MTP head arms; the shell
-    // spec modes stay off because none has been measured on this family.
+    // Module-owned WITH rollback: its own MTP head arms when no DFlash
+    // sidecar is bound; a bound DFlash sidecar takes priority over MTP
+    // (same dflash > MTP order as non-module targets).
     {
-        const w = specInitWiring(true, true, false, true, true, true, true, true, true);
+        const w = specInitWiring(true, true, false, true, true, true, true, false, true);
         try testing.expect(w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld and !w.native_intent);
     }
-    // Rollback capability alone never arms a head that is not loaded.
     {
-        const w = specInitWiring(true, true, false, true, false, true, true, true, true);
-        try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld);
+        const w = specInitWiring(true, true, false, true, true, true, true, true, true);
+        try testing.expect(!w.use_mtp and !w.use_drafter and w.use_dflash and !w.use_pld and !w.native_intent);
     }
-    // ...nor one the request opted out of.
+    // Rollback capability alone never arms a head that is not loaded...
+    {
+        const w = specInitWiring(true, true, false, true, false, true, true, false, true);
+        try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash);
+        // ...and with no head armed, PLD is the module's to serve.
+        try testing.expect(w.use_pld);
+    }
+    // ...nor one the request opted out of; PLD takes the round.
     {
         const w = specInitWiring(true, true, false, false, true, true, true, false, true);
-        try testing.expect(!w.use_mtp);
+        try testing.expect(!w.use_mtp and w.use_pld);
+    }
+    // PLD on a module-owned arch: needs the request to ask, the module to
+    // roll back, and no draft head or sidecar intent ahead of it.
+    {
+        const w = specInitWiring(true, true, false, false, false, false, false, false, true);
+        try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash and w.use_pld);
+        try testing.expect(!specInitWiring(true, true, false, false, false, false, false, false, false).use_pld);
+        try testing.expect(!specInitWiring(true, false, false, false, false, false, false, false, true).use_pld);
+        try testing.expect(!specInitWiring(true, true, true, true, false, false, false, false, true).use_pld);
     }
     // An image request keeps the head (the qwen4 head takes the slot's
     // M-RoPE table); the drafters stay off.
     {
-        const w = specInitWiring(true, true, false, true, true, true, true, true, true);
+        const w = specInitWiring(true, true, false, true, true, true, false, false, true);
         try testing.expect(w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld);
     }
 

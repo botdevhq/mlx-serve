@@ -19,7 +19,7 @@ enum ModelFormat: String, CaseIterable, Identifiable, Sendable {
     }
 
     /// HF API `filter` tags to query, each its own request, merged.
-    /// Sushi's EXL3 packs are served on the MLX path but tagged `sushi`, not `mlx`.
+    /// Sushi's DeepSeek packs are served on the MLX path (the `sushi_ds41` plugin) but tagged `sushi`, not `mlx`.
     var filterTags: [String] {
         switch self {
         case .mlx: return ["mlx", "sushi"]
@@ -98,13 +98,6 @@ class HFSearchService: ObservableObject {
         RAMFitness.of(bytes: Int64(model.ramEstimateBytes), memory: memory)
     }
 
-    /// True when the host has at least 96 GB of physical RAM — gate for surfacing
-    /// the DeepSeek-V4-Flash ds4 download entry (model card claims 96 GB+ minimum
-    /// for the IQ2XXS checkpoint).
-    static func isSystemRAM96Plus() -> Bool {
-        return ProcessInfo.processInfo.physicalMemory >= (96 * (UInt64(1) << 30))
-    }
-
     private func fetchPage() async {
         isLoading = true
         defer { isLoading = false }
@@ -120,9 +113,7 @@ class HFSearchService: ObservableObject {
             rawAll.append(contentsOf: raw)
         }
 
-        // Filter out MLX-format DeepSeek-V4 checkpoints — the Zig MLX path
-        // rejects them; users grab the GGUF + ds4 entry from the built-in
-        // catalog. Also filter out Gemma 4 assistant drafters — they aren't
+        // Filter out DeepSeek-V4-Flash repos. Also filter out Gemma 4 assistant drafters — they aren't
         // loadable as a chat target on their own, and already have a
         // dedicated home (the Drafters tab), so showing them in Discover
         // (e.g. searching "assistant") was just confusing clutter.
@@ -274,7 +265,7 @@ class HFSearchService: ObservableObject {
         // is what verifies its structure and earns (or denies) the Download
         // button. Once verified either way, never refetched.
         if model.isServedMediaRepo { return model.mediaStructureVerified == nil }
-        return model.estimatedSizeBytes == 0 && model.isCompatible
+        return (model.estimatedSizeBytes == 0 || model.sizeIsPricedFromName) && model.isCompatible
     }
 
     /// Marker check against a repo TREE: a marker names a file (exact path)
@@ -349,8 +340,9 @@ class HFSearchService: ObservableObject {
         let variants = MlxVariantScan.variants(files: files)
         if !variants.isEmpty { return .mlxVariants(variants) }
 
+        // DeepSeek-V4.1's `engram/` tables are read from disk, never resident.
         let safetensorsSum = files
-            .filter { $0.path.hasSuffix(".safetensors") }
+            .filter { $0.path.hasSuffix(".safetensors") && !$0.path.hasPrefix("engram/") }
             .reduce(Int64(0)) { $0 + $1.size }
         if safetensorsSum > 0 {
             return .safetensorsSum(safetensorsSum)

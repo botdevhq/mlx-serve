@@ -1,27 +1,12 @@
 // dec_in_proj: the attention input of R rows of one layer in one launch. A threadgroup of D / 8 threads, a thread 8 positions of K.
 // Threadgroups in order: q_kv rows (mxfp8, RT each), weights_proj and compressor rows (bf16, RT each), one hc mix each.
 // h = rms(collapse(x, cpre), attn_norm) is made in every threadgroup from x (FUSE), else `hin` holds it.
-static_assert(RT == 4 || RT == 8 || RT == 16, "RT must be a multiple of 4 (4, 8, or 16)");
+static_assert(RT == 4, "a threadgroup's rows are the lanes of one float4 of dots");
 constexpr int HC = 4, NMIX = (2 + HC) * HC, NT = D / 8, NSG = NT / 32;
 constexpr int NGQ = NQ / RT, NGW = NW / RT, NGC = NC / RT;
 const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int tg = threadgroup_position_in_grid.x;
-#ifdef DSV41_ROW_TILES
-// Two four-row tiles keep the original dot reduction with fewer live accumulators.
-// At seven rows both tiles read row 3. Only the first tile owns its outputs.
-static_assert(!FUSE && R == 4 && (TOTAL_ROWS == 7 || TOTAL_ROWS == 8), "two four-row tiles require seven or eight staged rows");
-const int row0_tile = threadgroup_position_in_grid.y * (TOTAL_ROWS - R);
-const int first_output = row0_tile && TOTAL_ROWS == 7 ? 1 : 0;
-x += row0_tile * HC * D;
-hin += row0_tile * D;
-qa += row0_tile * QA;
-kv += row0_tile * (NQ - QA);
-iw += row0_tile * NW;
-comp += row0_tile * NC;
-z += row0_tile * NMIX;
-#endif
 threadgroup float part[(RT + 2) * R * NSG];
-static_assert(sizeof(part) <= 32768, "projection exceeds 32 KiB of threadgroup memory");
 threadgroup float* const pa = part;
 threadgroup float* const ps = part + RT * R * NSG;
 
@@ -34,101 +19,6 @@ if (tg >= NGQ + NGW + NGC) {
     f[j][0] = *(const device float4*)(fr + j * D + 8 * t);
     f[j][1] = *(const device float4*)(fr + j * D + 8 * t + 4);
   }
-#ifdef DSV41_SLIM
-  if constexpr (R <= 8) {
-    constexpr int M0_LEN = (R < 4) ? R : 4;
-    {
-      float dd[M0_LEN], sq[M0_LEN];
-      #pragma unroll
-      for (int r = 0; r < M0_LEN; ++r) {
-        float a = 0.0f, b = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < HC; ++j) {
-          const uint4 xv = *(const device uint4*)(x + (size_t(r) * HC + j) * D + 8 * t);
-          const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
-          #pragma unroll
-          for (int q = 0; q < 4; ++q) {
-            const float2 u = dsv41_bf2(xw[q]);
-            const float4 fa = f[j][q / 2];
-            a += u.x * ((q & 1) ? fa.z : fa.x);
-            b += u.x * u.x;
-            a += u.y * ((q & 1) ? fa.w : fa.y);
-            b += u.y * u.y;
-          }
-        }
-        dd[r] = simd_sum(a);
-        sq[r] = simd_sum(b);
-      }
-      if (lane == 0) {
-        #pragma unroll
-        for (int r = 0; r < M0_LEN; ++r) {
-          ps[r * NSG + sg] = dd[r];
-          ps[(R + r) * NSG + sg] = sq[r];
-        }
-      }
-    }
-    if constexpr (R > 4) {
-      constexpr int M1_LEN = R - 4;
-      float dd[M1_LEN], sq[M1_LEN];
-      #pragma unroll
-      for (int m = 0; m < M1_LEN; ++m) {
-        const int r = 4 + m;
-        float a = 0.0f, b = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < HC; ++j) {
-          const uint4 xv = *(const device uint4*)(x + (size_t(r) * HC + j) * D + 8 * t);
-          const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
-          #pragma unroll
-          for (int q = 0; q < 4; ++q) {
-            const float2 u = dsv41_bf2(xw[q]);
-            const float4 fa = f[j][q / 2];
-            a += u.x * ((q & 1) ? fa.z : fa.x);
-            b += u.x * u.x;
-            a += u.y * ((q & 1) ? fa.w : fa.y);
-            b += u.y * u.y;
-          }
-        }
-        dd[m] = simd_sum(a);
-        sq[m] = simd_sum(b);
-      }
-      if (lane == 0) {
-        #pragma unroll
-        for (int m = 0; m < M1_LEN; ++m) {
-          ps[(4 + m) * NSG + sg] = dd[m];
-          ps[(R + 4 + m) * NSG + sg] = sq[m];
-        }
-      }
-    }
-  } else {
-    for (int r0 = 0; r0 < R; r0 += 4) {
-      const int mlen = metal::min(4, R - r0);
-      for (int m = 0; m < mlen; ++m) {
-        const int r = r0 + m;
-        float a = 0.0f, b = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < HC; ++j) {
-          const uint4 xv = *(const device uint4*)(x + (size_t(r) * HC + j) * D + 8 * t);
-          const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
-          #pragma unroll
-          for (int q = 0; q < 4; ++q) {
-            const float2 u = dsv41_bf2(xw[q]);
-            const float4 fa = f[j][q / 2];
-            a += u.x * ((q & 1) ? fa.z : fa.x);
-            b += u.x * u.x;
-            a += u.y * ((q & 1) ? fa.w : fa.y);
-            b += u.y * u.y;
-          }
-        }
-        const float da = simd_sum(a);
-        const float db = simd_sum(b);
-        if (lane == 0) {
-          ps[r * NSG + sg] = da;
-          ps[(R + r) * NSG + sg] = db;
-        }
-      }
-    }
-  }
-#else
   float dd[R], sq[R];
   #pragma unroll
   for (int r = 0; r < R; ++r) {
@@ -157,16 +47,12 @@ if (tg >= NGQ + NGW + NGC) {
       ps[(R + r) * NSG + sg] = sq[r];
     }
   }
-#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0) {
     #pragma unroll
     for (int r = 0; r < R; ++r) {
       const float a = simd_sum(lane < NSG ? ps[r * NSG + lane] : 0.0f);
       const float b = simd_sum(lane < NSG ? ps[(R + r) * NSG + lane] : 0.0f);
-#ifdef DSV41_ROW_TILES
-      if (r < first_output) continue;
-#endif
       if (lane == 0) z[r * NMIX + m] = a * metal::precise::rsqrt(b / float(HC * D) + eps[0]) * scale[m] + base[m];
     }
   }
@@ -181,18 +67,8 @@ uint4 wb[RT];
 if (is_q) {
   #pragma unroll
   for (int i = 0; i < RT; ++i) {
-#ifdef DSPARK_SEPARATE_KV
-    const bool kv = row0 >= QA;
-    const uint row = (kv ? row0 - QA : row0) + i;
-    const device uint* words = kv ? wkv : wq;
-    const device uchar* scales = kv ? skv : wsc;
-#else
-    const uint row = row0 + i;
-    const device uint* words = wq;
-    const device uchar* scales = wsc;
-#endif
-    wq8[i] = *(const device uint2*)(words + size_t(row) * (D / 4) + 2 * t);
-    sc8[i] = uint(scales[size_t(row) * (D / 32) + t / 4]);
+    wq8[i] = *(const device uint2*)(wq + size_t(row0 + i) * (D / 4) + 2 * t);
+    sc8[i] = uint(wsc[size_t(row0 + i) * (D / 32) + t / 4]);
   }
 } else {
   const device bfloat16_t* wr = is_w ? wp : cw;
@@ -200,195 +76,6 @@ if (is_q) {
   for (int i = 0; i < RT; ++i) wb[i] = *(const device uint4*)(wr + size_t(row0 + i) * D + 8 * t);
 }
 
-#ifdef DSV41_SLIM
-static_assert(!FUSE, "DSV41_SLIM requires staged hin (!FUSE)");
-// Register-slim single-pass (!FUSE, R=2..16, RT in {4, 8, 16}):
-// Weights loaded ONCE into registers (1x DRAM weight read even at R=7..16, eliminating DSV41_ROW_TILES 2x read).
-// Rows processed in chunks of <=4 (4-row parallel hin load MLP, RT/4 groups reusing each hf[4][8] chunk).
-constexpr int NGRP = RT / 4;
-if constexpr (R <= 8) {
-  constexpr int M0_LEN = (R < 4) ? R : 4;
-  {
-    float hf[M0_LEN][8];
-    #pragma unroll
-    for (int m = 0; m < M0_LEN; ++m) {
-      const uint4 hv = *(const device uint4*)(hin + size_t(m) * D + 8 * t);
-      const uint hw[4] = {hv.x, hv.y, hv.z, hv.w};
-      #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const float2 u = dsv41_bf2(hw[q]);
-        hf[m][2 * q] = u.x;
-        hf[m][2 * q + 1] = u.y;
-      }
-    }
-    #pragma unroll
-    for (int grp = 0; grp < NGRP; ++grp) {
-      float dv[4][M0_LEN];
-      if (is_q) {
-        #pragma unroll
-        for (int ii = 0; ii < 4; ++ii) {
-          const int i = grp * 4 + ii;
-          const float s = as_type<float>(sc8[i] == 0u ? 0x400000u : (sc8[i] << 23)) * 256.0f;
-          const float2 a0 = mlxserve_e4m3x2(wq8[i].x), a1 = mlxserve_e4m3x2(wq8[i].x >> 8);
-          const float2 a2 = mlxserve_e4m3x2(wq8[i].y), a3 = mlxserve_e4m3x2(wq8[i].y >> 8);
-          const float w8[8] = {a0.x, a1.x, a0.y, a1.y, a2.x, a3.x, a2.y, a3.y};
-          #pragma unroll
-          for (int m = 0; m < M0_LEN; ++m) {
-            float d = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) d = metal::fma(hf[m][k], w8[k], d);
-            dv[ii][m] = d * s;
-          }
-        }
-      } else {
-        #pragma unroll
-        for (int ii = 0; ii < 4; ++ii) {
-          const int i = grp * 4 + ii;
-          const uint bw[4] = {wb[i].x, wb[i].y, wb[i].z, wb[i].w};
-          #pragma unroll
-          for (int m = 0; m < M0_LEN; ++m) {
-            float d = 0.0f;
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-              const float2 w2 = dsv41_bf2(bw[q]);
-              d = metal::fma(hf[m][2 * q], w2.x, d);
-              d = metal::fma(hf[m][2 * q + 1], w2.y, d);
-            }
-            dv[ii][m] = d;
-          }
-        }
-      }
-      #pragma unroll
-      for (int m = 0; m < M0_LEN; ++m) {
-        const float4 sums = simd_sum(float4(dv[0][m], dv[1][m], dv[2][m], dv[3][m]));
-        if (lane == 0) {
-          #pragma unroll
-          for (int ii = 0; ii < 4; ++ii) pa[((grp * 4 + ii) * R + m) * NSG + sg] = sums[ii];
-        }
-      }
-    }
-  }
-  if constexpr (R > 4) {
-    constexpr int M1_LEN = R - 4;
-    float hf[M1_LEN][8];
-    #pragma unroll
-    for (int m = 0; m < M1_LEN; ++m) {
-      const uint4 hv = *(const device uint4*)(hin + size_t(4 + m) * D + 8 * t);
-      const uint hw[4] = {hv.x, hv.y, hv.z, hv.w};
-      #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const float2 u = dsv41_bf2(hw[q]);
-        hf[m][2 * q] = u.x;
-        hf[m][2 * q + 1] = u.y;
-      }
-    }
-    #pragma unroll
-    for (int grp = 0; grp < NGRP; ++grp) {
-      float dv[4][M1_LEN];
-      if (is_q) {
-        #pragma unroll
-        for (int ii = 0; ii < 4; ++ii) {
-          const int i = grp * 4 + ii;
-          const float s = as_type<float>(sc8[i] == 0u ? 0x400000u : (sc8[i] << 23)) * 256.0f;
-          const float2 a0 = mlxserve_e4m3x2(wq8[i].x), a1 = mlxserve_e4m3x2(wq8[i].x >> 8);
-          const float2 a2 = mlxserve_e4m3x2(wq8[i].y), a3 = mlxserve_e4m3x2(wq8[i].y >> 8);
-          const float w8[8] = {a0.x, a1.x, a0.y, a1.y, a2.x, a3.x, a2.y, a3.y};
-          #pragma unroll
-          for (int m = 0; m < M1_LEN; ++m) {
-            float d = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) d = metal::fma(hf[m][k], w8[k], d);
-            dv[ii][m] = d * s;
-          }
-        }
-      } else {
-        #pragma unroll
-        for (int ii = 0; ii < 4; ++ii) {
-          const int i = grp * 4 + ii;
-          const uint bw[4] = {wb[i].x, wb[i].y, wb[i].z, wb[i].w};
-          #pragma unroll
-          for (int m = 0; m < M1_LEN; ++m) {
-            float d = 0.0f;
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-              const float2 w2 = dsv41_bf2(bw[q]);
-              d = metal::fma(hf[m][2 * q], w2.x, d);
-              d = metal::fma(hf[m][2 * q + 1], w2.y, d);
-            }
-            dv[ii][m] = d;
-          }
-        }
-      }
-      #pragma unroll
-      for (int m = 0; m < M1_LEN; ++m) {
-        const float4 sums = simd_sum(float4(dv[0][m], dv[1][m], dv[2][m], dv[3][m]));
-        if (lane == 0) {
-          #pragma unroll
-          for (int ii = 0; ii < 4; ++ii) pa[((grp * 4 + ii) * R + (4 + m)) * NSG + sg] = sums[ii];
-        }
-      }
-    }
-  }
-} else {
-  for (int r0 = 0; r0 < R; r0 += 4) {
-    const int mlen = metal::min(4, R - r0);
-    float hf[4][8];
-    for (int m = 0; m < mlen; ++m) {
-      const uint4 hv = *(const device uint4*)(hin + size_t(r0 + m) * D + 8 * t);
-      const uint hw[4] = {hv.x, hv.y, hv.z, hv.w};
-      #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const float2 u = dsv41_bf2(hw[q]);
-        hf[m][2 * q] = u.x;
-        hf[m][2 * q + 1] = u.y;
-      }
-    }
-    #pragma unroll
-    for (int grp = 0; grp < NGRP; ++grp) {
-      float dv[4][4];
-      if (is_q) {
-        #pragma unroll
-        for (int ii = 0; ii < 4; ++ii) {
-          const int i = grp * 4 + ii;
-          const float s = as_type<float>(sc8[i] == 0u ? 0x400000u : (sc8[i] << 23)) * 256.0f;
-          const float2 a0 = mlxserve_e4m3x2(wq8[i].x), a1 = mlxserve_e4m3x2(wq8[i].x >> 8);
-          const float2 a2 = mlxserve_e4m3x2(wq8[i].y), a3 = mlxserve_e4m3x2(wq8[i].y >> 8);
-          const float w8[8] = {a0.x, a1.x, a0.y, a1.y, a2.x, a3.x, a2.y, a3.y};
-          for (int m = 0; m < mlen; ++m) {
-            float d = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) d = metal::fma(hf[m][k], w8[k], d);
-            dv[ii][m] = d * s;
-          }
-        }
-      } else {
-        #pragma unroll
-        for (int ii = 0; ii < 4; ++ii) {
-          const int i = grp * 4 + ii;
-          const uint bw[4] = {wb[i].x, wb[i].y, wb[i].z, wb[i].w};
-          for (int m = 0; m < mlen; ++m) {
-            float d = 0.0f;
-            #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-              const float2 w2 = dsv41_bf2(bw[q]);
-              d = metal::fma(hf[m][2 * q], w2.x, d);
-              d = metal::fma(hf[m][2 * q + 1], w2.y, d);
-            }
-            dv[ii][m] = d;
-          }
-        }
-      }
-      for (int m = 0; m < mlen; ++m) {
-        const float4 sums = simd_sum(float4(dv[0][m], dv[1][m], dv[2][m], dv[3][m]));
-        if (lane == 0) {
-          #pragma unroll
-          for (int ii = 0; ii < 4; ++ii) pa[((grp * 4 + ii) * R + (r0 + m)) * NSG + sg] = sums[ii];
-        }
-      }
-    }
-  }
-}
-#else
 float hf[R][8];
 if (FUSE) {
   float hb[R][8], ss[R];
@@ -504,13 +191,9 @@ for (int r = 0; r < R; ++r) {
     for (int i = 0; i < RT; ++i) pa[(i * R + r) * NSG + sg] = sums[i];
   }
 }
-#endif
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (t < RT * R) {
   const int i = t / R, r = t % R, n = row0 + i;
-#ifdef DSV41_ROW_TILES
-  if (r < first_output) return;
-#endif
   float a = 0.0f;
   for (int g = 0; g < NSG; ++g) a += pa[(i * R + r) * NSG + g];
   if (is_q) {

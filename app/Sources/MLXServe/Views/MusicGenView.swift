@@ -76,8 +76,22 @@ struct MusicGenView: View {
     @State private var coverStrength: Double = 1.0
     @State private var coverNoiseStrength: Double = 0.0
     @State private var trackClasses: [String] = []
+    /// HeartMuLa's sampler; nil = the server default.
+    @State private var cfgScale: Double? = nil
+    @State private var temperature: Double? = nil
+    @State private var topK: Int? = nil
     /// Keep the model resident after generating (default off → unload).
     @State private var keepResident: Bool = false
+    /// An ACE-Music pack downloaded before the bundle kept `drafter/` fetches it
+    /// once, into the pack: the server drafts music with it from the next load.
+    private func fetchAceMusicDrafter() {
+        guard model.family == .acemusic,
+              let dir = ServerManager.resolveModelDir(repo: model.repo),
+              AceMusicDrafter.missing(packDir: dir) else { return }
+        let gem = AceMusicDrafter.gem(repo: model.repo)
+        if !downloads.isFetchingGem(gem) { downloads.startGem(gem, modelDir: dir) }
+    }
+
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
     @State private var didHydrate: Bool = false
@@ -97,6 +111,7 @@ struct MusicGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .task(id: model) { fetchAceMusicDrafter() }
         .onChange(of: model) { _, m in
             guard !hydrating else { return }
             durationSeconds = min(max(durationSeconds, m.durationRange.lowerBound), m.durationRange.upperBound)
@@ -174,9 +189,6 @@ struct MusicGenView: View {
                     // whether or not a drag is in the air, so the Voice pane's
                     // well opens this gap for free and Duration does not.
                     advancedSection.padding(.top, 8)
-                    // Generate stands apart from the settings it acts on.
-                    actionRow.padding(.top, 14)
-                    LoadingModelsRow()
                 }
                 // Full-width, leading-aligned frame OUTSIDE the padding — see
                 // AudioGenView.
@@ -187,6 +199,19 @@ struct MusicGenView: View {
             .opacity(radio.isOn ? 0.45 : 1)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if radio.isOn { RadioLockBanner() }
+            }
+            // Generate is pinned under the form, so a long one never scrolls it away.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        actionRow
+                        LoadingModelsRow()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .background(.bar)
             }
             .frame(minWidth: 340, idealWidth: 380)
 
@@ -253,9 +278,11 @@ struct MusicGenView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3), lineWidth: 0.5)
                 )
-            Text(model.family == .yue2
+            Text(L10n.text(model.family == .yue2
                  ? "Comma-separated tags: language or genre, instruments, mood, lead vocal — e.g. \"English, indie pop, bright acoustic guitar, soft drums, warm lead vocal\"."
-                 : "Genre, mood, instruments — e.g. \"upbeat synthwave with driving bass and dreamy pads\".")
+                 : model.family == .heartmula
+                 ? "A few short tags, one of each kind it needs: genre (just one), timbre, gender, mood, instrument, scene, region, topic — e.g. \"pop,bright,female,happy,piano\"."
+                 : "Genre, mood, instruments — e.g. \"upbeat synthwave with driving bass and dreamy pads\"."))
                 .font(.app(.caption2)).foregroundStyle(.secondary)
         }
     }
@@ -326,6 +353,8 @@ struct MusicGenView: View {
         case .acestep: return "ACE-Step"
         case .minimaxMusic3: return "MiniMax Music 3"
         case .yue2: return "YuE2"
+        case .heartmula: return "HeartMuLa"
+        case .acemusic: return "ACE-Music"
         }
     }
 
@@ -694,6 +723,12 @@ struct MusicGenView: View {
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             modelChooser
+            // ACE Music asks to be credited wherever its model is offered.
+            if model.family == .acemusic {
+                Link(destination: URL(string: "https://acemusic.ai")!) {
+                    Text("Model by ACE Music").font(.app(.caption))
+                }
+            }
             if lanModel == nil && !downloads.bundleReady(model.bundle) {
                 // Local-only models have no HF download yet — steer the user to
                 // the on-device conversion instead of a Download button.
@@ -743,7 +778,9 @@ struct MusicGenView: View {
                 }
                 .toggleStyle(.checkbox)
                 if autoLength {
-                    Text("The model ends the song after the last lyric.")
+                    Text(L10n.text(model.family == .acemusic
+                         ? "The model picks the length, at least 30 seconds."
+                         : "The model ends the song after the last lyric."))
                         .font(.app(.caption2)).foregroundStyle(.secondary)
                 }
             }
@@ -752,7 +789,7 @@ struct MusicGenView: View {
                 // against the pane margin puts a number and its name at opposite
                 // ends of a wide row with nothing between them to tie the two.
                 HStack(spacing: 6) {
-                    Text(model.supportsAutoLength ? "Limit" : "Duration").font(.app(.headline).weight(.semibold))
+                    Text(model.endsOwnSong ? "Limit" : "Duration").font(.app(.headline).weight(.semibold))
                     // Typed entry beside the slider: the slider steps by 5 and
                     // landing on 95 s by dragging is not a thing anyone should do.
                     NumberField(range: durationRangeInt,
@@ -764,7 +801,7 @@ struct MusicGenView: View {
                     Spacer()
                 }
                 Slider(value: $durationSeconds, in: model.durationRange, step: 5)
-                if model.supportsAutoLength {
+                if model.endsOwnSong {
                     Text("A limit with a few seconds of grace — the model ends the song earlier when it can.")
                         .font(.app(.caption2)).foregroundStyle(.secondary)
                 } else if model.family != .acestep {
@@ -836,6 +873,7 @@ struct MusicGenView: View {
                         .font(.app(.caption2)).foregroundStyle(.secondary)
                 }
             }
+            if model.supportsSampling { samplingControls }
             // Dropdowns only — every choice is a value the server accepts,
             // "Auto" leaves the decision to the model (field omitted). The
             // whole musical-metadata knob set is ACE-Step's; Music 3 has no
@@ -912,6 +950,47 @@ struct MusicGenView: View {
             }
             Text("Same seed + prompt reproduces the track.")
                 .font(.app(.caption2)).foregroundStyle(.secondary)
+        }
+    }
+
+    /// HeartMuLa's sampler. Each control shows the server default until moved; Reset sends none.
+    private var samplingControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            samplingSlider("Guidance (CFG)", value: $cfgScale, fallback: 3.0, range: MusicModelPreset.cfgRange, step: 0.25,
+                           note: "How closely the song follows the style tags. Higher is stricter, lower sounds more natural. Default 3.")
+            samplingSlider("Temperature", value: $temperature, fallback: 1.0, range: MusicModelPreset.temperatureRange, step: 0.05,
+                           note: "Lower plays it safe, higher takes more chances. Default 1.")
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Top-k").font(.app(.caption))
+                    NumberField(range: MusicModelPreset.topKRange,
+                                value: Binding(get: { topK ?? 50 }, set: { topK = $0 }),
+                                width: 60, help: "Candidates per step, 1–1000. Default 50.")
+                    Spacer()
+                }
+                Text("How many candidate sounds the model picks from at each step. Default 50.")
+                    .font(.app(.caption2)).foregroundStyle(.secondary)
+            }
+            if cfgScale != nil || temperature != nil || topK != nil {
+                Button { cfgScale = nil; temperature = nil; topK = nil } label: {
+                    Text("Reset to defaults").font(.app(.caption))
+                }
+            }
+        }
+    }
+
+    private func samplingSlider(_ label: String, value: Binding<Double?>, fallback: Double,
+                                range: ClosedRange<Double>, step: Double, note: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(L10n.text(label)).font(.app(.caption))
+                Spacer()
+                Text(String(format: "%.2f", value.wrappedValue ?? fallback))
+                    .font(.app(.caption).monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(get: { value.wrappedValue ?? fallback }, set: { value.wrappedValue = $0 }),
+                   in: range, step: step)
+            Text(L10n.text(note)).font(.app(.caption2)).foregroundStyle(.secondary)
         }
     }
 
@@ -1034,6 +1113,9 @@ struct MusicGenView: View {
         coverStrength = s.coverStrength
         coverNoiseStrength = s.coverNoiseStrength
         trackClasses = s.trackClasses
+        cfgScale = s.cfgScale
+        temperature = s.temperature
+        topK = s.topK
     }
 
     /// Every sticky field, as the blob it would persist to — `Equatable`, so
@@ -1063,6 +1145,9 @@ struct MusicGenView: View {
         s.coverStrength = coverStrength
         s.coverNoiseStrength = coverNoiseStrength
         s.trackClasses = trackClasses
+        s.cfgScale = cfgScale
+        s.temperature = temperature
+        s.topK = topK
         return s
     }
 
@@ -1183,6 +1268,9 @@ struct MusicGenView: View {
             coverStrength: coverStrength,
             coverNoiseStrength: coverNoiseStrength,
             trackClasses: trackClasses,
+            cfgScale: cfgScale,
+            temperature: temperature,
+            topK: topK,
             lanModelId: lanModel
         )
     }
@@ -1268,7 +1356,7 @@ struct RadioLockBanner: View {
     var body: some View {
         Label("AI Radio is running. Settings are locked until you stop it.", systemImage: "lock.fill")
             .font(.app(.caption)).padding(8).frame(maxWidth: .infinity)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .glassEffect(.regular, in: .rect(cornerRadius: 8))
             .padding([.horizontal, .top], 16)
     }
 }

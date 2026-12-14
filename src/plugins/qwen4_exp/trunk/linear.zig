@@ -7,7 +7,7 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
-const sushi_pack = @import("../../../sdk/quant/exl3/sushi_pack.zig");
+const fp8_rows = @import("../../../sdk/quant/fp8_rows.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
 const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
@@ -34,14 +34,18 @@ const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionR
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
-    if (sushi_pack.isRowScaledFp8(w, sc)) return sushi_pack.fp8Linear(x, w, sc, self.s);
-    const qp = self.quantParamsHinted(w, sc, lastDim(x));
+    if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
+    if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
+    const k = lastDim(x);
+    const qp = self.quantParamsHinted(w, sc, k);
     // A ternary 2-bit pack (bias == -scale on every weight) reads the 2-bit kernels; they decline other shapes.
     if (self.ternary_2bit) {
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
-    return qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
+    const qm = @import("../../../sdk/blocks/linear/qmatmul.zig");
+    const solo = soloProjection(@import("../../../mlx/device.zig").device(), self.config.hidden_size, k orelse 0, mlx.mlx_array_size(x));
+    return qm.qmatmulFor(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, if (solo) .solo else if (self.solo_decode) .verify else .standard, self.s);
 }
 
 /// The logits projection: a dense bf16 head is `[vocab, hidden]`, projected through a transposed view.
@@ -55,10 +59,6 @@ pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array
         return result;
     }
     return self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
-}
-
-pub inline fn quantParamsFor(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_array) QuantParams {
-    return self.quantParamsHinted(w, sc, null);
 }
 
 /// Per-weight (bits, group_size, mode), cached by the scales array; `in_dim` pins an override's geometry.
@@ -325,6 +325,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     defer @import("../../../mlx/device.zig").device_gen_override = null;
     var xfm: Trunk = undefined;
     xfm.outside = null;
+    xfm.w8a8 = .{};
     xfm.s = s;
     xfm.bits_cache = .{};
     xfm.config = std.mem.zeroes(@TypeOf(xfm.config));
@@ -356,4 +357,18 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         try std.testing.expect(same);
     }
+}
+
+fn soloProjection(d: @import("../../../mlx/device.zig").Device, hidden: u32, k: u32, elems: usize) bool {
+    return d.nax and d.dies == 2 and hidden == 2048 and elems == k and (k == 512 or k == 2048 or k == 4096);
+}
+
+test "qwen4 solo projection only narrows whole passes on the dual-die NAX GPU" {
+    const d = @import("../../../mlx/device.zig").Device{ .nax = true, .dies = 2 };
+    for ([_]u32{ 512, 2048, 4096 }) |k| try std.testing.expect(soloProjection(d, 2048, k, k));
+    try std.testing.expect(!soloProjection(d, 2048, 2048, 4096));
+    try std.testing.expect(!soloProjection(d, 2048, 1856, 1856));
+    try std.testing.expect(!soloProjection(d, 4096, 4096, 4096));
+    try std.testing.expect(!soloProjection(.{ .nax = true }, 2048, 2048, 2048));
+    try std.testing.expect(!soloProjection(.{ .dies = 2 }, 2048, 2048, 2048));
 }

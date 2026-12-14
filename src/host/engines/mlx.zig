@@ -38,6 +38,7 @@ pub const Api = struct {
     release_status: *const fn (*Scheduler, *LoadedModel) void,
     load_error_name: *const fn (*Scheduler, std.mem.Allocator, []const u8) ?[]u8,
     unload: *const fn (*Scheduler, []const u8, ?i64) Err,
+    unload_if_idle: *const fn (*Scheduler, []const u8) Err,
     free_model_state: *const fn (*LoadedModel) void,
     unload_resident: *const fn (*LoadedModel) void,
     holds_pair: *const fn ([]const u8) bool,
@@ -46,6 +47,8 @@ pub const Api = struct {
     run_generation: *const fn (*Scheduler, *requests.GenRequest) Err,
     compute_embeddings: *const fn (*Scheduler, *requests.EmbedRequest, *[][]f32) Err,
     encode_vision: *const fn (*Scheduler, *requests.VisionEncodeRequest, *mlx.mlx_array) Err,
+    export_cache: *const fn (*Scheduler, *requests.CacheExportRequest) Err,
+    import_cache: *const fn (*Scheduler, *requests.CacheImportRequest) Err,
     /// Qwen3-ForcedAligner: the 80 ms step each `<timestamp>` in `ids` lands on, run on the inference thread.
     timestamp_classes: *const fn (std.mem.Allocator, *LoadedModel, []const u32, mlx.mlx_array, u32, *[]u32) Err,
     /// A speech plugin's own timing (`MediaHooks.word_times`): a start and an end in ms per unit, inference thread.
@@ -64,6 +67,8 @@ pub const Api = struct {
     /// The model's `/props` fragments the engine owns (Neural Engine prefill, n-gram warm), then the cluster's.
     model_props_json: *const fn (*const LoadedModel, std.mem.Allocator) ?[]u8,
     cluster_json: *const fn (std.mem.Allocator) ?[]u8,
+    /// Whether this server is configured for or joined to an active JACCL distributed cluster (`--dist`).
+    cluster_active: *const fn () bool,
     /// The serving plugin's stub parse of the pack at a dir (discovery); null when no plugin serves it.
     plugin_stub: *const fn (std.Io, std.mem.Allocator, []const u8, []const u8) ?PluginStub,
     gauges: *const fn (*Gauges) void,
@@ -77,6 +82,12 @@ pub const Api = struct {
     run_offline: *const fn (*const Offline) Err,
     // ── process-wide engine settings, set once from the launch flags
     configure: *const fn (*const Flags) void,
+    // ── Recall: the record store lives in the engine; the host's flags,
+    // endpoint and gate helper reach it through these.
+    recall_rows: *const fn (std.mem.Allocator, *?[]RecallStats, *bool) Err,
+    recall_empty: *const fn (std.mem.Allocator, *?[]RecallEmptyRow, *bool) Err,
+    recall_exempts: *const fn (*const @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer, []const u32, bool) bool,
+    recall_lane: *const fn (bool) bool,
     install_admission_hooks: *const fn (bool) void,
     set_gen_yield: *const fn (bool) void,
 };
@@ -103,6 +114,7 @@ pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, 
 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {
+    qwen4_w8a8: ?@import("../registry/model_settings.zig").Qwen4Mode = null,
     has_mtp: bool = false,
     has_transformer: bool = false,
     /// The model keeps per-request decode state outside the KV cache (no prompt logprobs, no prefix reuse).
@@ -125,8 +137,6 @@ pub const Settings = struct {
     max_mtp_ctx: u32 = 0,
     prefill_decode_share: f32 = 0,
     mtp_head_kv_quant: bool = false,
-    /// `--prefill-chunk` when given, else 0.
-    explicit_prefill_chunk: u32 = 0,
 };
 
 /// Live engine numbers the metrics sampler publishes.
@@ -144,28 +154,114 @@ pub const ModelProps = struct {
     mtp_greedy_tail: bool = false,
 };
 
+/// The launch's choice for the qwen4 n-gram table read, shared host↔engine by name.
+pub const PleGpuChoice = enum { auto, on, off };
+
+/// Largest accepted decode share: at 0.9 the decoders own nine times each chunk's time.
+pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
+
+/// `--prefill-decode-share` / MLX_SERVE_PREFILL_DECODE_SHARE text to a share in [0, 0.9].
+/// Above 0.9 clamps; anything that is not a number >= 0 is an error.
+pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
+    const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
+    if (std.math.isNan(v) or v < 0) return error.InvalidDecodeShare;
+    return @min(v, PREFILL_DECODE_SHARE_MAX);
+}
+
+pub const DEFAULT_DECODE_SHARE: f32 = 0.25;
+
+pub fn resolveDecodeShare(flag: ?[]const u8) error{InvalidDecodeShare}!f32 {
+    return parseDecodeShare(flag orelse return DEFAULT_DECODE_SHARE);
+}
+
 /// The launch flags that set the engine's own process-wide settings, applied once (`configure`) before a model loads.
 pub const Flags = struct {
     no_vision: bool = false,
     prevent_sleep: bool = true,
     skip_mem_preflight: bool = false,
-    ple_gpu: bool = false,
+    /// `--ple-gpu` / `--no-ple-gpu` for the qwen4 n-gram table; auto enables the GPU gather
+    /// only when RAM covers the table, the weights, headroom and a 256k-token context.
+    ple_gpu: PleGpuChoice = .auto,
     /// `--mtp-min-depth` / `--mtp-max-depth`; a max of 0 leaves the planner's own cap.
     mtp_depth_min: u32 = 1,
     mtp_depth_max: u32 = 0,
     mtp_greedy_tail: bool = false,
     max_mtp_ctx: u32 = 0,
-    /// 0 = the full history.
-    mtp_history_window: usize = 0,
+    /// 0 = the full history; null = the arch default (QSA windows past 128K).
+    mtp_history_window: ?usize = null,
     /// Set by `--prefill-chunk`: the explicit width, which turns machine sizing off.
     prefill_chunk: ?usize = null,
     prefill_trace: bool = false,
     prefill_decode_share: f32 = 0,
     mtp_head_kv_quant: bool = false,
     mtp_acceptance: mtp_acceptance.Mode = .exact,
+    // ── Recall (--recall…; applied by the engine's configure, once) ──
+    recall: bool = false,
+    recall_shared: bool = false,
+    recall_read_only: bool = false,
+    recall_gib: f64 = 0,
+    recall_dir: ?[]const u8 = null,
+    recall_io: ?std.Io = null,
+};
+
+/// A record row `GET /v1/recall` reports (host-owned type; the engine fills it).
+pub const RecallStats = struct {
+    writes: bool = false,
+    left: bool = false,
+    read_only: bool = false,
+    ids: u64 = 0,
+    disk_bytes: u64 = 0,
+    ram_bytes: u64 = 0,
+    cap_bytes: u64 = 0,
+    added: u64 = 0,
+    held: u64 = 0,
+    rates: [3]f64 = .{ 0, 0, 0 },
+    probe_every: u32 = 0,
+    proposals: u64 = 0,
+    proposed: u64 = 0,
+    accepted: u64 = 0,
+    problem: []const u8 = "",
+    model: []const u8 = "",
+};
+
+/// A `DELETE /v1/recall` outcome row (host-owned type; the engine fills it).
+pub const RecallEmptyRow = struct {
+    model: []const u8,
+    dir: []const u8,
+    ok: bool,
+    read_only: bool,
+    problem: []const u8,
 };
 
 extern fn mlx_serve_mlx_api() callconv(.c) *const anyopaque;
+
+/// Recall: the records the endpoint reports and whether `--recall` is on.
+/// The returned slice is engine-allocated with `a`.
+pub fn recallRows(a: std.mem.Allocator) struct { rows: []RecallStats, enabled: bool } {
+    var out: ?[]RecallStats = null;
+    var enabled = false;
+    err_name.check(api().recall_rows(a, &out, &enabled)) catch |e| @panic(@errorName(e));
+    return .{ .rows = out orelse &[_]RecallStats{}, .enabled = enabled };
+}
+
+/// Recall: empty every record; `all_failed` maps to the endpoint's 409.
+pub fn recallEmpty(a: std.mem.Allocator) struct { rows: []RecallEmptyRow, all_failed: bool } {
+    var rows: ?[]RecallEmptyRow = null;
+    var all_failed = false;
+    err_name.check(api().recall_empty(a, &rows, &all_failed)) catch |e| @panic(@errorName(e));
+    return .{ .rows = rows orelse &[_]RecallEmptyRow{}, .all_failed = all_failed };
+}
+
+/// Recall: whether this request's prompt tail exempts the spec gate; the
+/// engine checks the record and the shared flag, the host the peer lane.
+pub fn recallExempts(tok: *const @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer, prompt_ids: []const u32, peer_loopback: bool) bool {
+    return api().recall_exempts(tok, prompt_ids, peer_loopback);
+}
+
+/// Recall: whether this peer may see the records at all (loopback or shared).
+pub fn recallLane(peer_loopback: bool) bool {
+    return api().recall_lane(peer_loopback);
+}
 
 pub fn api() *const Api {
     return @ptrCast(@alignCast(mlx_serve_mlx_api()));
@@ -197,6 +293,10 @@ pub fn unloadModelIfIdle(sch: *Scheduler, id: []const u8, window_ms: ?i64) !void
     try err_name.check(api().unload(sch, id, window_ms));
 }
 
+pub fn unloadModelOnlyIfIdle(sch: *Scheduler, id: []const u8) !void {
+    try err_name.check(api().unload_if_idle(sch, id));
+}
+
 pub fn runGeneration(sch: *Scheduler, req: *requests.GenRequest) !void {
     try err_name.check(api().run_generation(sch, req));
 }
@@ -211,6 +311,16 @@ pub fn encodeVision(sch: *Scheduler, req: *requests.VisionEncodeRequest) !mlx.ml
     var out: mlx.mlx_array = .{ .ctx = null };
     try err_name.check(api().encode_vision(sch, req, &out));
     return out;
+}
+
+pub fn exportCache(sch: *Scheduler, req: *requests.CacheExportRequest) !requests.CacheExportOutcome {
+    try err_name.check(api().export_cache(sch, req));
+    return req.outcome;
+}
+
+pub fn importCache(sch: *Scheduler, req: *requests.CacheImportRequest) !requests.CacheImportOutcome {
+    try err_name.check(api().import_cache(sch, req));
+    return req.outcome;
 }
 
 pub fn timestampClasses(gpa: std.mem.Allocator, lm: *LoadedModel, ids: []const u32, rows: mlx.mlx_array, timestamp_token: u32) ![]u32 {

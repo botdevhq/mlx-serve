@@ -16,6 +16,8 @@ const model_state = @import("runtime/model_state.zig");
 const distributed = @import("cluster/distributed.zig");
 const request_policy = @import("request_policy.zig");
 const configure_mod = @import("configure.zig");
+const recall_mod = @import("spec/recall.zig");
+const peer_transfer = @import("cache/peer_transfer.zig");
 const Scheduler = scheduler.Scheduler;
 const Slot = scheduler.Slot;
 
@@ -33,6 +35,7 @@ pub const table: host.Api = .{
     .release_status = scheduler.releaseStatus,
     .load_error_name = scheduler.loadErrorName,
     .unload = unload,
+    .unload_if_idle = unloadIfIdle,
     .free_model_state = model_state.freeMlx,
     .unload_resident = model_state.unloadResident,
     .holds_pair = distributed.holds,
@@ -40,6 +43,8 @@ pub const table: host.Api = .{
     .run_generation = runGeneration,
     .compute_embeddings = computeEmbeddings,
     .encode_vision = encodeVision,
+    .export_cache = exportCache,
+    .import_cache = importCache,
     .timestamp_classes = timestampClasses,
     .plugin_word_times = pluginWordTimes,
     .plugin_diarize = pluginDiarize,
@@ -52,6 +57,7 @@ pub const table: host.Api = .{
     .model_props = configure_mod.modelProps,
     .model_props_json = configure_mod.modelPropsJson,
     .cluster_json = configure_mod.clusterJson,
+    .cluster_active = distributed.isActive,
     .plugin_stub = pluginStub,
     .gauges = configure_mod.gauges,
     .run_offline = @import("offline.zig").run,
@@ -59,6 +65,10 @@ pub const table: host.Api = .{
     .cluster_probe = clusterProbe,
     .cluster_connect = clusterConnect,
     .configure = configure_mod.apply,
+    .recall_rows = recall_mod.recallRowsAbi,
+    .recall_empty = recall_mod.recallEmptyAbi,
+    .recall_exempts = recall_mod.recallExemptsAbi,
+    .recall_lane = recall_mod.recallLaneAbi,
     .install_admission_hooks = @import("admission/admit.zig").installSchedulerHooks,
     .set_gen_yield = setGenYield,
 };
@@ -122,6 +132,11 @@ fn unload(sch: *Scheduler, id: []const u8, window_ms: ?i64) ?[]const u8 {
     return null;
 }
 
+fn unloadIfIdle(sch: *Scheduler, id: []const u8) ?[]const u8 {
+    scheduler.unloadModelOnlyIfIdle(sch, id) catch |e| return @errorName(e);
+    return null;
+}
+
 fn hotCacheBytes(lm: *const LoadedModel) u64 {
     return if (lm.prefix_cache) |hc| hc.residentBytes() else 0;
 }
@@ -138,6 +153,16 @@ fn computeEmbeddings(sch: *Scheduler, req: *requests.EmbedRequest, out: *[][]f32
 
 fn encodeVision(sch: *Scheduler, req: *requests.VisionEncodeRequest, out: *mlx.mlx_array) ?[]const u8 {
     out.* = scheduler.encodeVision(sch, req) catch |e| return @errorName(e);
+    return null;
+}
+
+fn exportCache(sch: *Scheduler, req: *requests.CacheExportRequest) ?[]const u8 {
+    peer_transfer.exportCache(sch, req) catch |e| return @errorName(e);
+    return null;
+}
+
+fn importCache(sch: *Scheduler, req: *requests.CacheImportRequest) ?[]const u8 {
+    peer_transfer.importCache(sch, req) catch |e| return @errorName(e);
     return null;
 }
 
@@ -188,7 +213,9 @@ fn supportsVideo(lm: *const LoadedModel) bool {
 }
 
 fn facts(lm: *const LoadedModel, out: *host.Facts) void {
+    const trunk = if (lm.transformer) |xfm| xfm.qwen4Trunk() else null;
     out.* = .{
+        .qwen4_w8a8 = if (trunk) |t| t.w8a8.mode else null,
         .has_mtp = lm.mtp != null,
         .has_transformer = lm.transformer != null,
         .module_owned = if (lm.transformer) |t| t.ownsModuleDecodeState() else false,
@@ -197,7 +224,7 @@ fn facts(lm: *const LoadedModel, out: *host.Facts) void {
         // Transcription: Qwen3-ASR's tower, or a speech model's own (its card's ASR recipe, `handleTranscriptions`).
         .hears = if (lm.vision_encoder) |ve| ve.qwen_audio != null or (ve.supportsAudio() and (lm.config.?.speech() != null or lm.config.?.isNemoSpeech())) else false,
         .video = supportsVideo(lm),
-        .batches_decode = (if (lm.transformer) |t| (if (t.mlx_stream_ext) |m| @import("modules/stream.zig").batchesDecode(m) else false) else false) or (if (lm.config) |c| verdict.configBatchesDecode(c) else false),
+        .batches_decode = if (lm.config) |c| verdict.configBatchesDecode(c) else false,
         .hot_cache_bytes = hotCacheBytes(lm),
         .suppress_cjk = if (lm.transformer) |t| t.suppress_mask_cjk != null and !t.ownsModuleDecodeState() else false,
     };

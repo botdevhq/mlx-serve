@@ -209,7 +209,7 @@ pub fn select(sc: *Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, a: Args
 pub fn selectG(sc: *Scope, g: Geom, k: *const Kernels, a: Args) !?Out {
     if (!mlx.streamIsGpu(sc.s) or mlx.mlx_array_dtype(a.scores) != .float32) return null;
     const sh = mlx.getShape(a.scores);
-    if (sh.len != 2 or sh[0] < 1 or sh[0] > decode.rowsCap() or sh[1] < 1 or g.k == 0 or g.k > 1024 or g.bs == 0 or g.kb == 0) return null;
+    if (sh.len != 2 or sh[0] < 1 or sh[0] > decode.max_rows or sh[1] < 1 or g.k == 0 or g.k > 1024 or g.bs == 0 or g.kb == 0) return null;
     const rows: usize = @intCast(sh[0]);
     const n: usize = @intCast(sh[1]);
     const tg: usize = @intCast(k.tg);
@@ -356,7 +356,7 @@ const Sel = struct {
     const g: Geom = .{};
 
     fn plan(p: Params, s: Shape) ?Plan {
-        if (s.rows < 1 or s.rows > decode.rowsCap()) return null;
+        if (s.rows < 1 or s.rows > decode.max_rows) return null;
         const tg = contract_tg;
         return switch (p.mode) {
             .pick => if (s.n < 1 or s.n > route_ept * tg) null else pickPlan(g, tg, s.rows, s.n, false),
@@ -714,6 +714,8 @@ test "dsv41 dec topk: picks and candidate blocks equal the reference on scores w
     const gpa = testing.allocator;
     var ks = try Kernels.build();
     defer ks.deinit();
+    try probe(gpa, &ks, mlx.gpuStream());
+    const widest = ks.tg;
     const g: Geom = .{};
     var prng = std.Random.DefaultPrng.init(11);
     const rng = prng.random();
@@ -737,6 +739,7 @@ test "dsv41 dec topk: picks and candidate blocks equal the reference on scores w
             if (ceilDiv(c.n, g.bs) > g.kb) try refCand(gpa, scores[r * c.n ..][0..c.n], g.bs, lensOf(c, r), want_cand[r * g.kb ..][0..g.kb]);
         }
         for (widths) |tg| {
+            if (tg > widest) continue;
             ks.tg = tg;
             for ([_]bool{ false, true }) |made| {
                 var sc = Scope.init(gpa, mlx.gpuStream());
@@ -768,6 +771,8 @@ test "dsv41 dec topk: gathered picks equal the picks of the full row masked to t
     const gpa = testing.allocator;
     var ks = try Kernels.build();
     defer ks.deinit();
+    try probe(gpa, &ks, mlx.gpuStream());
+    const widest = ks.tg;
     const g: Geom = .{};
     var prng = std.Random.DefaultPrng.init(12);
     const rng = prng.random();
@@ -796,6 +801,7 @@ test "dsv41 dec topk: gathered picks equal the picks of the full row masked to t
             try refPicks(gpa, masked, g.k, lensOf(c, r), want[r * g.k ..][0..g.k]);
         }
         for (widths) |tg| {
+            if (tg > widest) continue;
             ks.tg = tg;
             var sc = Scope.init(gpa, mlx.gpuStream());
             defer sc.deinit();
@@ -926,6 +932,7 @@ test "dsv41 dec topk: picks and candidate blocks equal today's topkRows chain" {
     const gpa = testing.allocator;
     var ks = try Kernels.build();
     defer ks.deinit();
+    try probe(gpa, &ks, mlx.gpuStream());
     var m = try todayModel();
     defer _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
     const g: Geom = .{};
@@ -1044,7 +1051,7 @@ fn sceneOn(label: []const u8) bool {
 }
 
 test "dsv41 dec topk: ubench" {
-    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const gpa = testing.allocator;
     var ks = try Kernels.build();
@@ -1156,6 +1163,7 @@ test "dsv41 dec topk: each declared launch is the wrapper's, byte for byte" {
     const a = testing.allocator;
     var ks = try Kernels.build();
     defer ks.deinit();
+    try probe(a, &ks, mlx.gpuStream());
     const g: Geom = .{};
     const Served = struct { l: *const metal.Launch, p: Sel.Params, shape: Shape, made: bool };
     for ([_]Served{
@@ -1173,7 +1181,7 @@ test "dsv41 dec topk: each declared launch is the wrapper's, byte for byte" {
             a.destroy(c);
         }
         try testing.expect(try c.prepare(sv.shape, .random, 7));
-        try c.run();
+        c.run() catch |e| if (e == error.ThreadgroupCap) continue else return e;
         const want = try a.dupe(u8, c.rig.outputBytes());
         defer a.free(want);
         var sc = Scope.init(a, mlx.gpuStream());
@@ -1201,7 +1209,7 @@ test "dsv41 dec topk: the kernel contract's gates 1-4 hold for every registered 
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
     std.debug.print("[dec] topk contract: {d}/{d} launches pass gates 1-4 (virtual GPU {})\n", .{ t.passed, t.kernels, mlx.virtualGpu() });
     try testing.expectEqual(@as(usize, 0), t.problems());
-    try testing.expectEqual(set.kernels.items.len, t.passed);
+    try testing.expectEqual(set.kernels.items.len, t.passed + t.skipped);
 }
 
 const fixture = @import("fixture.zig");
@@ -1232,6 +1240,7 @@ test "dsv41 dec topk: the fixture's real scores at layers 20 and 24 give today's
     const gpa = testing.allocator;
     var ks = try Kernels.build();
     defer ks.deinit();
+    try probe(gpa, &ks, mlx.gpuStream());
     const g: Geom = .{};
     // More keys than the candidate source keeps blocks for: layer 20 has 20 000 keys, 2 500 blocks.
     const ctx = 20000;

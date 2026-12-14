@@ -1,5 +1,137 @@
 # Changelog
 
+## v26.12.4 — One Mac, 64 chats (hotfix)
+
+> **v26.12.4 is a hotfix for v26.12.3.** It fixes Qwen4 reading the wrong KV cache values on long prompts that reuse a cached prefix (more than about 32,000 new tokens on an M5-family Mac, such as a coding agent reading many files), which made answers and tool calls hallucinate (#1752). Everything else is v26.12.3, below.
+
+![MLX-Serve v26.12.3](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.3/banner.png)
+
+**2,371 tokens per second at peak across 64 simultaneous chats.** We asked all 64 chats to “Build a simple website.” Running entirely on one M5 Ultra with 256 GB of memory, Qwen4-35B-A3B oQ4e hit that peak over two seconds and generated **120,928 tokens in the first minute**, averaging **2,015 tokens per second**.
+
+In a separate coding test, we gave both versions the same short prompt. Across 64 chats, **oQ4e reached 1,858 tokens per second** and **8-bit reached 1,534**.
+
+### Highlights
+
+- **One chat. Up to 578 tokens a second.** In llmprobe’s single-user test on the same Mac, Qwen4 oQ4e hit **578.2 tokens per second** repeating a supplied passage and **222.9** writing original prose. In a separate coding test, the 8-bit model reached **276** on automatic settings.
+- **Qwen4 read an 8,166-token prompt in just over half a second.** The 8-bit model reached **14,734 input tokens per second** on the M5 Ultra with **INT8 + Experts** in Model Settings. This optional mode uses about 31 GiB of extra memory and can change answers. Exact stays the default.
+- **Keep more conversations ready.** Both the concurrent request setting and the number of saved chat prefixes now go up to 64. Reusing the start of a conversation helps follow-ups start faster. On Macs with enough memory, Qwen3.8-Flash-Next also wrote replies 9–10% faster in our tests with 50,000 tokens of chat history.
+- **Turn a few lines of lyrics into a full song.** ACE-Music-V1-Flash can sing or play up to 10 minutes of stereo music. Pick the tempo and key yourself or let the Music pane take it from there.
+- **Ask 16 questions in one go.** LiquidAI’s d1-2B and d1-Omni-2B can choose between options, estimate numbers and tell you how confident they are. d1-2B can answer questions about pictures, too.
+- **Let the app restart the server for you.** Turn on automatic restarts in Settings → Server to recover from unexpected exits. Want to try new features early? You can now opt into beta releases in Settings → Updates.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| OpenCode | Launch version 2 or newer with `opencode`. We’ve retired the separate `opencode2` launcher, the monitor plugin and support for 1.x. |
+| DeepSeek or GGUF files | DeepSeek-V4-Flash now runs on native MLX. GGUF files use llama.cpp by default or MLX with `--mlx-gguf`. Remove `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` from older launch commands. |
+| Older models | We’ve retired native support for Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev. Hunyuan 3 GGUFs still work with llama.cpp. |
+| Sushi’s EXL3 packs for Qwen3.8-Flash-Next or GLM-5.3-Flash | Switch to MLX or ModelOpt. Qwen EXL3 packs served by an external plugin still work. |
+| The API | Turn on `--strict-model-ids` to get a 404 error when you request an unknown model. By default, the server still answers with your default model. |
+
+### Thank you
+
+**Thank you to every [contributor](https://github.com/ddalcu/mlx-serve/graphs/contributors).** More than 150 commits went into this release. Thank you for the code, translations, reviews, bug reports and hours spent testing on your own machines.
+
+@abm9111, @alexborhani, @bberenberg, @beamivalice, @brandondyal, @CerebralCoding, @chrisvil, @cowboycoderhq, @daniel-bale, @davidtai, @ddalcu, @h9q2cyxvgm-ui, @huzi96, @jasontitus, @joshuaswarren, @jsirish, @lborloz, @Rhystic1, @sinanbinay, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
+
+**A huge thank you to our Ko-fi donors** — jacklty, Ashley Hart, `@earwaen`, Paul, Hermit, JP, ifioravanti, Kev, kcwolfy, JM, Ayhan Cicek, R0xr1te, Hatsuri Shinonome, pp, fc, Ethpunker, Adam, Dejan, Alin, `@xm4st3r_`, BEAMSTERS, Mike, and everyone who gave anonymously. You’re helping us test MLX-Serve on the machines people actually use.
+
+**[Donate on Ko-fi](https://ko-fi.com/ddalcu)** to help us buy more Macs, test community pull requests on different chips and catch regressions before we ship.
+
+---
+
+## v26.12.3 — One Mac, 64 chats
+
+**2,371 tokens per second at peak across 64 simultaneous chats.** We asked all 64 chats to “Build a simple website.” Running entirely on one M5 Ultra with 256 GB of memory, Qwen4-35B-A3B oQ4e hit that peak over two seconds and generated **120,928 tokens in the first minute**, averaging **2,015 tokens per second**.
+
+In a separate coding test, we gave both versions the same short prompt. Across 64 chats, **oQ4e reached 1,858 tokens per second** and **8-bit reached 1,534**.
+
+### Highlights
+
+- **One chat. Up to 578 tokens a second.** In llmprobe’s single-user test on the same Mac, Qwen4 oQ4e hit **578.2 tokens per second** repeating a supplied passage and **222.9** writing original prose. In a separate coding test, the 8-bit model reached **276** on automatic settings.
+- **Qwen4 read an 8,166-token prompt in just over half a second.** The 8-bit model reached **14,734 input tokens per second** on the M5 Ultra with **INT8 + Experts** in Model Settings. This optional mode uses about 31 GiB of extra memory and can change answers. Exact stays the default.
+- **Keep more conversations ready.** Both the concurrent request setting and the number of saved chat prefixes now go up to 64. Reusing the start of a conversation helps follow-ups start faster. On Macs with enough memory, Qwen3.8-Flash-Next also wrote replies 9–10% faster in our tests with 50,000 tokens of chat history.
+- **Turn a few lines of lyrics into a full song.** ACE-Music-V1-Flash can sing or play up to 10 minutes of stereo music. Pick the tempo and key yourself or let the Music pane take it from there.
+- **Ask 16 questions in one go.** LiquidAI’s d1-2B and d1-Omni-2B can choose between options, estimate numbers and tell you how confident they are. d1-2B can answer questions about pictures, too.
+- **Let the app restart the server for you.** Turn on automatic restarts in Settings → Server to recover from unexpected exits. Want to try new features early? You can now opt into beta releases in Settings → Updates.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| OpenCode | Launch version 2 or newer with `opencode`. We’ve retired the separate `opencode2` launcher, the monitor plugin and support for 1.x. |
+| DeepSeek or GGUF files | DeepSeek-V4-Flash now runs on native MLX. GGUF files use llama.cpp by default or MLX with `--mlx-gguf`. Remove `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` from older launch commands. |
+| Older models | We’ve retired native support for Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev. Hunyuan 3 GGUFs still work with llama.cpp. |
+| Sushi’s EXL3 packs for Qwen3.8-Flash-Next or GLM-5.3-Flash | Switch to MLX or ModelOpt. Qwen EXL3 packs served by an external plugin still work. |
+| The API | Turn on `--strict-model-ids` to get a 404 error when you request an unknown model. By default, the server still answers with your default model. |
+
+### Thank you
+
+**Thank you to every [contributor](https://github.com/ddalcu/mlx-serve/graphs/contributors).** More than 150 commits went into this release. Thank you for the code, translations, reviews, bug reports and hours spent testing on your own machines.
+
+@abm9111, @alexborhani, @bberenberg, @beamivalice, @brandondyal, @CerebralCoding, @chrisvil, @cowboycoderhq, @daniel-bale, @davidtai, @ddalcu, @h9q2cyxvgm-ui, @huzi96, @jasontitus, @joshuaswarren, @jsirish, @lborloz, @Rhystic1, @sinanbinay, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
+
+**A huge thank you to our Ko-fi donors** — jacklty, Ashley Hart, `@earwaen`, Paul, Hermit, JP, ifioravanti, Kev, kcwolfy, JM, Ayhan Cicek, R0xr1te, Hatsuri Shinonome, pp, fc, Ethpunker, Adam, Dejan, Alin, `@xm4st3r_`, BEAMSTERS, Mike, and everyone who gave anonymously. You’re helping us test MLX-Serve on the machines people actually use.
+
+**[Donate on Ko-fi](https://ko-fi.com/ddalcu)** to help us buy more Macs, test community pull requests on different chips and catch regressions before we ship.
+
+---
+
+## v26.12.2 — Faster Qwen4
+
+### Highlights
+
+- **Qwen4-35B-A3B gets faster.** It reads prompts 10% faster, eight users at once decode 27% faster, and its first token now lands sooner than on oMLX. On M5 its prompt reading and draft checks run on the NAX kernels, and past 128K tokens its draft head reads a recent 8K window so long chats keep their speed (thanks @cowboycoderhq).
+
+- **Qwen4 GGUFs on the MLX path.** unsloth's Qwen4-35B-A3B GGUF sets load with `--mlx-gguf`.
+
+- **ACE-Step songs come 1.5-1.65x faster**, from fused audio-decoder and DiT kernels and a faster sliding-window attention (thanks @ivanfioravanti).
+
+- **Tensor parallelism for outside model plugins.** `--dist tensor` spreads an outside plugin's model across 2 or more Macs, with headless drafters, and EXL3 packs keep their full-precision scales (thanks @STRML).
+
+### Fixes
+
+- **Models load from external and network drives.** A slow disk no longer makes macOS cut the GPU off in a model's first seconds, and weights still load only as they are needed (thanks @minitechnik, @altoption, @Rdx-ai-art).
+- **Hermes installs in the Agent Sandbox.** The sandbox's Linux files now live on a hidden case-sensitive volume, so packages whose file names differ only in case install intact; an existing sandbox moves over on its own (thanks @Rastafabisch).
+- **Leaner memory.** Freed memory goes back to macOS, an unloaded model drops its tokenizer, and a resumed download checks free disk first (thanks @zjinh).
+- **Answers and APIs come out right.** Hunyuan3D's half-precision path is fixed (thanks @brandondyal), `/v1/models` is valid JSON again for YaRN models (thanks @remydlc, @dmumber), and a launch LoRA's prompt cache no longer mixes adapter scales (thanks @h9q2cyxvgm-ui).
+- **A steadier server and app.** The SSD cache writes a conversation once it goes quiet, a redirected log keeps every line, and the Chinese UI is complete (thanks @zjinh).
+
+### Thank you
+
+Everyone below helped make this release with code, fixes or bug reports. Thank you!
+
+@altoption, @brandondyal, @cowboycoderhq, @davidtai, @dmumber, @h9q2cyxvgm-ui, @ivanfioravanti, @minitechnik, @Rastafabisch, @Rdx-ai-art, @remydlc, @STRML, @zjinh
+
+---
+
+## v26.12.1 — Qwen4, LoRA Adapters, Ming-Image, HeartMuLa Songs, Multi-Mac Pipelines
+
+- **Qwen4 is here.** Qwen4-35B-A3B and the rest of the Qwen4 family run straight from Qwen's BF16 release, mlx-community's 3, 4 and 6-bit packs, oMLX's oQ packs with their MTP draft head, or our 8-bit pack, with image and video input, a 1M-token context, tool calls and Qwen4's reasoning efforts (xhigh, high, low, off). Its n-gram table is read from disk instead of loaded, so the 4-bit pack fits a 32 GB Mac and the app recommends the 8-bit pack on 64 GB (thanks @STRML).
+
+- **LoRA adapters for text models.** `--lora <adapter>[:scale]` loads a Hugging Face PEFT or mlx-lm adapter into Inkling 2, Qwen3.5/3.8 and Bonsai packs, applied at runtime so even a 2-bit pack keeps the adapter's effect, and repeatable `--lora-module <alias>=<adapter>` serves several adapters as their own model names beside one resident base (thanks @akol1, @h9q2cyxvgm-ui).
+
+- **Two new media models, and video from video.** Ming-Image-0.2-Design makes pictures with a transparent background from text and edits a picture from an instruction, and HeartMuLa-oss-3B writes whole songs in 48 kHz stereo from tags and lyrics, in the server, the app and the web console. MiniMax-H3 can start from an existing clip and its soundtrack instead of noise (thanks @hancheng-ai).
+
+- **Qwen3.5 and 3.8 read prompts up to a third faster on M5.** With a DFlash drafter, dense Qwen3.5/3.8 packs read prompts with int8 activations: Qwen3.8-27B reads 27% faster at 4-bit and 34% faster at 8-bit and answers its first token 19-27% sooner, with decode speed level and no measurable change in its answers. Model Settings ▸ Int8 prefill turns it off.
+
+- **Inkling 2 Mini.** LoopCD contrastive decoding is a Model Settings choice (Off, Hidden, Logits or Adaptive; thanks @beamivalice), several users drafting at once run faster rounds and up to 32 of them stay batched, and a quantized KV cache is read in place while drafts are checked, on every Mac (thanks @CerebralCoding). It decodes up to 20% faster on M1 and M2 Macs (thanks @chrisvil), Unsloth's Inkling 2 GGUFs run on llama.cpp and on the MLX engine, and a long agent session no longer breaks when the model writes an image placeholder into its reasoning.
+
+- **One model across up to 8 Macs.** `--dist pipeline` now spans a Thunderbolt 5 ring of 2 to 8 Macs, and out-of-tree model plugins can use it too. Opt-in peer KV-cache transfer moves a warm session's prompt cache between servers over HTTP or Thunderbolt 5 RDMA, so the next server answers without re-reading it. DeepSeek-V4.1 sizes its DSpark rounds for your Mac, from the plain decode step it measures there (thanks @STRML).
+
+- **A steadier server.** Settings can require the API key from this Mac too, every agent the app launches carries it, and `--api-key-file` reads the key from a private file. `--gpu-ceiling-gib` and `--memory-preset` cap the GPU memory every bill plans against (thanks @davidtai), `--no-batched-decode` makes concurrent greedy replies deterministic (thanks @akol1), and a model's YaRN context extension is one click in Model Settings (thanks @Cianidos). Amazon Ergo's chat template and tool calls work out of the box. An idle media model gives a squeezed prompt cache its room back: beside a music model, DeepSeek-V4.1 had re-read a 277k-token agent context on every turn. Long reasoning streams no longer slow down as they grow (thanks @STRML), a cancelled sandbox command stops everything it started (thanks @davidtai), Settings names the hub downloads come from (thanks @lborloz), and the server runs on MLX 0.33 (thanks @pumano). Engine plugins have their own guide.
+
+- **A smoother app.** Long local chats summarize their older history instead of running out of context, and the full transcript stays on disk (thanks @zjinh). Downloads pause and resume, even after a relaunch; MCP chats start fast, a new chat keeps the switches of the last message, the composer shows which model the next message goes to (thanks @trigger2k20), model rows get a right-click menu (thanks @zjinh), Server settings sets the prefill chunk (thanks @lborloz), MCP servers in the Agent Sandbox see your workspace paths (thanks @trigger2k20), and the app speaks Simplified Chinese throughout (thanks @zjinh).
+
+- **Fixes.** Gemma 4 keeps to `--reasoning-budget` while it streams (thanks @natefriedman). One request waiting for memory no longer holds up the rest of its batch (thanks @brandondyal). The Metal wired limit stays within what macOS can spare (thanks @STRML). Sampled and speculative decode never draw an infinite score (thanks @neon-sunset). A tool call written inside unfinished thinking is no longer run (thanks @dmumber), and a stray thinking closer before a tool call no longer repeats the reply as reasoning. A `--dist tensor` pair whose worker dies exits instead of hanging (thanks @dellathefella). A bf16 Krea pack keeps its int8 speed-up under `--ane-image` (thanks @fearless-holdings). The web console's voice chat plays its replies again (thanks @wireddude, @altoption), and `localhost` works wherever the server takes an address (thanks @viktortnk).
+
+### Thank you
+
+@abe238, @akol1, @altoption, @beamivalice, @bitworks-io, @brandondyal, @CerebralCoding, @chrisvil, @Cianidos, @davidtai, @dellathefella, @dmumber, @fearless-holdings, @h9q2cyxvgm-ui, @hancheng-ai, @infinitr0us, @jegork, @JJJ-M, @lborloz, @Legorobotdude, @matpcoelho, @mp-tyzhao, @natefriedman, @neon-sunset, @Ninthkitten, @nulearnmaster, @nunez, @omerkonan, @perrynzhou, @poporacchi, @pumano, @somefunprojects, @STRML, @Teejer, @trigger2k20, @viktortnk, @wireddude, @zjinh
+
+---
+
 ## v26.11.4 — Inkling 2 Mini
 
 - **Inkling 2 Mini.** Thinking Machines' looped 26B model runs straight from its released checkpoint, an mlx-lm pack or an oMLX oQ pack: it reads images, drafts ahead with the head it ships, and serves several chats at once, checking their drafts together on the GPU. With a DFlash2 drafter in the pack, each round checks a small tree of candidate continuations in one pass (thanks @CerebralCoding, @davidtai, @JaySNL).

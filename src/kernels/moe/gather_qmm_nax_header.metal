@@ -157,6 +157,16 @@ struct Geo {
   static_assert(kTPR >= 1 && kTPR * kVPT == BK, "loader split");
 };
 
+// At BM32 each simdgroup loads exactly the 32 weight rows it consumes.
+template <typename G>
+METAL_FUNC void db_barrier() {
+  if constexpr (G::kBM == 32 && G::kTPR == 1) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // Affine: w = scale * q + bias computed in fp32 and rounded once to T, as
 // mlx's dequantize() does (scale * q is exact in fp32).
 template <typename T, int GS, int BITS>
@@ -588,7 +598,7 @@ METAL_FUNC void gather_db(
     loader.fetch(0);
     loader.store(Ws);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  db_barrier<G>();
   for (int kb = 0; kb < K_it; kb++) {
     const bool more = kb + 1 < K_it;
     if (more && loads) {
@@ -635,7 +645,7 @@ METAL_FUNC void gather_db(
     if (more && loads) {
       loader.store(Ws + ((kb + 1) & 1) * kTile);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    db_barrier<G>();
   }
 
   device T* yb = y + size_t(row_start + m0) * N + y_col + kSN * (sgid % kWN);
@@ -646,8 +656,8 @@ METAL_FUNC void gather_db(
 // The row tile and output column of this threadgroup. GX == 0: grid
 // (columns, tiles) as mlx lays it out. GX > 0: tile t on grid x t % GX and
 // (t / GX, column) on y, so all threadgroups of a row tile share one x
-// coordinate and a tile's columns run GX threadgroups apart. BN: the columns a threadgroup holds.
-template <int GX, int BN = kBN>
+// coordinate and a tile's columns run GX threadgroups apart.
+template <int GX>
 METAL_FUNC bool tile_of(
     const device uint32_t* tiles,
     const uint tile_count,
@@ -658,7 +668,7 @@ METAL_FUNC bool tile_of(
   uint t;
   uint c;
   if constexpr (GX > 0) {
-    const uint n_cols = uint((N + BN - 1) / BN);
+    const uint n_cols = uint((N + kBN - 1) / kBN);
     t = (tid.y / n_cols) * GX + tid.x;
     c = tid.y % n_cols;
   } else {
@@ -669,7 +679,7 @@ METAL_FUNC bool tile_of(
     return false;
   }
   desc = *((const device uint4*)tiles + t);
-  y_col = int(c) * BN;
+  y_col = int(c) * kBN;
   return true;
 }
 

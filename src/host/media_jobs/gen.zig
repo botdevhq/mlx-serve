@@ -547,6 +547,11 @@ pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, w
     return sendBytes(conn, allocator, "audio/wav", wav);
 }
 
+/// `response_format: "pcm"`: a WAV's samples (its `data` chunk) with no header, as `audio/pcm`.
+pub fn sendPcm(allocator: std.mem.Allocator, conn: *Conn, samples: []const u8) !void {
+    return sendBytes(conn, allocator, "audio/pcm", samples);
+}
+
 /// A result given as JSON members (`"frames":…`): the body `{"created":0,…}`, or the SSE `complete` event.
 pub fn sendJsonMembers(allocator: std.mem.Allocator, conn: *Conn, members: []const u8, want_stream: bool) !void {
     if (want_stream) {
@@ -586,7 +591,7 @@ pub const StubCpuState = struct {
 
 /// Build heap-allocated stub config/tokenizer/chat_config for `modality`.
 /// Ownership transfers to the LoadedModel on a successful load (mirrors the
-/// ds4/llama stubs). `freeStubCpuState` frees them on the failure path.
+/// llama stubs). `freeStubCpuState` frees them on the failure path.
 pub fn buildStubCpuState(allocator: std.mem.Allocator, modality: Modality) !StubCpuState {
     const config = try allocator.create(model_mod.ModelConfig);
     errdefer allocator.destroy(config);
@@ -618,7 +623,7 @@ pub fn buildStubCpuState(allocator: std.mem.Allocator, modality: Modality) !Stub
         .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
         .bos_id = null,
         .eos_id = null,
-        .parsed_json = null,
+        .string_slab = null,
     };
     errdefer tok.deinit();
 
@@ -750,6 +755,10 @@ fn sendBytes(conn: *Conn, allocator: std.mem.Allocator, content_type: []const u8
 }
 
 pub fn sendError(conn: *Conn, code: u16, msg: []const u8) !void {
+    return sendTypedError(conn, code, null, msg);
+}
+
+pub fn sendTypedError(conn: *Conn, code: u16, err_type: ?[]const u8, msg: []const u8) !void {
     // A refusal that logs nothing is invisible the moment a client drops the
     // body (the app's stream path showed a bare "HTTP 400"
     // while the log showed a clean load→unload and nothing else).
@@ -759,8 +768,11 @@ pub fn sendError(conn: *Conn, code: u16, msg: []const u8) !void {
     // string — an unparseable body. See `sse.jsonEscapeMessage`.
     var esc_buf: [512]u8 = undefined;
     const esc = sse.jsonEscapeMessage(&esc_buf, msg);
-    var body_buf: [640]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{esc}) catch return;
+    var body_buf: [704]u8 = undefined;
+    const body = if (err_type) |t|
+        std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\"}}}}", .{ esc, t }) catch return
+    else
+        std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{esc}) catch return;
     var hdr: [256]u8 = undefined;
     const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", .{ code, body.len }) catch return;
     try conn.writeAllNoFlush(head);

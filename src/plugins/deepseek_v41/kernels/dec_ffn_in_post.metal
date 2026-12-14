@@ -11,7 +11,7 @@ constexpr int W = D / P;
 constexpr int NRT = G * ((R + RG - 1) / RG);
 constexpr int TH = RG * NCH * 4;
 constexpr int T0 = TH + 16 * RG;
-constexpr int T1 = R * PL;
+constexpr int T1 = R * P * PL + R * PL;
 constexpr int T2 = 2 * R * E;
 constexpr int TGM = (T0 > T1 ? (T0 > T2 ? T0 : T2) : (T1 > T2 ? T1 : T2));
 const int tg = int(threadgroup_position_in_grid.x);
@@ -157,51 +157,50 @@ if (!last) return;
 atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
 
 if (is_mix) {
-  threadgroup float* zr = tgm;
+  threadgroup float* zr = tgm + R * P * PL;
+  for (int i = tid; i < R * P * PL; i += 256) tgm[i] = atomic_load_explicit(partsa + i, metal::memory_order_relaxed);
+  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   // A simdgroup reduces whole (row, mix) columns over the slices: lanes stride them, then a tree.
   #pragma clang loop unroll(disable)
   for (int pair = sg; pair < R * PL; pair += 8) {
     const int r = pair / PL, m = pair % PL;
     float v = 0.0f;
-    for (int p = int(lane); p < P; p += 32) v += atomic_load_explicit(partsa + (r * P + p) * PL + m, metal::memory_order_relaxed);
+    for (int p = int(lane); p < P; p += 32) v += tgm[(r * P + p) * PL + m];
     v = metal::simd_sum(v);
     if (lane == 0) zr[pair] = v;
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   // The Sinkhorn split, a quad a row: lane i holds row i of the 4x4, so a row sum is in-lane and a column sum a quad_sum.
-  for (int r0 = 0; r0 < R; r0 += 8) {
-    const int rem = metal::min(8, R - r0);
-    if (sg == 0 && lane < uint(4 * rem)) {
-      const int r = r0 + int(lane) / 4, i = int(lane) % 4;
-      const threadgroup float* zz = zr + r * PL;
-      const float inv = metal::precise::rsqrt(zz[MIX] / float(HC * D) + eps[0]);
-      const float e1 = eps[1];
-      pre[r * HC + i] = 1.0f / (1.0f + metal::exp(-(zz[i] * inv * scale[i] + base[i]))) + e1;
-      post[r * HC + i] = 2.0f / (1.0f + metal::exp(-(zz[HC + i] * inv * scale[HC + i] + base[HC + i])));
-      float v[HC];
-      float mx = -INFINITY;
-      for (int j = 0; j < HC; ++j) {
-        const int m = 2 * HC + i * HC + j;
-        v[j] = zz[m] * inv * scale[m] + base[m];
-        mx = metal::max(mx, v[j]);
-      }
-      float sm = 0.0f;
-      for (int j = 0; j < HC; ++j) {
-        v[j] = metal::exp(v[j] - mx);
-        sm += v[j];
-      }
-      for (int j = 0; j < HC; ++j) v[j] = v[j] / sm + e1;
-      #pragma clang loop unroll(disable)
-      for (int t = 0; t < 2 * ITERS - 1; ++t) {
-        if (t % 2 == 0) {
-          for (int j = 0; j < HC; ++j) v[j] = v[j] / (metal::quad_sum(v[j]) + e1);
-        } else {
-          const float rs = v[0] + v[1] + v[2] + v[3];
-          for (int j = 0; j < HC; ++j) v[j] = v[j] / (rs + e1);
-        }
-      }
-      *(device float4*)(comb + (r * HC + i) * HC) = float4(v[0], v[1], v[2], v[3]);
+  if (sg == 0 && lane < 4 * R) {
+    const int r = int(lane) / 4, i = int(lane) % 4;
+    const threadgroup float* zz = zr + r * PL;
+    const float inv = metal::precise::rsqrt(zz[MIX] / float(HC * D) + eps[0]);
+    const float e1 = eps[1];
+    pre[r * HC + i] = 1.0f / (1.0f + metal::exp(-(zz[i] * inv * scale[i] + base[i]))) + e1;
+    post[r * HC + i] = 2.0f / (1.0f + metal::exp(-(zz[HC + i] * inv * scale[HC + i] + base[HC + i])));
+    float v[HC];
+    float mx = -INFINITY;
+    for (int j = 0; j < HC; ++j) {
+      const int m = 2 * HC + i * HC + j;
+      v[j] = zz[m] * inv * scale[m] + base[m];
+      mx = metal::max(mx, v[j]);
     }
+    float sm = 0.0f;
+    for (int j = 0; j < HC; ++j) {
+      v[j] = metal::exp(v[j] - mx);
+      sm += v[j];
+    }
+    for (int j = 0; j < HC; ++j) v[j] = v[j] / sm + e1;
+    #pragma clang loop unroll(disable)
+    for (int t = 0; t < 2 * ITERS - 1; ++t) {
+      if (t % 2 == 0) {
+        for (int j = 0; j < HC; ++j) v[j] = v[j] / (metal::quad_sum(v[j]) + e1);
+      } else {
+        const float rs = v[0] + v[1] + v[2] + v[3];
+        for (int j = 0; j < HC; ++j) v[j] = v[j] / (rs + e1);
+      }
+    }
+    *(device float4*)(comb + (r * HC + i) * HC) = float4(v[0], v[1], v[2], v[3]);
   }
 } else {
   // Scores and their biased values in threadgroup memory; a NaN is the lowest pick (lowest index first) and weighs NaN.
@@ -212,7 +211,8 @@ if (is_mix) {
     tgm[R * E + i] = b == b ? b : -3.4e38f;
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-  for (int r = sg; r < R; r += 8) {
+  if (sg < R) {
+    const int r = sg;
     threadgroup float* vt = tgm + R * E + r * E;
     float sum = 0.0f, mine_s = 0.0f;
     int mine_e = 0;

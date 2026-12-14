@@ -325,6 +325,7 @@ struct ChatVideo: Identifiable, Codable, Equatable {
 }
 
 struct ChatMessage: Identifiable, Codable, Equatable {
+    var contextCheckpoint: ContextCheckpoint? = nil
     let id: UUID
     var role: Role
     var content: String
@@ -374,6 +375,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     /// reader keep reading `content` and never learn this field exists.
     var revisions: [MessageRevision] = []
     var activeRevision: Int = 0
+    var isLegacyFailure: Bool { role == .assistant && content.contains("couldn't generate a response") }
 
     enum Role: String, Codable {
         case system, user, assistant
@@ -393,6 +395,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, role, content, reasoningContent, isStreaming, timestamp
+        case contextCheckpoint
         case agentPlan, toolResults, isAgentSummary
         case promptTokens, completionTokens, tokensPerSecond, thinkingSeconds
         case toolCallId, toolName, toolCalls, images, videos, audio, failedRetry, processHandles
@@ -403,6 +406,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         role = try c.decode(Role.self, forKey: .role)
+        contextCheckpoint = try c.decodeIfPresent(ContextCheckpoint.self, forKey: .contextCheckpoint)
         content = try c.decode(String.self, forKey: .content)
         reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
         isStreaming = try c.decode(Bool.self, forKey: .isStreaming)
@@ -447,11 +451,16 @@ struct ModelInfo {
     /// only by what the architecture supports. Stable across server restarts;
     /// use this for UI like the "Model max" pill in Settings.
     var modelMaxTokens: Int
+    /// The rope recipe the serving plugin advertises for this model (`meta.yarn`): the JSON document to merge as
+    /// the model's `config_overrides`, and the context it resolves to. Only a loaded model carries it, and only
+    /// the plugin knows which arch scales and how far — the app renders it and invents nothing.
+    var yarnOverrides: String? = nil
+    var yarnWindow: Int = 0
     /// `model_type` from config.json — "gemma4", "qwen3_5_moe", "llama", etc.
     /// Empty string when talking to a pre-drafter-UX server build.
     var architecture: String = ""
     /// Which backend serves this entry, as the server reports it
-    /// (`meta.engine`: "mlx" | "llama" | "ds4" | "gguf" — "gguf" is an
+    /// (`meta.engine`: "mlx" | "llama" | "gguf" — "gguf" is an
     /// unloaded GGUF stub whose engine is only decided at load). Empty on
     /// servers that pre-date the field → `engine` falls back to inferring
     /// from `architecture`.
@@ -499,6 +508,7 @@ struct ModelInfo {
     /// the server loaded the native multi-token-prediction head. Drives the
     /// "+MTP" speedup badge under the model name in the tray.
     var mtpLoaded: Bool = false
+    var qwen4Prefill: Qwen4Prefill?
     /// `meta.mtp_available`: the checkpoint ships an MTP head. nil on older servers.
     var mtpAvailable: Bool? = nil
     /// `meta.spec_exact`: drafted output is byte-identical to serial decoding. nil on older servers.
@@ -544,7 +554,7 @@ struct ModelInfo {
     /// `modality`: a media row's create pane ("image", "speech", "music", "sound",
     /// "video", "3d", "decisions", "diarization"); nil for a language model.
     var modality: String? = nil
-    /// `engines`: what can serve this pack ("mlx", "ane", "ds4", "llama") — the
+    /// `engines`: what can serve this pack ("mlx", "ane", "llama") — the
     /// Model Settings engine picker's choices. Empty on older servers.
     var engines: [String] = []
 
@@ -552,7 +562,7 @@ struct ModelInfo {
     /// empty-state and the "On Your Network" pickers count through this, not
     /// raw `capabilities`. Empty capabilities on a LAN entry means a peer
     /// running pre-26.7.11: those servers rendered a loaded GGUF (embedded
-    /// ds4/llama engine, no chat_template in the header) with
+    /// engine, no chat_template in the header) with
     /// capabilities:[], so the tray said "No models yet" while the user was
     /// chatting on the peer's model. Media entries always advertise their
     /// modality, so empty counts as chat and nothing else.
@@ -582,21 +592,16 @@ struct ModelInfo {
     /// so toggles that don't apply (e.g. MLX `--kv-quant` on a GGUF target)
     /// are hidden instead of silently no-op'ing. The server's own
     /// `meta.engine` report wins; the `architecture` inference is the legacy
-    /// fallback for servers that pre-date the field, where it stays correct
-    /// (those builds serve deepseek_v4 ONLY via the embedded ds4 engine —
-    /// the NATIVE deepseek_v4 arch ships with the same release that added
-    /// `meta.engine`, and the two report the SAME architecture string).
+    /// fallback for servers that pre-date the field.
     var engine: ServerEngine {
         switch engineName {
         case "mlx": return .mlx
         case "mlx-gguf": return .mlxGguf
-        case "ds4": return .dsv4
         case "llama", "gguf": return .llama
         default: break // pre-field server or unknown future value → infer
         }
         switch architecture {
         case "gguf": return .llama
-        case "deepseek_v4": return .dsv4
         default: return .mlx
         }
     }
@@ -616,14 +621,12 @@ struct ModelInfo {
     var engineBadge: String {
         switch engineName {
         case "ane": return "ANE"
-        case "sushi": return "Sushi"
         case "plugin": return "Plugin"
         default: break
         }
         switch engine {
         case .mlx: return "MLX"
         case .llama: return "GGUF"
-        case .dsv4: return "DS4"
         case .mlxGguf: return "MLX GGUF"
         }
     }
@@ -683,7 +686,7 @@ enum ModelSlotKind {
 
 /// Which embedded engine is serving the active model. The mlx-serve binary
 /// picks this at load time based on the model file/dir layout (`.gguf` →
-/// llama.cpp or ds4; `.safetensors` dir → MLX), so the Swift app reads
+/// llama.cpp; `.safetensors` dir → MLX), so the Swift app reads
 /// `ModelInfo.engine` to decide which knobs are relevant. The Settings UI
 /// uses this to show MLX-only sections (PLD/drafter/KV-quant) only when
 /// they actually do something, and to surface a GGUF-specific section
@@ -691,10 +694,8 @@ enum ModelSlotKind {
 enum ServerEngine: String, CaseIterable {
     /// MLX safetensors path (default).
     case mlx
-    /// Embedded llama.cpp engine (any `.gguf` except DSV4-Flash).
+    /// Embedded llama.cpp engine (any `.gguf`).
     case llama
-    /// Embedded ds4 engine (DeepSeek-V4-Flash GGUF).
-    case dsv4
     /// A `.gguf` served on the MLX path by lib/mlx-serve-gguf (`--mlx-gguf`).
     case mlxGguf
 
@@ -952,20 +953,16 @@ enum ModelKind: String, Codable, Hashable {
 
 /// Which embedded engine serves a model. Mirrors the server's auto-routing:
 /// safetensors dirs run on the native MLX path; `.gguf` files route to the
-/// embedded llama.cpp engine, except DeepSeek-V4-Flash which routes to ds4
-/// (`model_discovery.isDs4GgufBasename`, surfaced client-side as
-/// `DownloadManager.ggufModelType` → `deepseek_v4`).
+/// embedded llama.cpp engine.
 enum ModelEngine: String, Hashable {
     case mlx
     case llamaCpp
-    case ds4
 
     /// Compact tag for picker-row disambiguation.
     var shortLabel: String {
         switch self {
         case .mlx: "MLX-Serve"
         case .llamaCpp: "GGUF"
-        case .ds4: "DS4"
         }
     }
 
@@ -976,7 +973,6 @@ enum ModelEngine: String, Hashable {
         switch self {
         case .mlx: "MLX"
         case .llamaCpp: "GGUF"
-        case .ds4: "GGUF·DS4"
         }
     }
 
@@ -985,7 +981,6 @@ enum ModelEngine: String, Hashable {
         switch self {
         case .mlx: "MLX-Serve"
         case .llamaCpp: "GGUF · llama.cpp"
-        case .ds4: "GGUF · DS4"
         }
     }
 }
@@ -1059,6 +1054,7 @@ struct LocalModel: Identifiable, Hashable {
     var numExperts: Int? = nil
     /// Active MoE experts per token (`num_experts_per_tok`).
     var activeExperts: Int? = nil
+    var supportsQwen4Prefill = false
     /// The dir ships an MTP head (`DownloadManager.dirHasMtpHead`).
     var hasMtpHead: Bool = false
     /// The `.gguf` basename this model IS, when it's one quant of a GGUF repo.
@@ -1082,6 +1078,12 @@ struct LocalModel: Identifiable, Hashable {
     var isDownloading: Bool = false
     /// Its config declares a marker-claimed media type (`mediaTypeMarkers`) without the markers.
     var lacksMediaMarkers: Bool = false
+    /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
+    /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
+    var servedModality: String? = nil
+
+    /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.
+    var isDecisionPack: Bool { isDecisionModelType(modelType) || servedModality == "decisions" }
 
     /// The type the media tables classify: empty for a pack that lacks its type's markers.
     var mediaModelType: String { lacksMediaMarkers ? "" : modelType }
@@ -1130,10 +1132,22 @@ struct LocalModel: Identifiable, Hashable {
     /// tray's primary model. The Model Browser's Downloaded tab still lists
     /// them (size + delete) and, since they ARE supported architectures,
     /// no longer flags them "Unsupported".
+    /// True when the folder is complete on disk and not currently downloading.
+    var isUsable: Bool { defect == nil && !isDownloading }
+
     var isChatPickable: Bool {
-        guard defect == nil, !isDownloading else { return false }
+        guard isUsable else { return false }
         return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
-            && !OutsidePlugins.served.media.contains(modelType)
+            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
+    }
+
+    /// `models` with what the server serves each one as, from its rows.
+    static func withServedModalities(_ models: [LocalModel], rows: [ModelInfo]) -> [LocalModel] {
+        models.map { m in
+            var m = m
+            m.servedModality = ModelSettingsApply.row(for: m.path, in: rows)?.modality
+            return m
+        }
     }
 
     /// Likely tool/function-calling support (name heuristic, shared with the
@@ -1194,8 +1208,7 @@ struct LocalModel: Identifiable, Hashable {
     /// Defaults to `.mlx` (MLX-Serve) whenever the engine can't be
     /// positively determined — only a `.gguf` path routes elsewhere.
     var engine: ModelEngine {
-        guard path.lowercased().hasSuffix(".gguf") else { return .mlx }
-        return modelType == "deepseek_v4" ? .ds4 : .llamaCpp
+        path.lowercased().hasSuffix(".gguf") ? .llamaCpp : .mlx
     }
 
     /// What every picker and list row shows. For a GGUF quant that's the repo
@@ -1277,7 +1290,7 @@ struct GemmaModelOption: Identifiable {
     let sizeEstimate: String
     /// Optional explicit GGUF filename within `repoId`. When non-nil the
     /// downloader resolves a single `.gguf` artifact and the server loads it
-    /// through the embedded ds4 engine instead of the MLX/safetensors path.
+    /// through the embedded llama.cpp engine instead of the MLX/safetensors path.
     let ggufFilename: String?
 
     init(id: String, displayName: String, repoId: String, sizeEstimate: String, ggufFilename: String? = nil) {

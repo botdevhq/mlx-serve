@@ -1,10 +1,9 @@
 //! The module archs as a compile unit of their own under `-Dunits`, beside the MLX engine, which calls them by symbol
 //! (`engines/mlx/modules/split.zig`): the functions in `engines/mlx/modules/call.zig` (DeepSeek's DSpark rounds and V4.1's tower,
-//! the cluster worker, Sushi's EXL3 experts, qwen4_exp's MTP head and grouped verify).
+//! the cluster worker, qwen4_exp's MTP head and grouped verify).
 
 comptime {
     @import("engines/mlx/modules/call.zig").exportAll();
-    if (@import("build_options").mlx_stream) _ = @import("engines/mlx/modules/stream_export.zig");
 }
 
 /// Marks this unit: it compiles the module archs itself rather than calling their tables.
@@ -18,10 +17,3 @@ pub const env = @import("env.zig");
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
-pub const shared = @import("sdk/util/shared.zig");
-pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
-pub const exl3 = @import("sdk/quant/exl3/format.zig");
-pub const dsa_nax = @import("plugins/glm5_next/dsa_nax.zig");
-pub const fp8_block128_gemv = @import("sdk/quant/fp8_block128_gemv.zig");
-pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
-pub const plugin_profile: bool = @import("build_options").plugin_profile;

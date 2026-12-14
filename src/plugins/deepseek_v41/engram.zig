@@ -4,7 +4,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const crt = @import("../../sdk/util/crt.zig");
-const log = @import("../../sdk/util/log.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Config = @import("config.zig").Config;
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -17,6 +16,8 @@ const edir = @import("prompt/engram_direct.zig");
 const edec = @import("decode/engram_decode.zig");
 const gguf_claim = @import("../../sdk/quant/gguf/claim.zig");
 const gguf_root = @import("../../sdk/quant/gguf/root.zig");
+const fitq_container = @import("../../sdk/quant/fitq/container.zig");
+const fitq_loader = @import("../../sdk/quant/fitq/loader.zig");
 const ds41_gguf = @import("../../sdk/quant/gguf/arch/deepseek41.zig");
 
 pub const MAX_LAYERS = 4;
@@ -269,93 +270,6 @@ pub const Table = struct {
     cfd: c_int = -1,
     /// Set while the page cache has no room for the codes (`pastCache`): they are read through `cfd`.
     past_cache: std.atomic.Value(bool) = .init(false),
-    /// Optional shared mmap when `--engram-mmap` is enabled and table pages meet the residency threshold.
-    mapping: ?Mapping = null,
-
-    const Mapping = []align(std.heap.page_size_min) const u8;
-
-    pub fn isMapped(self: *const Table) bool {
-        return self.mapping != null;
-    }
-
-    fn mapOnce(self: *Table) ?Mapping {
-        if (comptime builtin.os.tag == .windows) return null;
-        if (self.mapping != null) return self.mapping;
-        const len = std.math.cast(usize, fileSize(self.fd)) orelse return null;
-        const threshold = @import("../../env.zig").int(.MLX_SERVE_DSV41_ENGRAM_MMAP_MIN_RESIDENT, u8, 90);
-        const mem = self.guardedMapping(len, threshold) catch |err| {
-            log.warn("[dsv41] Engram mmap fd={d} {s}, using pread\n", .{ self.fd, @errorName(err) });
-            return null;
-        };
-        self.mapping = mem;
-        return mem;
-    }
-
-    fn guardedMapping(self: *const Table, len: usize, threshold: u8) !?Mapping {
-        if (len == 0) return error.EmptyMapping;
-        const ptr = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, self.fd, 0);
-        if (ptr == std.c.MAP_FAILED) return error.MapFailed;
-        const mem = @as([*]align(std.heap.page_size_min) u8, @ptrCast(@alignCast(ptr)))[0..len];
-        errdefer std.posix.munmap(mem);
-        if (std.c.madvise(mem.ptr, len, std.c.MADV.RANDOM) != 0) return error.RandomAdviceFailed;
-        const pages = try self.residency(mem);
-        const use_map = pages.resident * 100 >= pages.total * threshold;
-        log.info("[dsv41] Engram mmap fd={d} {d}/{d} table pages resident, engram_mmap_resident_pct={d:.2} minimum={d}, using {s}\n", .{
-            self.fd, pages.resident, pages.total, 100 * @as(f64, @floatFromInt(pages.resident)) / @as(f64, @floatFromInt(pages.total)),
-            threshold, if (use_map) "mmap" else "pread",
-        });
-        if (use_map) return mem;
-        std.posix.munmap(mem);
-        return null;
-    }
-
-    const Pages = struct { resident: usize = 0, total: usize = 0 };
-
-    fn residency(self: *const Table, mem: Mapping) !Pages {
-        const page = std.heap.pageSize();
-        const Span = struct {
-            first: usize,
-            end: usize,
-            fn less(_: void, a: @This(), b: @This()) bool {
-                return a.first < b.first;
-            }
-        };
-        var spans: [3]Span = undefined;
-        var count: usize = 0;
-        if (self.rows == 0) return error.EngramTableSize;
-        for ([_]u64{ self.w_off, self.s_off, self.b_off }, [_]u64{ self.w_stride, self.s_stride, self.s_stride }, [_]usize{ self.wlen, self.slen, if (self.mode == .affine) self.slen else 0 }) |off, stride, width| {
-            if (width == 0) continue;
-            const last = try std.math.add(u64, off, try std.math.mul(u64, self.rows - 1, stride));
-            const end = try std.math.add(u64, last, width);
-            if (end > mem.len) return error.EngramTableSize;
-            spans[count] = .{ .first = @intCast(off / page), .end = @intCast((end - 1) / page + 1) };
-            count += 1;
-        }
-        if (count == 0) return error.EngramTableSize;
-        std.mem.sort(Span, spans[0..count], {}, Span.less);
-        var pages: Pages = .{};
-        var covered: usize = 0;
-        var vec: [4096]u8 = undefined;
-        for (spans[0..count]) |span| {
-            var i = @max(span.first, covered);
-            while (i < span.end) {
-                const n = @min(span.end - i, vec.len);
-                const start = i * page;
-                if (std.c.mincore(@ptrCast(@alignCast(@constCast(mem[start..].ptr))), @min(n * page, mem.len - start), &vec) != 0)
-                    return error.ResidencyProbeFailed;
-                for (vec[0..n]) |v| pages.resident += v & 1;
-                pages.total += n;
-                i += n;
-            }
-            covered = @max(covered, span.end);
-        }
-        return pages;
-    }
-
-    fn copyRange(mem: Mapping, off: u64, dst: []u8) !void {
-        if (off > mem.len or dst.len > mem.len - off) return error.EngramRead;
-        @memcpy(dst, mem[@intCast(off)..][0..dst.len]);
-    }
 
     /// A second descriptor for the codes of a resident pack's table, read past the page cache while `pastCache` says
     /// so; the scales stay on `fd`. A row's codes sit in a table far larger than memory and are seldom read twice,
@@ -389,8 +303,6 @@ pub const Table = struct {
     }
 
     pub fn close(self: *Table) void {
-        if (comptime builtin.os.tag != .windows) if (self.mapping) |mem| std.posix.munmap(mem);
-        self.mapping = null;
         // the LRU let go of (its early reads in flight waited for).
         edec.forget(self.fd);
         // The direct Engram reads: the descriptor's block registration dropped with it.
@@ -405,7 +317,7 @@ pub const Table = struct {
     /// A repacked table (`engram/engram-manifest.json`): a row's codes then its scales, one record a row, read with
     /// one call (`edir.readRecord`).
     pub fn records(self: *const Table) bool {
-        return self.mode != .affine and self.w_stride == self.s_stride and self.s_off == self.w_off + self.wlen and
+        return self.mode != .affine and self.mode != .fitq and self.w_stride == self.s_stride and self.s_off == self.w_off + self.wlen and
             self.wlen + self.slen <= edir.max_record;
     }
     /// Bytes this table occupies inside the pack's billed safetensors shards (read by
@@ -418,19 +330,13 @@ pub const Table = struct {
     /// Layer `layer`'s table in `dir`; `index` is its position among the
     /// config's Engram layers.
     pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
-        var table = try openFile(gpa, dir_path, index, layer, rows, head_dim);
-        if (mmapEnabled()) _ = table.mapOnce();
-        return table;
-    }
-
-    /// Open just the file and geometry for pack accounting, without creating a mapping.
-    pub fn openFile(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
         if (comptime @import("builtin").os.tag == .windows) return error.EngramUnsupportedOnWindows; // its tables open through std.c.open
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
         const io = std.Io.Threaded.global_single_threaded.io();
         if (try openGgufTable(a, io, dir_path, index, layer, rows, head_dim)) |t| return t;
+        if (try openFitqTable(a, io, dir_path, layer, rows, head_dim)) |t| return t;
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
         defer dir.close(io);
         if (dir.readFileAlloc(io, "engram/engram-manifest.json", a, .limited(16 << 20))) |raw| {
@@ -506,6 +412,43 @@ pub const Table = struct {
     }
 
     /// A `--mlx-gguf` set's Engram (`ggufTable`), null when `dir_path` is not a GGUF we serve.
+
+    /// Open an on-disk FITQ 1.0 `int8row` Engram table (`layers.{layer}.engram.embed.weight`) from `model.fitq`.
+    fn openFitqTable(a: std.mem.Allocator, io: std.Io, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
+        const fpath = fitq_loader.fitqPath(a, io, dir_path) orelse return null;
+        defer a.free(fpath);
+        var fs = try fitq_container.FitqStream.open(a, fpath);
+        defer fs.deinit();
+        var nb: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&nb, "layers.{d}.engram.embed.weight", .{layer});
+        const rec = fs.tensors.getPtr(key) orelse return error.EngramTableMissing;
+        if (rec.kind != .int8row or rec.shape.len != 2 or rec.shape[0] != rows or rec.shape[1] != head_dim) {
+            return error.EngramTableGeometry;
+        }
+        const u8_sp = try fs.partFileSpan(rec, "u8");
+        const sc_sp = try fs.partFileSpan(rec, "scale");
+        if (u8_sp.nbytes != rows * head_dim or sc_sp.nbytes != rows * 2) return error.EngramTableSize;
+        const path_z = try std.fmt.allocPrintSentinel(a, "{s}", .{fpath}, 0);
+        defer a.free(path_z);
+        const fd = crt.openRead(path_z.ptr);
+        if (fd < 0) return error.EngramTableMissing;
+        return .{
+            .fd = fd,
+            .rows = rows,
+            .head_dim = head_dim,
+            .mode = .fitq,
+            .bits = 8,
+            .group_size = head_dim,
+            .w_off = u8_sp.offset,
+            .w_stride = head_dim,
+            .wlen = head_dim,
+            .s_off = sc_sp.offset,
+            .s_stride = 2,
+            .slen = 2,
+            .in_shards = false,
+        };
+    }
+
     fn openGgufTable(a: std.mem.Allocator, io: std.Io, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !?Table {
         const shard = gguf_claim.servablePath(io, a, dir_path) orelse return null;
         var set = try gguf_root.gguf.File.open(a, shard);
@@ -618,64 +561,7 @@ pub const Table = struct {
         }
     };
 
-    fn readMapped(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, mem: Mapping) !Raw {
-        const n = ids.len;
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
-        errdefer gpa.free(sc);
-        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
-        errdefer gpa.free(bi);
-        for (ids, 0..) |id, i| {
-            const r: u64 = id;
-            if (r >= self.rows) return error.EngramRead;
-            try copyRange(mem, self.w_off + r * self.w_stride, w[i * self.wlen ..][0..self.wlen]);
-            if (self.slen > 0) try copyRange(mem, self.s_off + r * self.s_stride, sc[i * self.slen ..][0..self.slen]);
-            if (self.mode == .affine) try copyRange(mem, self.b_off + r * self.s_stride, bi[i * self.slen ..][0..self.slen]);
-        }
-        return .{ .w = w, .s = sc, .b = bi };
-    }
-
-    fn readMappedDistinct(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, mem: Mapping) !?Raw {
-        const n = ids.len;
-        const order = try gpa.alloc(u64, n);
-        defer gpa.free(order);
-        for (order, ids, 0..) |*o, id, i| o.* = (@as(u64, id) << 32) | i;
-        std.mem.sort(u64, order, {}, std.sort.asc(u64));
-        const uniq = try gpa.alloc(u32, n);
-        defer gpa.free(uniq);
-        const slot = try gpa.alloc(u32, n);
-        defer gpa.free(slot);
-        var nu: usize = 0;
-        for (order) |o| {
-            const id: u32 = @intCast(o >> 32);
-            if (nu == 0 or uniq[nu - 1] != id) {
-                uniq[nu] = id;
-                nu += 1;
-            }
-            slot[@as(u32, @truncate(o))] = @intCast(nu - 1);
-        }
-        if (nu == n) return null;
-        const u = try self.readMapped(gpa, uniq[0..nu], mem);
-        defer u.deinit(gpa);
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
-        errdefer gpa.free(sc);
-        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
-        for (slot, 0..) |k, i| {
-            @memcpy(w[i * self.wlen ..][0..self.wlen], u.w[k * self.wlen ..][0..self.wlen]);
-            @memcpy(sc[i * self.slen ..][0..self.slen], u.s[k * self.slen ..][0..self.slen]);
-            if (bi.len > 0) @memcpy(bi[i * self.slen ..][0..self.slen], u.b[k * self.slen ..][0..self.slen]);
-        }
-        return .{ .w = w, .s = sc, .b = bi };
-    }
-
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
-        if (self.mapping) |mem| if (mmapEnabled()) {
-            if (ids.len > GCD_ROWS) if (try self.readMappedDistinct(gpa, ids, mem)) |r| return r;
-            return self.readMapped(gpa, ids, mem);
-        };
         // A prompt's spans repeat rows (common n-grams): each distinct row is read once.
         if (ids.len > GCD_ROWS) if (try self.readDistinct(gpa, ids)) |r| return r;
         return self.readAll(gpa, ids);
@@ -687,7 +573,7 @@ pub const Table = struct {
         const order = try gpa.alloc(u64, n);
         defer gpa.free(order);
         for (order, ids, 0..) |*o, id, i| o.* = (@as(u64, id) << 32) | i;
-        std.mem.sort(u64, order, {}, std.sort.asc(u64));
+        radixSortAsc(u64, 32, gpa, order);
         const uniq = try gpa.alloc(u32, n);
         defer gpa.free(uniq);
         const slot = try gpa.alloc(u32, n);
@@ -752,7 +638,7 @@ pub const Table = struct {
                         continue;
                     }
                     if (row >= tb.rows or
-                        !edir.readRow(tb.fd, r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
+                        !edir.readRow(tb.wfd(), r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
                         !sb.read(tb.fd, r.s[i * tb.slen ..][0..tb.slen], tb.s_off + row * tb.s_stride) or
                         (tb.mode == .affine and !bb.read(tb.fd, r.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride)))
                     {
@@ -789,10 +675,10 @@ pub const Table = struct {
             return .{ .w = w, .s = sc, .b = bi };
         }
         // A DSpark verify's 6 x 24 rows wait at the first Engram layer: 16 rows per thread, this one included.
-        // A direct read waits on the drive, not on a page fault: twice the threads.
+        // A direct read takes the drive's thread count (`PAR_THREADS_DIRECT`), a page-cache one `PAR_THREADS`.
         const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @as(usize, if (self.direct) PAR_THREADS_DIRECT else PAR_THREADS));
         if (parts > 1) {
-            var threads: [PAR_THREADS_DIRECT]?std.Thread = @splat(null);
+            var threads: [@max(PAR_THREADS, PAR_THREADS_DIRECT)]?std.Thread = @splat(null);
             for (threads[1..parts], 1..) |*t, k| t.* = std.Thread.spawn(.{}, Job.runVoid, .{ &job, k, parts }) catch null;
             var failed = !job.run(0, parts);
             for (threads[1..parts], 1..) |t, k| {
@@ -836,16 +722,8 @@ pub const Table = struct {
     }
     /// The first `n` rows of `raw` dequantized: f32 `[n, head_dim]` (caller frees).
     pub fn dequant(self: *const Table, raw: Raw, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
-        return self.dequantTo(raw, n, .float32, s);
-    }
-
-    /// `dequant` straight to `dt`.
-    pub fn dequantAs(self: *const Table, raw: Raw, n: usize, s: mlx.mlx_stream, dt: mlx.mlx_dtype) !mlx.mlx_array {
-        return self.dequantTo(raw, n, dt, s);
-    }
-
-    pub fn dequantTo(self: *const Table, raw: Raw, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
         if (self.mode == .gguf) {
+            // IQ4_NL blocks in the kernels' split row layout.
             const kernels = gguf_root.kernels;
             const rb = kernels.rowBytes(.iq4_nl, self.head_dim);
             const tmp = try std.heap.page_allocator.alloc(u8, n * rb);
@@ -853,7 +731,31 @@ pub const Table = struct {
             kernels.packRows(.iq4_nl, self.head_dim, tmp, raw.w[0 .. n * self.wlen]);
             const wa = mlx.mlx_array_new_data(tmp.ptr, &[_]c_int{ @intCast(n), @intCast(rb) }, 2, .uint8);
             defer _ = mlx.mlx_array_free(wa);
-            return kernels.dequantize(.iq4_nl, wa, dt, s);
+            return kernels.dequantize(.iq4_nl, wa, .float32, s);
+        }
+        if (self.mode == .fitq) {
+            const rows_c: c_int = @intCast(n);
+            const hd_c: c_int = @intCast(self.head_dim);
+            const qa = mlx.mlx_array_new_data(raw.w.ptr, &[_]c_int{ rows_c, hd_c }, 2, .uint8);
+            defer _ = mlx.mlx_array_free(qa);
+            const sa = mlx.mlx_array_new_data(raw.s.ptr, &[_]c_int{ rows_c, 1 }, 2, .float16);
+            defer _ = mlx.mlx_array_free(sa);
+            var qf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qf);
+            try mlx.check(mlx.mlx_astype(&qf, qa, .float32, s));
+            const bias_val: f32 = 128.0;
+            const bias_arr = mlx.mlx_array_new_data(@ptrCast(&bias_val), &[_]c_int{1}, 1, .float32);
+            defer _ = mlx.mlx_array_free(bias_arr);
+            var qc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qc);
+            try mlx.check(mlx.mlx_subtract(&qc, qf, bias_arr, s));
+            var sf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sf);
+            try mlx.check(mlx.mlx_astype(&sf, sa, .float32, s));
+            var prod = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(prod);
+            try mlx.check(mlx.mlx_multiply(&prod, qc, sf, s));
+            return prod;
         }
         const wcols: c_int = @intCast(self.wlen / 4);
         const scols: c_int = @intCast(if (self.mode == .affine) self.slen / 2 else self.slen);
@@ -869,7 +771,7 @@ pub const Table = struct {
         };
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_dequantize(&out, wa, sa, ba, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), self.mode.cstr(), .{ .ctx = null }, .{ .value = dt, .has_value = true }, s));
+        try mlx.check(mlx.mlx_dequantize(&out, wa, sa, ba, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), self.mode.cstr(), .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
         return out;
     }
 
@@ -941,7 +843,6 @@ pub const Table = struct {
         /// Every `stride`-th row from `first`, read past the page cache: preads run in parallel where faults on one
         /// mapping would serialize.
         fn run(self: *Job, first: usize, stride: usize) bool {
-
             const t = self.t;
             const rec = t.records();
             var i = first;
@@ -1060,7 +961,7 @@ pub const Prefetch = struct {
     fn readGrid(self: *Prefetch, g: *Grid, layer: usize) bool {
         const n_spans = g.items.len / self.tables.len;
         if (self.stop.load(.acquire)) return false;
-        if (g.len >= grid_rows and self.tables[layer].direct) {
+        if (readsWhole(g.len, self.tables[layer])) {
             self.readGridTable(g, self.tables[layer], layer, n_spans);
             return true;
         }
@@ -1071,6 +972,13 @@ pub const Prefetch = struct {
             item.state.store(if (item.raw != null) done else failed, .release);
         }
         return true;
+    }
+
+    /// Whether a grid of `len` tokens reads `table` whole, its distinct rows once: past the page cache (a streamed
+    /// bank's table, or a resident pack's codes while RAM is tight) a row recurring across spans would be read again
+    /// from the drive.
+    fn readsWhole(len: usize, table: *const Table) bool {
+        return len >= grid_rows and (table.direct or table.past_cache.load(.acquire));
     }
 
     /// The direct Engram reads: table `layer`'s rows of the whole grid: its ids sorted and made distinct, read once
@@ -1085,7 +993,7 @@ pub const Prefetch = struct {
         for (0..g.len) |tok| @memcpy(all[tok * nc ..][0..nc], g.ids[(tok * nt + layer) * nc ..][0..nc]);
         const uniq = self.gpa.dupe(u32, all) catch return failTable(g, layer, n_spans);
         defer self.gpa.free(uniq);
-        std.mem.sort(u32, uniq, {}, std.sort.asc(u32));
+        radixSortAsc(u32, 0, self.gpa, uniq);
         var nu: usize = 0;
         for (0..uniq.len) |i| {
             if (nu == 0 or uniq[nu - 1] != uniq[i]) {
@@ -1177,6 +1085,41 @@ pub const Prefetch = struct {
 
 /// The most rows read a row a GCD work item (`Table.read`).
 const GCD_ROWS = 512;
+
+/// Below this length the 2048-bucket histogram passes cost more than `std.mem.sort`.
+const RADIX_MIN_LEN: usize = 512;
+
+/// 11-bit LSD radix sort ascending on the upper bits starting at `start_shift` (stable for lower bits).
+fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocator, items: []T) void {
+    if (items.len < RADIX_MIN_LEN) return std.mem.sort(T, items, {}, std.sort.asc(T));
+    const buf = gpa.alloc(T, items.len) catch return std.mem.sort(T, items, {}, std.sort.asc(T));
+    defer gpa.free(buf);
+    const bits = 11;
+    const mask: T = (1 << bits) - 1;
+    var max_key: u32 = 0;
+    for (items) |v| max_key = @max(max_key, @as(u32, @truncate(v >> start_shift)));
+    if (max_key == 0) return;
+    var src: []T = items;
+    var dst: []T = buf;
+    var shift: u7 = start_shift;
+    while (shift < @bitSizeOf(T) and (max_key >> @intCast(shift - start_shift)) != 0) : (shift += bits) {
+        var count: [1 << bits]u32 = @splat(0);
+        for (src) |v| count[@intCast((v >> @intCast(shift)) & mask)] += 1;
+        var sum: u32 = 0;
+        for (&count) |*c| {
+            const k = c.*;
+            c.* = sum;
+            sum += k;
+        }
+        for (src) |v| {
+            const d: usize = @intCast((v >> @intCast(shift)) & mask);
+            dst[count[d]] = v;
+            count[d] += 1;
+        }
+        std.mem.swap([]T, &src, &dst);
+    }
+    if (src.ptr != items.ptr) @memcpy(items, src);
+}
 const qos_user_initiated: isize = 0x19;
 extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
@@ -1185,14 +1128,13 @@ const PAR_ROWS_PER_THREAD = 16;
 const PAR_THREADS = 32;
 
 /// The direct Engram reads: a prompt span's read threads when the reads go past the cache.
-const PAR_THREADS_DIRECT = 64;
-/// a prompt grid's table read's threads (the stock: 64), a deeper queue for the drive (a machine
-/// parameter, not the cell's). The table's distinct rows, about 155K on a cold 16K card at about 4 KB each, one direct
-/// pread a row; the first Engram layer otherwise waits on table 0 with the GPU idle. Exact: the same rows into the same
-/// buffers; only how many threads read them.
-const GRID_THREADS = 128;
+const PAR_THREADS_DIRECT = 20;
+/// A prompt grid's table read's threads: one direct 4 KB pread a row. Past ~20 the drive gives no more reads while the
+/// kernel's contention multiplies each read's CPU. Exact: the same rows into the same buffers; only how many threads
+/// read them.
+const GRID_THREADS = 20;
 comptime {
-    if (GRID_THREADS < PAR_THREADS_DIRECT) @compileError("GRID_THREADS below the stock 64");
+    if (GRID_THREADS < PAR_THREADS_DIRECT) @compileError("GRID_THREADS below PAR_THREADS_DIRECT");
 }
 /// The direct Engram reads: a grid of at least this many tokens (a prompt's) reads each table whole.
 const grid_rows = 1024;
@@ -1219,10 +1161,6 @@ fn openAt(a: std.mem.Allocator, dir_path: []const u8, name: []const u8) !c_int {
     // Rows are read at random: read-ahead would pull their neighbours in.
     if (comptime builtin.os.tag.isDarwin()) _ = std.c.fcntl(fd, std.c.F.RDAHEAD, @as(c_int, 0));
     return fd;
-}
-
-fn mmapEnabled() bool {
-    return @import("../../env.zig").on(.MLX_SERVE_DSV41_ENGRAM_MMAP);
 }
 
 const testing = std.testing;
@@ -1653,6 +1591,39 @@ test "dsv41 engram: a prompt grid read whole past the cache (a streamed bank's t
     }
 }
 
+test "dsv41 engram: a resident table read past the cache reads a prompt grid whole, and hands each span the span read's rows" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var plain = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer plain.close();
+    var past = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer past.close();
+    past.openCodes();
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &past));
+    past.pastCache(true);
+    try testing.expect(Prefetch.readsWhole(grid_rows, &past) and !Prefetch.readsWhole(grid_rows - 1, &past));
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &plain));
+    const ids = try testing.allocator.alloc(u32, grid_rows * 2);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast((i * 5 + 1) % 4);
+    var pfs: [2]*Prefetch = undefined;
+    for (&pfs, [_]*const Table{ &plain, &past }) |*pf, t| pf.* = try Prefetch.start(testing.allocator, &.{t}, &.{.{ .at = 0, .len = grid_rows, .ids = ids }}, 2, 256);
+    defer for (pfs) |pf| pf.finish();
+    for (0..grid_rows / 256) |k| {
+        const a = try pfs[0].take(0, 0, k);
+        defer a.deinit(testing.allocator);
+        const b = try pfs[1].take(0, 0, k);
+        defer b.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, a.w, b.w);
+        try testing.expectEqualSlices(u8, a.s, b.s);
+    }
+}
+
 test "dsv41 engram: a pack with no token map (oMLX's) gets V4.1's own tokenizer's" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -1688,4 +1659,110 @@ test "dsv41 engram: an affine table bills the shard bytes it occupies, a repack 
     var r = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
     defer r.close();
     try testing.expectEqual(@as(u64, 0), r.shardBytes());
+}
+
+test "dsv41 engram: 11-bit LSD radix sort matches std.mem.sort across edge cases and high bits" {
+    const gpa = testing.allocator;
+    var empty: [0]u32 = .{};
+    radixSortAsc(u32, 0, gpa, &empty);
+
+    var one = [_]u32{42};
+    radixSortAsc(u32, 0, gpa, &one);
+    try testing.expectEqual(@as(u32, 42), one[0]);
+
+    var prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15);
+    const rng = prng.random();
+    const got = try gpa.alloc(u32, 4096);
+    defer gpa.free(got);
+    const want = try gpa.alloc(u32, 4096);
+    defer gpa.free(want);
+    for ([_]u32{ 0x7ff, 4095, 0x3f_ffff, 0xffff_ffff }) |mask| {
+        for (got, 0..) |*v, i| v.* = if (i % 7 == 0) mask else if (i % 5 == 0) 17 else rng.int(u32) & mask;
+        @memcpy(want, got);
+        radixSortAsc(u32, 0, gpa, got);
+        std.mem.sort(u32, want, {}, std.sort.asc(u32));
+        try testing.expectEqualSlices(u32, want, got);
+    }
+
+    // Cover both sides of the radix cutover (`RADIX_MIN_LEN - 1` fallback and `RADIX_MIN_LEN` radix).
+    for ([_]usize{ RADIX_MIN_LEN - 1, RADIX_MIN_LEN, 1024 }) |n| {
+        const got64 = try gpa.alloc(u64, n);
+        defer gpa.free(got64);
+        const want64 = try gpa.alloc(u64, n);
+        defer gpa.free(want64);
+        for (got64, 0..) |*v, i| v.* = (@as(u64, rng.int(u32) & 0x8000_00ff) << 32) | i;
+        @memcpy(want64, got64);
+        radixSortAsc(u64, 32, gpa, got64);
+        std.mem.sort(u64, want64, {}, std.sort.asc(u64));
+        try testing.expectEqualSlices(u64, want64, got64);
+    }
+}
+
+test "dsv41 engram: FITQ 1.0 int8row table opens, reads past cache, and dequantizes (u8 - 128) * f16_scale" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+
+    const rows: usize = 4;
+    const hd: usize = 64;
+    var u8_bytes: [rows * hd]u8 = undefined;
+    for (&u8_bytes, 0..) |*b, i| b.* = @intCast((i * 37 + 13) & 0xFF);
+    const scales = [rows]f16{ 0.125, 0.25, 0.5, 0.0625 };
+    const sc_bytes = std.mem.sliceAsBytes(&scales);
+
+    const hdr_json =
+        "{\"format\":\"FITQ\",\"version\":1,\"meta\":{},\"tensors\":{\"layers.1.engram.embed.weight\":{" ++
+        "\"kind\":\"int8row\",\"layer\":1,\"role\":\"table\",\"shape\":[4,64]," ++
+        "\"parts\":{\"u8\":[0,256],\"scale\":[256,8]}}}}";
+
+    // Build valid FITQ 1.0 file: "FITQ" + u32(1) + u64(H) + space-padded JSON (16+H % 64 == 0) + payload
+    const data_start: usize = (16 + hdr_json.len + 63) & ~@as(usize, 63);
+    const H: usize = data_start - 16;
+    const total_len: usize = data_start + u8_bytes.len + sc_bytes.len;
+    const file_buf = try testing.allocator.alloc(u8, total_len);
+    defer testing.allocator.free(file_buf);
+    @memset(file_buf, 0);
+    @memcpy(file_buf[0..4], "FITQ");
+    std.mem.writeInt(u32, file_buf[4..8], 1, .little);
+    std.mem.writeInt(u64, file_buf[8..16], H, .little);
+    @memcpy(file_buf[16 .. 16 + hdr_json.len], hdr_json);
+    @memset(file_buf[16 + hdr_json.len .. data_start], ' ');
+    @memcpy(file_buf[data_start .. data_start + u8_bytes.len], &u8_bytes);
+    @memcpy(file_buf[data_start + u8_bytes.len ..][0..sc_bytes.len], sc_bytes);
+    try td.dir.writeFile(io, .{ .sub_path = "model.fitq", .data = file_buf });
+
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+    var t = try Table.open(testing.allocator, dir, 0, 1, rows, hd);
+    defer t.close();
+    try testing.expectEqual(QuantMode.fitq, t.mode);
+    try testing.expect(!t.records());
+    try testing.expectEqual(@as(u64, 0), t.shardBytes());
+
+    const ids = [_]u32{ 3, 0, 2, 1 };
+    const raw = try t.read(testing.allocator, &ids);
+    defer raw.deinit(testing.allocator);
+
+    // Also verify F_NOCACHE separate code descriptor returns identical bytes
+    t.openCodes();
+    t.pastCache(true);
+    const raw2 = try t.read(testing.allocator, &ids);
+    defer raw2.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, raw.w, raw2.w);
+    try testing.expectEqualSlices(u8, raw.s, raw2.s);
+
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const dq = try t.dequant(raw, ids.len, s);
+    defer _ = mlx.mlx_array_free(dq);
+    try mlx.check(mlx.mlx_array_eval(dq));
+    const got = mlx.mlx_array_data_float32(dq).?[0 .. ids.len * hd];
+    for (ids, 0..) |rid, r| {
+        const sc_f: f32 = @floatCast(scales[rid]);
+        for (0..hd) |c| {
+            const q_f: f32 = @floatFromInt(u8_bytes[@as(usize, rid) * hd + c]);
+            const exp: f32 = (q_f - 128.0) * sc_f;
+            try testing.expectApproxEqAbs(exp, got[r * hd + c], 1e-6);
+        }
+    }
 }

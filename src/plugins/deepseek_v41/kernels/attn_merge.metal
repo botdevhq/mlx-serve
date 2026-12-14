@@ -9,4 +9,4 @@ for (int j = 0; j < S; ++j) {
   total += pl[base + j] * w;
   o += pacc[(base + j) * D + d] * w;
 }
-out[(size_t(i) * H + h) * D + d] = dsv41_unrope<OT, RD, D>(OT(o / total), d, meta[0] + i, periods);
+out[(size_t(i) * H + h) * D + d] = dsv41_unrope<OT, RD, D>(OT(o / total), d, PER_ROW ? meta[i] : (meta[0] + i), periods);

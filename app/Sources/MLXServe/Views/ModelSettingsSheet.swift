@@ -44,15 +44,25 @@ enum ModelSettingsApply {
         case "": return "Automatic"
         case "mlx": return "MLX (GPU)"
         case "ane": return "Neural Engine"
-        case "ds4": return "ds4"
         case "llama": return "llama.cpp"
         default: return engine
         }
     }
 
-    /// The int8 prefill route exists only on Prism Hadamard packs (Bonsai 2).
+    /// The int8 prefill route: Prism Hadamard packs (Bonsai 2) and dense Qwen3.5/3.8 trunks, whose projections the
+    /// engine tiles for its row lanes on M5 when a DFlash drafter binds.
     static func hasInt8PrefillRoute(modelType: String?) -> Bool {
-        modelType == "prism_hadamard_qwen35"
+        modelType == "prism_hadamard_qwen35" || int8PrefillByDefault(modelType: modelType)
+    }
+
+    /// Mirrors the qwen3_5 plugin: on by default for the tiled dense trunk, opt-in on Prism packs.
+    static func int8PrefillByDefault(modelType: String?) -> Bool {
+        ["qwen3_5", "qwen3_5_text", "minicpmv4_7"].contains(modelType ?? "")
+    }
+
+    /// LoopCD contrasts the passes of a looped model (Inkling 2 Mini).
+    static func hasLoopCdRoute(modelType: String?) -> Bool {
+        modelType == "inkling2_loop"
     }
 }
 
@@ -70,6 +80,8 @@ struct ModelSettingsSheet: View {
     @State private var addingCustom = false
     @State private var customKey = ""
     @State private var customValue = ""
+    /// The `config_overrides` box, as typed; `override.configOverrides` only takes it while it is valid.
+    @State private var configText = ""
     @State private var busy = false
     /// The save reloads the model; the sheet stays up and shows the load until it is ready.
     @State private var reloading = false
@@ -104,25 +116,40 @@ struct ModelSettingsSheet: View {
         return nil
     }
 
+    /// Why the typed `config_overrides` cannot be stored, if it cannot.
+    private var configError: String? { ConfigOverrides.rejection(configText) }
+
+    /// The rope recipe the server's plugin advertises for this model. The plugin decides which arch scales and
+    /// how far; the sheet only offers what it is told.
+    private var yarnRecipe: (json: String, window: Int)? {
+        guard let live, live.loaded, let json = live.yarnOverrides, live.yarnWindow > 0 else { return nil }
+        return (json, live.yarnWindow)
+    }
+
     /// A running server answers from `/v1/models`; otherwise the app's own disk probe.
     private var mtpAvailable: Bool? {
         if let a = live?.mtpAvailable { return a }
         return appState.localModels.first { $0.path == request.path }?.hasMtpHead
     }
 
-    /// ds4 and llama.cpp read only the context size from model-settings.json.
+    /// llama.cpp reads only the context size from model-settings.json.
     private var isGguf: Bool {
-        request.path.hasSuffix(".gguf") || appState.localModels.first { $0.path == request.path }?.quantFile != nil
+        request.path.hasSuffix(".gguf") || local?.quantFile != nil
     }
 
     private var engineChoices: [String] {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
 
-    private var hasInt8PrefillRoute: Bool {
-        ModelSettingsApply.hasInt8PrefillRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
+    private var local: LocalModel? { appState.localModels.first { $0.path == request.path } }
+    private var modelType: String? { local?.modelType }
+    private var hasQwen4Prefill: Bool {
+        !isGguf && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
     }
+    private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
+    private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
+    private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
@@ -148,11 +175,13 @@ struct ModelSettingsSheet: View {
 
     private var formHeight: CGFloat {
         var n = isGguf ? 2 : 3
-        if hasInt8PrefillRoute { n += 1 }
+        if hasInt8PrefillRoute || hasQwen4Prefill { n += 1 }
+        if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
         if live?.loaded == true { n += 1 }
+        if !isGguf { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
         return min(650, CGFloat(44 * n + 50 + 10 * 72))
     }
@@ -185,6 +214,31 @@ struct ModelSettingsSheet: View {
             }
             Button { override.templateKwargs[key] = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).foregroundStyle(.secondary).font(.app(.body))
+        }
+    }
+
+    @ViewBuilder
+    private var qwen4PrefillPicker: some View {
+        let memory = SystemMemoryInfo.current()
+        let cap = appState.serverOptions.maxResidentMemGB
+        let resident = live?.bytesResident ?? 0
+        let extra = live?.qwen4Prefill?.extraBytes ?? 0
+        let bytes = resident > extra ? resident - extra : UInt64(max(0, local?.sizeBytes ?? 0))
+        Picker("Prefill acceleration", selection: $override.qwen4Choice) {
+            Text("Server default (normally Exact)").tag(Qwen4Prefill?.none)
+            ForEach(Qwen4Prefill.allCases, id: \.self) { mode in
+                let fits = mode.fits(modelBytes: bytes, memory: memory, capGB: cap)
+                let size = String(format: "%.2f GiB", Double(mode.extraBytes) / 1_073_741_824)
+                let label = mode == .off ? mode.label : "\(mode.label)  +\(size)"
+                Text(fits ? label : label + " · " + L10n.text("Insufficient memory"))
+                    .tag(Optional(mode)).disabled(!fits)
+            }
+        }
+        .help("INT8 accelerates prompt chunks of 256+ tokens. Routed experts need 2,048+. The server checks available memory again at load.")
+        Text("Both INT8 modes are lossy and may change answers. Decode keeps the original weights.")
+            .font(.app(.caption)).foregroundStyle(.secondary)
+        if let mode = live?.qwen4Prefill {
+            Text(mode.status(requested: initialOverride.qwen4Choice)).font(.app(.caption))
         }
     }
 
@@ -263,15 +317,26 @@ struct ModelSettingsSheet: View {
                 }
                 .help("Sampled requests draft only the first MTP token from the sampler and take the head's argmax after it. Pays with Typical acceptance.")
                 }
+                if hasQwen4Prefill { qwen4PrefillPicker }
                 if hasInt8PrefillRoute {
                 Picker("Int8 prefill (lossy)", selection: Binding(
                     get: { override.int8Prefill.map { $0 ? 1 : 0 } ?? -1 },
                     set: { override.int8Prefill = $0 < 0 ? nil : $0 == 1 })) {
-                    Text("Default").font(.app(.body)).tag(-1)
+                    Text(int8PrefillByDefault ? "Default (On)" : "Default (Off)").font(.app(.body)).tag(-1)
                     Text("On").font(.app(.body)).tag(1)
                     Text("Off").font(.app(.body)).tag(0)
                 }
-                .help("Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU.")
+                .help("Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU (Qwen3.5/3.8: with a DFlash drafter).")
+                }
+                if hasLoopCdRoute {
+                Picker("LoopCD", selection: Binding(
+                    get: { override.loopCdSelection },
+                    set: { override.loopCdSelection = $0 })) {
+                    Text("Off (Default)").tag("").font(.app(.body))
+                    ForEach(LoopCdChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
+                    if override.loopCdSelection == "custom" { Text("Custom (kept)").tag("custom").font(.app(.body)) }
+                }
+                .help("Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower.")
                 }
                 if !engineChoices.isEmpty {
                 Picker("Engine", selection: Binding(
@@ -282,6 +347,37 @@ struct ModelSettingsSheet: View {
                     }
                 }
                 .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes).")
+                }
+                if !isGguf {
+                    Section {
+                        TextField("", text: $configText,
+                                  prompt: Text(verbatim: "{}").font(.app(.body).monospaced()), axis: .vertical)
+                            .font(.app(.body).monospaced())
+                            .lineLimit(1...6)
+                            .onChange(of: configText) { _, v in
+                                switch ConfigOverrides.edit(v) {
+                                case .clear: override.configOverrides = nil
+                                case .set(let text): override.configOverrides = text
+                                case .keep: break // half-typed: keep what is stored, and block the save
+                                }
+                            }
+                    } header: {
+                        HStack {
+                            Text("Config overrides").font(.app(.body))
+                            Spacer()
+                            if let yarn = yarnRecipe {
+                                Button {
+                                    configText = yarn.json
+                                    override.ctxSize = yarn.window
+                                } label: {
+                                    Text("YaRN to \(ContextSizeDisplay.formatTokens(yarn.window))").font(.app(.body))
+                                }
+                                .help("Fills the box with the rope document this model's plugin advertises, and sets the context size to what it resolves to.")
+                            }
+                        }
+                    } footer: {
+                        Text(L10n.text("A JSON object the server deep-merges into this model's config.json at load — the per-model form of --config-overrides. A rope the model was not trained with reads as one-token answers: state it here as rope_parameters (rope_type yarn, its factor and original_max_position_embeddings) and raise max_position_embeddings with it. A launch --config-overrides wins a key both name.")).font(.app(.body))
+                    }
                 }
                 Section("Generation defaults") {
                     if override.extra["generation_defaults"] != nil {
@@ -333,8 +429,11 @@ struct ModelSettingsSheet: View {
                 }
                 if let live, live.loaded {
                     LabeledContent("Live") {
-                        Text(isGguf ? "\(ContextSizeDisplay.formatTokens(live.contextLength)) context"
-                             : "\(ContextSizeDisplay.formatTokens(live.contextLength)) context, KV \(live.kvQuant.isEmpty ? "default" : live.kvQuant)")
+                        Text(isGguf
+                             ? L10n.format("%@ context", ContextSizeDisplay.formatTokens(live.contextLength))
+                             : L10n.format("%@ context, KV %@",
+                                           ContextSizeDisplay.formatTokens(live.contextLength),
+                                           live.kvQuant.isEmpty ? L10n.text("default") : live.kvQuant))
                             .foregroundStyle(.secondary).font(.app(.body))
                     }
                 }
@@ -354,6 +453,9 @@ struct ModelSettingsSheet: View {
             if let aliasError {
                 Text(verbatim: aliasError).font(.app(.caption)).foregroundStyle(.red).padding(.horizontal, 16)
             }
+            if let configError {
+                Text(verbatim: configError).font(.app(.caption)).foregroundStyle(.red).padding(.horizontal, 16)
+            }
             if let error {
                 Text(error).font(.app(.caption)).foregroundStyle(.red).padding(.horizontal, 16)
             }
@@ -369,7 +471,7 @@ struct ModelSettingsSheet: View {
                 Button { Task { await save() } } label: { Text(L10n.text(plan == .restart ? "Save & Restart" : "Save"))
                     .font(.app(.body)) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(busy || aliasError != nil)
+                    .disabled(busy || aliasError != nil || configError != nil)
             }
             .padding(16)
         }
@@ -378,6 +480,7 @@ struct ModelSettingsSheet: View {
             settingsFile = ModelSettingsFile.load()
             override = settingsFile.override(for: request.path) ?? ModelOverride()
             initialOverride = override
+            configText = override.configOverrides ?? ""
             inheritedGeneration = (try? GenerationDefaultsFile.load()) ?? .init()
             packDrafter = DrafterGems.packDrafterFolder(modelDir: request.path)
             let gems = SpeculationSocketRow.gems(repoId: repoId, packDrafter: packDrafter, mtpAvailable: rows.mtp,

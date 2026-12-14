@@ -91,22 +91,3 @@ inline float dec_fp4_down_shared(const device uint32_t* sw, const device uint8_t
   }
   return acc;
 }
-
-// `--dec-bw` (BW = 1): ported from ddalcu/mlx-serve PR #1138 (STRML, "laid out for bandwidth, same sums"), reviewed
-// line by line. The eight e2m1 codes of word `a` (code i in bits 4i..4i+3) as floats, each 2^-14 of its value: the
-// same fp16 bit placement as `dec_fp4_pair`, four half2 ops a word instead of four byte extractions; code i and i + 4
-// land in one half2. Codes come out in element order, so every dot below adds in the order `dec_fp4_dot` does.
-inline void dec_hyb_fp4_word(uint a, thread float* w) {
-  const half2 h0 = as_type<half2>(((a << 9) & 0x0E000E00u) | ((a << 12) & 0x80008000u));
-  const half2 h1 = as_type<half2>(((a << 5) & 0x0E000E00u) | ((a << 8) & 0x80008000u));
-  const half2 h2 = as_type<half2>(((a << 1) & 0x0E000E00u) | ((a << 4) & 0x80008000u));
-  const half2 h3 = as_type<half2>(((a >> 3) & 0x0E000E00u) | (a & 0x80008000u));
-  w[0] = h0.x;
-  w[1] = h1.x;
-  w[2] = h2.x;
-  w[3] = h3.x;
-  w[4] = h0.y;
-  w[5] = h1.y;
-  w[6] = h2.y;
-  w[7] = h3.y;
-}

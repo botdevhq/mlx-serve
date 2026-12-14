@@ -12,9 +12,9 @@ const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const testing = std.testing;
 
-const slotExclusiveDecode = @import("batching/verdict.zig").slotExclusiveDecode;
+const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
-const Scheduler = @import("scheduler.zig").Scheduler;
+const Scheduler = @import("../../host/gpu_thread/scheduler.zig").Scheduler;
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
 const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor;
@@ -26,8 +26,7 @@ const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const prefillAdmitted = @import("step.zig").prefillAdmitted;
 const AdmitOutcome = @import("step.zig").AdmitOutcome;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
-const scheduler_mod = @import("scheduler.zig");
-const mlx_stream = @import("modules/stream.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 
 /// Allocate the slot's KVCache state (already done in Slot.init), construct
 /// the per-slot Generator via `Generator.initWithOptions(.{ .ctx = slot.ctx,
@@ -90,25 +89,16 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (gen.spec_disabled_runtime) continue;
         const mode = slotSpecMode(s, gen);
         // An exact-solo model batches no decode (`dspark_group.exactSolo`): its DSpark slots keep drafting beside company.
-        // A multi-slot mlx-stream model batches immediately via `batchVerdict` while preserving solo spec resume.
-        if (mode == .dspark) if (s.model.transformer) |t| {
-            if (dspark_group.exactSolo(t)) {
-                s.company_ticks = 0;
-                continue;
-            }
-            if (t.mlx_stream_ext) |m| if (mlx_stream.batchesDecode(m)) {
-                s.company_ticks = 0;
-                continue;
-            };
+        if (mode == .dspark) if (s.model.transformer) |t| if (dspark_group.exactSolo(t)) {
+            s.company_ticks = 0;
+            continue;
         };
         var company = modelCompany(active, s, groupRoundSlot);
         // More slots than a served drafter's group carries to each one's benefit decode plain in the batched group.
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        // A round-based stochastic request cannot share a width-changing exact round.
-        const partner = company.dspark and (!@import("../../env.zig").one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY) or dspark_group.slotGroupable(s));
-        if (!yieldsToCompany(mode, mlx.cudaAvailable(), s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), partner)) {
+        if (!yieldsToCompany(mode, mlx.cudaAvailable(), s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark)) {
             s.company_ticks = 0;
             continue;
         }
@@ -125,27 +115,14 @@ pub fn companyPrefillChunk(chunk: u32, decoding: usize) u32 {
     return if (chunk == 0) COMPANY_PREFILL_CHUNK else @min(chunk, COMPANY_PREFILL_CHUNK);
 }
 
-/// Largest accepted decode share: at 0.9 the decoders own nine times each chunk's time.
-pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
+const flags = @import("../../host/engines/mlx.zig");
+pub const PREFILL_DECODE_SHARE_MAX = flags.PREFILL_DECODE_SHARE_MAX;
+pub const DEFAULT_DECODE_SHARE = flags.DEFAULT_DECODE_SHARE;
+pub const parseDecodeShare = flags.parseDecodeShare;
+pub const resolveDecodeShare = flags.resolveDecodeShare;
+
 /// Prefill width while a decode share is live and someone decodes.
 pub const DECODE_SHARE_PREFILL_CHUNK: u32 = 1024;
-
-/// `--prefill-decode-share` / MLX_SERVE_PREFILL_DECODE_SHARE text to a share in [0, 0.9].
-/// Above 0.9 clamps; anything that is not a number >= 0 is an error.
-pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
-    const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
-    if (std.math.isNan(v) or v < 0) return error.InvalidDecodeShare;
-    return @min(v, PREFILL_DECODE_SHARE_MAX);
-}
-
-/// The decode share a server runs with when nothing names one: the boundary admission and the
-/// smallest-tail-first batch only engage under a share, and without it a quick question waited
-/// 90-120 s behind a 90k prefill (26.10.3 validation). `--prefill-decode-share 0` restores the old schedule.
-pub const DEFAULT_DECODE_SHARE: f32 = 0.25;
-
-pub fn resolveDecodeShare(flag: ?[]const u8) error{InvalidDecodeShare}!f32 {
-    return parseDecodeShare(flag orelse return DEFAULT_DECODE_SHARE);
-}
 
 /// An echo prefill ranks every row against the whole vocab: the top-k sort peaks at five
 /// [chunk, vocab] 4-byte arrays (1.25 GiB at 256 rows of Gemma's 262k vocab), beside the
@@ -313,7 +290,7 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
     const x: BoundaryCtx = .{
         .share = prefillDecodeShare(),
         .nested = sch.boundary_depth > 0,
-        .outer_exclusive = slotExclusiveDecode(outer),
+        .outer_exclusive = slotSingleFlight(sch.no_batched_decode, outer),
         .decoding = decoding,
         .max_concurrent = sch.max_concurrent,
         .max_tail = BOUNDARY_MAX_TAIL,
@@ -324,7 +301,7 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
     for (sch.pending.items[0..n], 0..) |s, i| {
         if (s.cancelled.load(.acquire)) continue;
         const c: BoundaryCand = .{
-            .exclusive = slotExclusiveDecode(s),
+            .exclusive = slotSingleFlight(sch.no_batched_decode, s),
             .has_media = s.vision_embeddings != null or s.media.len > 0,
             .prompt_logprobs = s.prompt_logprobs,
             .generator_path = s.model.transformer != null,

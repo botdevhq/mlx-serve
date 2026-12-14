@@ -5,11 +5,6 @@
 constexpr int D = 512;
 constexpr int BK = 128;
 constexpr int RING = 1 << 24;
-#ifdef DSV41_ATTN_CUR
-// `--fusion attncur`: the keys of this step's own rows (positions p0 .. p0 + R - 1) come from `cur` (wq_b's KV rows, the
-// values the window write copies into the ring), so the ring read is the one before this step's write.
-constexpr int CUR = 1 << 25;
-#endif
 
 const int p0 = meta[0], nc = meta[1], window = meta[2], cap = meta[3];
 const int qi = int(threadgroup_position_in_grid.y);
@@ -46,20 +41,15 @@ const bool row_writer = (lane & 9u) == 0u;
 threadgroup int sel[BK];
 threadgroup float red_max[4][16];
 threadgroup float red_sum[4][16];
-threadgroup half p_hi[BK / 16][32 * 8];
-threadgroup half p_lo[BK / 16][32 * 8];
+threadgroup half p_hi[P_TILES][32 * 8];
+threadgroup half p_lo[P_TILES][32 * 8];
 
 // A key is a ring slot (tagged) or a compressed row; -1 is a pick that is unset or past the cache.
 for (int j = int(tid); j < BK; j += 128) {
   int s = -1;
   if (j < tile_keys) {
     const int t = t_lo + j;
-    if (t < nw) {
-      s = RING | ((lo + t) % cap);
-#ifdef DSV41_ATTN_CUR
-      if (lo + t >= p0) s = CUR | (lo + t - p0);
-#endif
-    }
+    if (t < nw) s = RING | ((lo + t) % cap);
     else {
       const int c = topk[qi * K + t - nw];
       if (c >= 0 && c < nc) s = c;
@@ -70,9 +60,6 @@ for (int j = int(tid); j < BK; j += 128) {
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
 auto krow = [&](int s) -> const device T* {
-#ifdef DSV41_ATTN_CUR
-  if (s >= CUR) return cur + size_t(s - CUR) * D;
-#endif
   return s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;
 };
 
@@ -164,8 +151,10 @@ for (short tn = 0; tn < 2; ++tn) {
     }
   }
   const int ks = sg * 2 + tn;
-  *(threadgroup metal::vec<half, 8>*)(&p_hi[ks][lane * 8]) = h;
-  *(threadgroup metal::vec<half, 8>*)(&p_lo[ks][lane * 8]) = l;
+  if (ks < P_TILES) {
+    *(threadgroup metal::vec<half, 8>*)(&p_hi[ks][lane * 8]) = h;
+    *(threadgroup metal::vec<half, 8>*)(&p_lo[ks][lane * 8]) = l;
+  }
 }
 for (short i = 0; i < 2; ++i) {
   rs[i] += metal::simd_shuffle_xor(rs[i], ushort(1));

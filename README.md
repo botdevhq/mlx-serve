@@ -1,15 +1,3 @@
-## bot.dev Unified Fork (`v26.11.4-botdev.5`)
-
-This is [bot.dev Labs](https://bot.dev)' unified fork of [ddalcu/mlx-serve](https://github.com/ddalcu/mlx-serve) (`e80d4baa`), sponsored by [bot.dev](https://bot.dev) and [Chatlio](https://chatlio.com). One single-box Apple Silicon binary runs all three verified M5 Ultra setups with bit-exact greedy output (`0` diffs vs plain serial decode):
-
-- **DeepSeek-V4.1-Flash Lossless (512 GB M5 Ultra):** `136–167 tok/s` solo code/edit (`61` plain), **bit-exact batched speculative decode `109.9 / 148.9 / 157.7 tok/s` @ 2/3/4 concurrent** (`0` diffs), **JSON-schema + `<think>` spec up to `136.6 tok/s` (`2.28×` serial, `97.1` agg, `0` diffs)**, `5,575 tok/s` cold prefill @ 32K (`5,510` @ 131K).
-- **DeepSeek-V4.1-Flash `twig` Hybrid (256 GB M5 Ultra):** `149–187 tok/s` solo code/edit (`70` plain), **bit-exact batched speculative decode `127.1 / 160.0–168.4 / 166.3–170.0 tok/s` @ 2/3/4 concurrent** (`0` diffs), **JSON-schema + `<think>` spec up to `143.6 tok/s` (`2.06×` serial, `107.1` agg, `129.9` strict router, `0` diffs)**, `3,923 tok/s` cold prefill @ 32K (`3,965` @ 128K), `0.50s` cached TTFT, `98.2%` top-1 / `0.007` KL. Weights: [huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash](https://huggingface.co/botdevhq/twig-DeepSeek-V4.1-Flash).
-- **Full 744B GLM-5.3 4-bit (512 GB M5 Ultra):** `48–58 tok/s` solo (`256K` ctx), **bit-exact batched speculative decode `52.7 / 58.3 / 61.8–62.2 tok/s` @ 2/3/4 concurrent** (`2.3×` plain, `0` diffs, `0.13s` 4-chat cached TTFT), **JSON-schema spec up to `55.2 tok/s` (`1.81×` serial, `0` diffs)**, **`1,030 tok/s` cold prefill @ 8K** (`961` @ 32K via `ml-explore/mlx#4802` INT8 NAX QMM).
-
-See **[BOTDEV.md](BOTDEV.md)** for full build steps (including `scripts/build-mlx-patches.txt`), exact launch commands (`./scripts/serve-twig.sh`, 512 GB lossless, and Full GLM-5.3), and **[UPSTREAM-CREDITS.md](UPSTREAM-CREDITS.md)** for full attributions. Upstream `ddalcu/mlx-serve` documentation follows below.
-
----
-
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
 
 # MLX-Serve
@@ -22,6 +10,11 @@ Run open models on your Mac: chat, coding agents, images, video, music, speech a
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 **[Download for Mac](https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg)** · [Homebrew](#install) · [iPhone](https://apps.apple.com/us/app/mlx-chat-local-ai/id6787603518) · [Linux](#linux-and-windows) · [mlxserve.com](https://mlxserve.com/) · [简体中文](README.zh-CN.md)
+
+<p align="center">
+  <a href="https://ko-fi.com/ddalcu"><img src="https://storage.ko-fi.com/cdn/kofi6.png?v=6" height="44" alt="Donate to MLX-Serve on Ko-fi"></a><br>
+  <strong>Help us test on more Macs.</strong> <a href="https://ko-fi.com/ddalcu">Please donate on Ko-fi</a> to help us buy hardware, test community pull requests and catch bugs before they reach you.
+</p>
 
 ![Chatting with a local model, making a picture and coding with Claude Code, all on one Mac](website/assets/demo.gif)
 
@@ -59,7 +52,7 @@ Every release has Linux downloads for NVIDIA GPUs: x64 for RTX 20 to 50 cards, a
 ## What it does
 
 - **Coding agents on a local model.** `mlx-serve launch claude` starts Claude Code against your Mac, set up with the model's real context window. Codex, OpenCode, pi, Grok and others work the same way. [Integrations](docs/integrations.md)
-- **Pictures, video, music, speech and 3D.** FLUX.2, Qwen-Image, MiniMax-H3-Image, Krea, MOSS-Image, LTX-Video, MiniMax-H3, ACE-Step, YuE2, Qwen3-TTS with voice cloning, and Hunyuan3D, in the app or over HTTP. [The app](docs/app.md)
+- **Pictures, video, music, speech and 3D.** FLUX.2, Qwen-Image, MiniMax-H3-Image, Krea, MOSS-Image, Ming-Image, LTX-Video, MiniMax-H3, ACE-Step, [ACE Music](https://acemusic.ai)'s ACE-Music-V1-Flash, YuE2, Qwen3-TTS with voice cloning, and Hunyuan3D, in the app or over HTTP. [The app](docs/app.md)
 - **Transcripts and meeting notes.** Speech to text in 30 languages, with word timings and who said what. The menu bar records a call and writes the notes. [API](docs/api.md#other-endpoints)
 - **Models bigger than your Mac.** GLM-5.3-Flash and DeepSeek-V4.1-Flash run on a 128 GB Mac by reading their experts from the SSD. Two Macs on a Thunderbolt 5 cable can run one model together, and Macs on your network can use each other's models. [CLI](docs/cli.md) · [FAQ](docs/faq.md#can-my-macs-share-models-over-the-network)
 - **An assistant that lives on your Mac.** Chat with your documents, talk to it hands-free, give agents a sandboxed shell and MCP tools, or schedule tasks in plain English. [The app](docs/app.md)
@@ -84,15 +77,16 @@ Thousands more run too: any MLX model with a supported architecture, and any GGU
 
 ## Speed
 
-Decode speed in v26.11.4 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
+Decode speed in v26.12.2 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
 
 | Model | Tokens per second |
 |---|---:|
-| Qwen3.6 35B-A3B, 4-bit | 436 |
-| Qwen3.8 27B, 4-bit | 250 |
-| Gemma 4 E4B, 4-bit | 197 |
-| Gemma 4 26B-A4B, 4-bit | 186 |
-| Qwen3.8-Flash-Next, 4.7 bits | 164 |
+| Qwen3.6 35B-A3B, 4-bit | 457 |
+| Qwen3.8 27B, 4-bit | 252 |
+| Qwen4 35B-A3B, 8-bit | 236 |
+| Gemma 4 E4B, 4-bit | 199 |
+| Gemma 4 26B-A4B, 4-bit | 188 |
+| Qwen3.8-Flash-Next, 4.7 bits | 155 |
 
 On an M4 Max, the same models decode 10% to 47% faster than they did in v26.8. Every release is measured the same way in [benchmarks.md](benchmarks.md); speculative decoding and tuning are in [docs/performance.md](docs/performance.md).
 
@@ -103,7 +97,7 @@ On an M4 Max, the same models decode 10% to 47% faster than they did in v26.8. E
 - [CLI and server flags](docs/cli.md)
 - [The Mac app](docs/app.md), with the media tour
 - [Supported models](docs/models.md)
-- Write a plugin without rebuilding the server: [model](docs/plugin-model.md), [media](docs/plugin-media.md), [quant](docs/plugin-quant.md)
+- Write a plugin without rebuilding the server: [model](docs/plugin-model.md), [media](docs/plugin-media.md), [quant](docs/plugin-quant.md), [engine](docs/plugin-engine.md)
 - [Performance and tuning](docs/performance.md)
 - [Building from source](docs/building.md) and [NVIDIA GPUs](docs/CUDA.md)
 - [FAQ](docs/faq.md) and the [changelog](CHANGELOG.md)
@@ -125,13 +119,13 @@ Questions, ideas and things you made: the [community chat on X](https://x.com/i/
 
 ## Thank you
 
-Thank you to the sponsors who back mlx-serve: @jcprichard, @skudinov, @davidfekke, @lojza3d, @cpko, @d-b, @alinselea, @sbusso, @Yue-Hao, @HLGRL, @iTAGXX, @abeansits, @VincentRK, @davecrist, @djnmrjnvc, @travishaby, Ivan Fioravanti, Patrik Svancara, Jaroslav, Marius, Johnny Dang, @R0xr1te and two supporters who gave anonymously. If it's useful to you, you can support it on [GitHub Sponsors](https://github.com/sponsors/ddalcu) or [Buy Me a Coffee](https://buymeacoffee.com/ddalcu). Nothing is paywalled: it's MIT now and stays MIT.
+Thank you to the sponsors who back mlx-serve: @jcprichard, @skudinov, @davidfekke, @lojza3d, @cpko, @d-b, @alinselea, @sbusso, @Yue-Hao, @HLGRL, @iTAGXX, @abeansits, @VincentRK, @davecrist, @djnmrjnvc, @travishaby, Ivan Fioravanti, Patrik Svancara, Jaroslav, Marius, Johnny Dang, @R0xr1te, @fishright, @Beamsters1, @xm4st3r_, @adamjpush, @Siddhartha__me, @besteverfrank, @4noha_, @CicekAyhan, @JJJ40526907, @kcwolfy_, @Kevrsub and everyone who gave anonymously. You can support MLX-Serve on [GitHub Sponsors](https://github.com/sponsors/ddalcu), [Ko-fi](https://ko-fi.com/ddalcu) or [Buy Me a Coffee](https://buymeacoffee.com/ddalcu). Nothing is paywalled: it's MIT now and stays MIT.
 
 Thank you also to everyone who sends code, reports and ideas. The [contributors page](https://github.com/ddalcu/mlx-serve/graphs/contributors) shows the code side, and the [changelog](CHANGELOG.md) thanks people release by release.
 
 ## Acknowledgements
 
-mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [jinja.cpp](https://github.com/wangzhaode/jinja.cpp), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [libwebp](https://chromium.googlesource.com/webm/libwebp), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
+mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [libwebp](https://chromium.googlesource.com/webm/libwebp), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
 
 Licenses and required notices are in [NOTICE](NOTICE). If we missed you, please open a PR.
 

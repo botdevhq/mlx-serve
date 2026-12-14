@@ -5,7 +5,6 @@ const uint h = lane >> 4, j = lane & 15;
 threadgroup ushort4 xs[R * 320]; // bf16 bits: half the bytes, so two threadgroups fit a core at R = 6
 threadgroup float ps[R * SGS];
 threadgroup float t_s[16];
-static_assert(sizeof(xs) + sizeof(ps) + sizeof(t_s) <= 32768, "projection exceeds 32 KiB of threadgroup memory");
 
 // The last threadgroup takes the hc split, the ones before it the window rows; then each walks its units.
 const int kv_l = int(G) - 2 - int(tg);
@@ -114,17 +113,10 @@ if constexpr (UI > 0) {
   for (int i = int(tg); i < UI; i += G) {
     // The indexer's q: rope the last RD of each head, then the fp4 / 32 / ue8m0 round trip over the unit's 32 rows.
     const int n_base = i * 32 + int(sg) * 2 * PI;
+    dsv41_wqb_w<PI> wi;
+    dsv41_wqb_load<PI>(wi, (const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, lane);
     float acc[PI][R];
-    if constexpr (STREAM) {
-      for (int p = 0; p < PI; ++p) {
-        const int n = n_base + 2 * p;
-        dsv41_wqb_stream<R>((const device uint4*)w_i + n * 80, (const device uchar*)s_i + n * 40, xs, lane, acc[p]);
-      }
-    } else {
-      dsv41_wqb_w<PI> wi;
-      dsv41_wqb_load<PI>(wi, (const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, lane);
-      dsv41_wqb_dots<R, PI>(wi, xs, lane, acc);
-    }
+    dsv41_wqb_dots<R, PI>(wi, xs, lane, acc);
     float vals[PI];
     float amax = 0.0f;
     for (int p = 0; p < PI; ++p) {
@@ -163,21 +155,17 @@ const int i_q = int(tg) >= UI ? int(tg) : int(tg) + ((UI - int(tg) + int(G) - 1)
 if (i_q < UI + UQ) {
   dsv41_wqb_w<1> wq;
   const int n_first = (i_q - UI) * RQ + int(sg) * 2;
-  if constexpr (!STREAM) dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_first * 80, (const device uchar*)s_q + n_first * 40, lane);
+  dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_first * 80, (const device uchar*)s_q + n_first * 40, lane);
   for (int i = i_q; i < UI + UQ; i += G) {
     const int n_base = (i - UI) * RQ + int(sg) * 2;
     dsv41_wqb_w<1> nx;
     const bool more = i + int(G) < UI + UQ;
-    if (!STREAM && more) {
+    if (more) {
       const int n_next = n_base + int(G) * RQ;
       dsv41_wqb_load<1>(nx, (const device uint4*)w_q + n_next * 80, (const device uchar*)s_q + n_next * 40, lane);
     }
     float acc[1][R];
-    if constexpr (STREAM) {
-      dsv41_wqb_stream<R>((const device uint4*)w_q + n_base * 80, (const device uchar*)s_q + n_base * 40, xs, lane, acc[0]);
-    } else {
-      dsv41_wqb_dots<R, 1>(wq, xs, lane, acc);
-    }
+    dsv41_wqb_dots<R, 1>(wq, xs, lane, acc);
     float vr = 0.0f;
     for (int r = 0; r < R; ++r) {
       const float t = float(T(dsv41_wqb_sum16(acc[0][r])));
@@ -192,6 +180,6 @@ if (i_q < UI + UQ) {
       vr = float(T(h == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
     }
     if (int(j) < R) q[int(j) * NQ + n_base + int(h)] = T(vr);
-    if (!STREAM && more) wq = nx;
+    if (more) wq = nx;
   }
 }

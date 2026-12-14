@@ -8,6 +8,8 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const MAX_BATCH_ROWS = @import("../../bases/run.zig").MAX_BATCH_ROWS;
 const log = @import("../../util/log.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
 
@@ -22,6 +24,11 @@ pub fn gateDtype(act: mlx.mlx_dtype, state: mlx.mlx_dtype) mlx.mlx_dtype {
 
 pub const K1_SOURCE = kernelSource("kernels/gdn/decode_k1.metal");
 
+/// Single-token NAX fused decode kernel (SPLIT=1, NT=1024): prework, recurrence with
+/// vectorized state loads/stores, and the gated RMS-norm epilogue in one launch, reading
+/// either separate inputs or a joined `[B,1,W]` in-projection buffer in place.
+pub const K1_FOLD_SOURCE = kernelSource("kernels/gdn/decode_k1_fold.metal");
+
 pub const K2_SOURCE = kernelSource("kernels/gdn/decode_k2.metal");
 
 // K1 over TL tokens (verify widths): the same per-token prework and recurrence,
@@ -29,14 +36,14 @@ pub const K2_SOURCE = kernelSource("kernels/gdn/decode_k2.metal");
 // (state_seq[TL-1] is never written, as in the stock capture kernel).
 const K1S_HEAD = kernelSource("kernels/gdn/decode_k1s_head.metal");
 const K1S_TAIL = kernelSource("kernels/gdn/decode_k1s_tail.metal");
-pub const K1S_SOURCE = K1S_HEAD ++ "\n    if (lane == 0) y[(t * HV + hv) * DV + dv] = static_cast<T>(out);\n" ++ K1S_TAIL;
+pub const K1S_SOURCE = "device T* tape = nullptr;\n" ++ K1S_HEAD ++ "\n    if (lane == 0) y[((b * TL + t) * HV + hv) * DV + dv] = static_cast<T>(out);\n" ++ K1S_TAIL;
 
 // K1S at one threadgroup per head (NT=1024, SPLIT=1: the same 4 rows per
 // simdgroup, so each row's recurrence is unchanged) with the verify epilogues
 // folded in. A head's 128 y values stay in threadgroup
 // memory, rounded to T as the stored y was, and simdgroup t runs the norm-gate
 // kernel's exact reduction for token t. The conv-input rows rollback slices are copied out as well.
-pub const K1S_FOLD_SOURCE = "threadgroup float ys[TL][DV];\n" ++ K1S_HEAD ++ "\n    if (lane == 0) ys[t][dv] = float(static_cast<T>(out));\n" ++ K1S_TAIL ++ "\n" ++ kernelSource("kernels/gdn/decode_k1s_fold_epilogue.metal");
+pub const K1S_FOLD_SOURCE = "device T* tape = conv_in;\nthreadgroup float ys[TL][DV];\n" ++ K1S_HEAD ++ "\n    if (lane == 0) ys[t][dv] = float(static_cast<T>(out));\n" ++ K1S_TAIL ++ "\n" ++ kernelSource("kernels/gdn/decode_k1s_fold_epilogue.metal");
 
 // A draft tree runs in two launches, one simdgroup per job: K1P does each
 // row's conv/silu/q-k norm prework once per head (K1S's arithmetic), reading
@@ -97,9 +104,13 @@ pub const Inputs = struct {
     signs: mlx.mlx_array, // [Hv*Dv] f32, out_proj's
 };
 
-fn rowsAre(a: mlx.mlx_array, t_len: c_int, width: c_int) bool {
+fn rowsAreBatch(a: mlx.mlx_array, batch: c_int, t_len: c_int, width: c_int) bool {
     const sh = mlx.getShape(a);
-    return sh.len == 3 and sh[0] == 1 and sh[1] == t_len and sh[2] == width;
+    return sh.len == 3 and sh[0] == batch and sh[1] == t_len and sh[2] == width;
+}
+
+fn rowsAre(a: mlx.mlx_array, t_len: c_int, width: c_int) bool {
+    return rowsAreBatch(a, 1, t_len, width);
 }
 
 fn sizeIs(a: mlx.mlx_array, n: c_int) bool {
@@ -111,43 +122,65 @@ fn sizeIs(a: mlx.mlx_array, n: c_int) bool {
 /// [1,T,width]; weights and states must hold exactly the elements indexed.
 /// `gate`: z, norm_w and eps are read too.
 fn inputsFit(g: Geometry, t_len: c_int, in: Inputs, gate: bool) bool {
+    return inputsFitBatch(g, 1, t_len, in, gate);
+}
+
+fn inputsFitBatch(g: Geometry, batch: c_int, t_len: c_int, in: Inputs, gate: bool) bool {
+    if (batch < 1) return false;
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
-    const base = rowsAre(in.qkv, t_len, c) and rowsAre(in.a, t_len, g.hv) and rowsAre(in.b, t_len, g.hv) and
-        sizeIs(in.conv_state, 3 * c) and sizeIs(in.ssm_state, g.hv * g.dv * g.dk) and sizeIs(in.conv_w, 4 * c) and
-        sizeIs(in.A_log, g.hv) and sizeIs(in.dt_bias, g.hv) and sizeIs(in.q_scale, 1) and sizeIs(in.k_scale, 1);
+    const cs_sh = mlx.getShape(in.conv_state);
+    const st_sh = mlx.getShape(in.ssm_state);
+    const base = rowsAreBatch(in.qkv, batch, t_len, c) and rowsAreBatch(in.a, batch, t_len, g.hv) and rowsAreBatch(in.b, batch, t_len, g.hv) and
+        cs_sh.len == 3 and cs_sh[0] == batch and cs_sh[1] == 3 and cs_sh[2] == c and
+        st_sh.len == 4 and st_sh[0] == batch and st_sh[1] == g.hv and st_sh[2] == g.dv and st_sh[3] == g.dk and
+        sizeIs(in.conv_w, 4 * c) and sizeIs(in.A_log, g.hv) and sizeIs(in.dt_bias, g.hv) and sizeIs(in.q_scale, 1) and sizeIs(in.k_scale, 1);
     if (!gate) return base;
-    return base and rowsAre(in.z, t_len, g.hv * g.dv) and sizeIs(in.norm_w, g.dv) and sizeIs(in.eps, 1);
+    return base and rowsAreBatch(in.z, batch, t_len, g.hv * g.dv) and sizeIs(in.norm_w, g.dv) and sizeIs(in.eps, 1);
 }
 
 pub const Outputs = struct { rot: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_state: mlx.mlx_array };
 
 const CfgKey = struct { g: Geometry, dt: mlx.mlx_dtype, st: mlx.mlx_dtype };
 var cfg_key: ?CfgKey = null;
-var cfg1: mlx.mlx_fast_metal_kernel_config = .{ .ctx = null };
+/// Batch ceiling for `recur` (`seq_len == 1`): NAX Macs scale up to `MAX_BATCH_ROWS`;
+/// non-NAX Macs keep the measured 16-row ceiling.
+pub fn recurMaxBatch() c_int {
+    return if (naxAvailable()) MAX_BATCH_ROWS else 16;
+}
+
+var cfg1: [MAX_BATCH_ROWS + 1]mlx.mlx_fast_metal_kernel_config = @splat(.{ .ctx = null });
 const Cfg2Key = struct { vd: c_int, dv: c_int, dt: mlx.mlx_dtype, block: c_int };
 var cfg2_key: ?Cfg2Key = null;
 var cfg2: mlx.mlx_fast_metal_kernel_config = .{ .ctx = null };
 
-fn buildConfigs(g: Geometry, dt: mlx.mlx_dtype, st: mlx.mlx_dtype) !void {
+fn buildConfigs(g: Geometry, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, batch: c_int) !void {
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
     const c1 = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c1);
-    const y_shape = [_]c_int{ 1, 1, g.hv, g.dv };
-    const cs_shape = [_]c_int{ 1, 3, c };
-    const st_shape = [_]c_int{ 1, g.hv, g.dv, g.dk };
+    const y_shape = [_]c_int{ batch, 1, g.hv, g.dv };
+    const cs_shape = [_]c_int{ batch, 3, c };
+    const st_shape = [_]c_int{ batch, g.hv, g.dv, g.dk };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c1, &y_shape, 4, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c1, &cs_shape, 3, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c1, &st_shape, 4, st));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c1, g.hv * SPLIT * NT, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c1, g.hv * SPLIT * NT, batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c1, NT, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c1, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c1, "StT", st));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c1, "GT", gateDtype(dt, st)));
     inline for (.{ .{ "HK", g.hk }, .{ "HV", g.hv }, .{ "DK", g.dk }, .{ "DV", g.dv }, .{ "C", c }, .{ "NT", NT }, .{ "SPLIT", SPLIT } }) |kv|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c1, kv[0], kv[1]));
-    if (cfg1.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(cfg1);
-    cfg1 = c1;
-    cfg_key = .{ .g = g, .dt = dt, .st = st };
+    const next_key = CfgKey{ .g = g, .dt = dt, .st = st };
+    if (cfg_key == null or !std.meta.eql(cfg_key.?, next_key)) {
+        for (&cfg1) |*slot| if (slot.ctx != null) {
+            _ = mlx.mlx_fast_metal_kernel_config_free(slot.*);
+            slot.* = .{ .ctx = null };
+        };
+        cfg_key = next_key;
+    }
+    const b_idx: usize = @intCast(batch);
+    if (cfg1[b_idx].ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(cfg1[b_idx]);
+    cfg1[b_idx] = c1;
 }
 
 fn buildConfig2(key: Cfg2Key) !void {
@@ -167,7 +200,7 @@ fn buildConfig2(key: Cfg2Key) !void {
 
 pub const Recur = struct { y: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_state: mlx.mlx_array };
 
-/// K1 alone: prework + recurrence, y as [1,1,Hv,Dv]; z, norm_w, eps and signs
+/// K1 alone: prework + recurrence, y as [B,1,Hv,Dv] (B = 1..16); z, norm_w, eps and signs
 /// are not read. Null when the geometry or dtypes are outside the kernel.
 pub fn recur(g: Geometry, in: Inputs, s: mlx.mlx_stream) !?Recur {
     if (!mlx.streamIsGpu(s)) return null;
@@ -178,17 +211,49 @@ pub fn recur(g: Geometry, in: Inputs, s: mlx.mlx_stream) !?Recur {
         if (mlx.mlx_array_dtype(arr) != dt) return null;
     const st = mlx.mlx_array_dtype(in.ssm_state);
     if (st != dt and st != .float32) return null;
-    if (!inputsFit(g, 1, in, false)) return null;
+    const qkv_sh = mlx.getShape(in.qkv);
+    if (qkv_sh.len != 3 or qkv_sh[0] < 1 or qkv_sh[0] > recurMaxBatch()) return null;
+    const batch = qkv_sh[0];
+    if (!inputsFitBatch(g, batch, 1, in, false)) return null;
     if (k1_cache == null) k1_cache = try makeKernel("msv_gdn_decode_recur", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale" }, &.{ "y", "conv_out", "state_out" }, K1_SOURCE, HEADER);
     const key = CfgKey{ .g = g, .dt = dt, .st = st };
-    if (cfg_key == null or !std.meta.eql(cfg_key.?, key)) try buildConfigs(g, dt, st);
+    const b_idx: usize = @intCast(batch);
+    if (cfg_key == null or !std.meta.eql(cfg_key.?, key) or cfg1[b_idx].ctx == null) try buildConfigs(g, dt, st, batch);
 
-    const in1 = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale };
+    var qkv_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qkv_c);
+    var a_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_c);
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    var cs_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cs_c);
+    var ss_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ss_c);
+    if (batch > 1) {
+        try mlx.check(mlx.mlx_contiguous(&qkv_c, in.qkv, false, s));
+        try mlx.check(mlx.mlx_contiguous(&a_c, in.a, false, s));
+        try mlx.check(mlx.mlx_contiguous(&b_c, in.b, false, s));
+        try mlx.check(mlx.mlx_contiguous(&cs_c, in.conv_state, false, s));
+        try mlx.check(mlx.mlx_contiguous(&ss_c, in.ssm_state, false, s));
+    }
+    const in1 = [_]mlx.mlx_array{
+        if (batch > 1) qkv_c else in.qkv,
+        if (batch > 1) a_c else in.a,
+        if (batch > 1) b_c else in.b,
+        if (batch > 1) cs_c else in.conv_state,
+        if (batch > 1) ss_c else in.ssm_state,
+        in.conv_w,
+        in.A_log,
+        in.dt_bias,
+        in.q_scale,
+        in.k_scale,
+    };
     const v1 = mlx.mlx_vector_array_new_data(&in1, in1.len);
     defer _ = mlx.mlx_vector_array_free(v1);
     var o1 = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(o1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o1, k1_cache.?, v1, cfg1, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o1, k1_cache.?, v1, cfg1[b_idx], s));
     var y = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(y);
     var conv_out = mlx.mlx_array_new();
@@ -199,6 +264,111 @@ pub fn recur(g: Geometry, in: Inputs, s: mlx.mlx_stream) !?Recur {
     try mlx.check(mlx.mlx_vector_array_get(&conv_out, o1, 1));
     try mlx.check(mlx.mlx_vector_array_get(&state_out, o1, 2));
     return .{ .y = y, .conv_state = conv_out, .ssm_state = state_out };
+}
+
+/// Joined `[B,1,W]` in-projection layout read in place by `recurFold` without slice copies:
+/// columns `[0, C)` are `qkv`, `[z_off, z_off+Hv*Dv)` are `z`, `[a_off, a_off+Hv)` are `a`,
+/// and `[b_off, b_off+Hv)` are `b`.
+pub const JoinedDecode = struct { all: mlx.mlx_array, z_off: c_int, a_off: c_int, b_off: c_int };
+
+pub const RecurFold = struct { gated: mlx.mlx_array, conv_state: mlx.mlx_array, ssm_state: mlx.mlx_array };
+
+const RecurFoldKey = struct { g: Geometry, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, swish: bool, cols: [7]c_int };
+var k1_fold_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var recur_fold_cfg_key: ?RecurFoldKey = null;
+var recur_fold_cfgs: [MAX_BATCH_ROWS + 1]mlx.mlx_fast_metal_kernel_config = @splat(.{ .ctx = null });
+
+fn buildRecurFoldConfig(g: Geometry, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, batch: c_int, swish: bool, cols: [7]c_int) !void {
+    const c = 2 * g.hk * g.dk + g.hv * g.dv;
+    const nt: c_int = 1024;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, 1, g.hv * g.dv }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, 3, c }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, g.hv, g.dv, g.dk }, 4, st));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * nt, batch, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nt, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "StT", st));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "GT", gateDtype(dt, st)));
+    inline for (.{ .{ "HK", g.hk }, .{ "HV", g.hv }, .{ "DK", g.dk }, .{ "DV", g.dv }, .{ "C", c }, .{ "NT", nt } }) |kv|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SWISH", @intFromBool(swish)));
+    inline for (.{ "QSTRIDE", "ZSTRIDE", "ZOFF", "ASTRIDE", "AOFF", "BSTRIDE", "BOFF" }, 0..) |name, i|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, cols[i]));
+    const next_key = RecurFoldKey{ .g = g, .dt = dt, .st = st, .swish = swish, .cols = cols };
+    if (recur_fold_cfg_key == null or !std.meta.eql(recur_fold_cfg_key.?, next_key)) {
+        for (&recur_fold_cfgs) |*slot| if (slot.ctx != null) {
+            _ = mlx.mlx_fast_metal_kernel_config_free(slot.*);
+            slot.* = .{ .ctx = null };
+        };
+        recur_fold_cfg_key = next_key;
+    }
+    const b_idx: usize = @intCast(batch);
+    if (recur_fold_cfgs[b_idx].ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(recur_fold_cfgs[b_idx]);
+    recur_fold_cfgs[b_idx] = cfg;
+}
+
+/// NAX single-token fused decode: prework + recurrence + gated RMS norm in one launch
+/// (SPLIT=1, NT=1024), bit-identical to `recur` followed by `gdnNormGateFused`.
+/// When `joined` is provided, reads qkv/z/a/b in place from `joined.all` with zero copies.
+pub fn recurFold(g: Geometry, in: Inputs, joined: ?JoinedDecode, swish: bool, s: mlx.mlx_stream) !?RecurFold {
+    if (!naxAvailable() or !mlx.streamIsGpu(s)) return null;
+    if (g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0 or @rem(g.hv * g.dv, 1024) != 0) return null;
+    const c = 2 * g.hk * g.dk + g.hv * g.dv;
+    const vdim = g.hv * g.dv;
+    const lead = if (joined) |j| j.all else in.qkv;
+    const dt = mlx.mlx_array_dtype(lead);
+    if (dt != .bfloat16 and dt != .float16) return null;
+    for ([_]mlx.mlx_array{ in.conv_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, in.norm_w }) |arr|
+        if (mlx.mlx_array_dtype(arr) != dt) return null;
+    if (mlx.mlx_array_dtype(in.eps) != .float32) return null;
+    const st = mlx.mlx_array_dtype(in.ssm_state);
+    if (st != dt and st != .float32) return null;
+    const lead_sh = mlx.getShape(lead);
+    if (lead_sh.len != 3 or lead_sh[0] < 1 or lead_sh[0] > recurMaxBatch() or lead_sh[1] != 1) return null;
+    const batch = lead_sh[0];
+    const cs_sh = mlx.getShape(in.conv_state);
+    const st_sh = mlx.getShape(in.ssm_state);
+    if (cs_sh.len != 3 or cs_sh[0] != batch or cs_sh[1] != 3 or cs_sh[2] != c) return null;
+    if (st_sh.len != 4 or st_sh[0] != batch or st_sh[1] != g.hv or st_sh[2] != g.dv or st_sh[3] != g.dk) return null;
+    if (!sizeIs(in.conv_w, 4 * c) or !sizeIs(in.A_log, g.hv) or !sizeIs(in.dt_bias, g.hv) or !sizeIs(in.q_scale, 1) or !sizeIs(in.k_scale, 1) or !sizeIs(in.norm_w, g.dv) or !sizeIs(in.eps, 1)) return null;
+
+    var cols: [7]c_int = .{ c, vdim, 0, g.hv, 0, g.hv, 0 };
+    var srcs: [4]mlx.mlx_array = .{ in.qkv, in.a, in.b, in.z };
+    if (joined) |j| {
+        const w = lead_sh[2];
+        if (w < c or j.z_off < 0 or j.z_off + vdim > w or j.a_off < 0 or j.a_off + g.hv > w or j.b_off < 0 or j.b_off + g.hv > w) return null;
+        cols = .{ w, w, j.z_off, w, j.a_off, w, j.b_off };
+        srcs = .{ j.all, j.all, j.all, j.all };
+    } else {
+        for ([_]mlx.mlx_array{ in.a, in.b, in.z }) |arr|
+            if (mlx.mlx_array_dtype(arr) != dt) return null;
+        if (!rowsAreBatch(in.qkv, batch, 1, c) or !rowsAreBatch(in.z, batch, 1, vdim) or !rowsAreBatch(in.a, batch, 1, g.hv) or !rowsAreBatch(in.b, batch, 1, g.hv)) return null;
+    }
+
+    if (k1_fold_kernel == null) k1_fold_kernel = try makeKernel("msv_gdn_decode_recur_fold", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }, &.{ "gated", "conv_out", "state_out" }, K1_FOLD_SOURCE, HEADER);
+    const key = RecurFoldKey{ .g = g, .dt = dt, .st = st, .swish = swish, .cols = cols };
+    const b_idx: usize = @intCast(batch);
+    if (recur_fold_cfg_key == null or !std.meta.eql(recur_fold_cfg_key.?, key) or recur_fold_cfgs[b_idx].ctx == null)
+        try buildRecurFoldConfig(g, dt, st, batch, swish, cols);
+
+    const ins_arr = [_]mlx.mlx_array{ srcs[0], srcs[1], srcs[2], in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, srcs[3], in.norm_w, in.eps };
+    const v1 = mlx.mlx_vector_array_new_data(&ins_arr, ins_arr.len);
+    defer _ = mlx.mlx_vector_array_free(v1);
+    var o1 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(o1);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o1, k1_fold_kernel.?, v1, recur_fold_cfgs[b_idx], s));
+    var gated = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(gated);
+    var conv_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(conv_out);
+    var state_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(state_out);
+    try mlx.check(mlx.mlx_vector_array_get(&gated, o1, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&conv_out, o1, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&state_out, o1, 2));
+    return .{ .gated = gated, .conv_state = conv_out, .ssm_state = state_out };
 }
 
 /// Null when the geometry or dtypes are outside the kernels (caller keeps the chain).
@@ -509,7 +679,7 @@ fn foldNt() c_int {
     return fold_nt_override orelse FOLD_NT;
 }
 var k1f_cache: ?mlx.mlx_fast_metal_kernel = null;
-var fold_cfgs: [FOLD_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+var fold_cfgs: [17][FOLD_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(@splat(null));
 // Whether this GPU's pipeline runs each width's 1024-thread fold; null = not dispatched yet.
 var fold_ok: [FOLD_MAX_SEQ + 1]?bool = @splat(null);
 const FoldKey = struct { k: CfgKey, swish: bool, nt: c_int };
@@ -521,16 +691,16 @@ pub fn foldDeclined(t_len: c_int) bool {
 }
 var fold_cfg_key: ?FoldKey = null;
 
-fn buildFoldConfig(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, swish: bool) !mlx.mlx_fast_metal_kernel_config {
+fn buildFoldConfig(g: Geometry, batch: c_int, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, swish: bool) !mlx.mlx_fast_metal_kernel_config {
     const c = 2 * g.hk * g.dk + g.hv * g.dv;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, t_len, g.hv * g.dv }, 3, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 3, c }, 3, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, g.hv, g.dv, g.dk }, 4, st));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, 1, g.hv, g.dv, g.dk }, 5, st));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, 3 + t_len, c }, 3, dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * foldNt(), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, t_len, g.hv * g.dv }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, 3, c }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, g.hv, g.dv, g.dk }, 4, st));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t_len, batch, g.hv, g.dv, g.dk }, 5, st));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ batch, 3 + t_len, c }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g.hv * foldNt(), batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, foldNt(), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "StT", st));
@@ -542,15 +712,18 @@ fn buildFoldConfig(g: Geometry, t_len: c_int, dt: mlx.mlx_dtype, st: mlx.mlx_dty
 }
 
 /// A chain's recurSeq with the norm-gate and the rollback conv-input concat
-/// folded in: gated [1,T,Hv*Dv] (rms_norm(y) * gate(z), swish or sigmoid), the
-/// next conv state, the final state, state_seq (row T-1 unwritten) and
-/// conv_input [1,3+T,C]. Bit-identical to recurSeq -> gdnNormGateFused ->
+/// folded in: gated [B,T,Hv*Dv] (rms_norm(y) * gate(z), swish or sigmoid), the
+/// next conv state, the final state, state_seq [T,B,Hv,Dv,Dk] (row T-1 unwritten)
+/// and conv_input [B,3+T,C]. Bit-identical to recurSeq -> gdnNormGateFused ->
 /// concat. Null outside the kernel's geometry or dtypes (caller keeps the
 /// unfolded path). Draft trees take `recurTree` and `replay`.
 pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.mlx_stream) !?RecurSeqFold {
     if (!mlx.streamIsGpu(s)) return null;
     if (t_len < 1 or t_len > FOLD_MAX_SEQ) return null;
     if (g.dk != 128 or g.dv != 128 or @rem(g.hv, g.hk) != 0) return null;
+    const qsh = mlx.getShape(in.qkv);
+    if (qsh.len != 3 or qsh[0] < 1 or qsh[0] > 16) return null;
+    const batch = qsh[0];
     const dt = mlx.mlx_array_dtype(in.qkv);
     if (dt != .bfloat16 and dt != .float16) return null;
     for ([_]mlx.mlx_array{ in.a, in.b, in.conv_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, in.z, in.norm_w }) |arr|
@@ -558,27 +731,62 @@ pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.m
     if (mlx.mlx_array_dtype(in.eps) != .float32) return null;
     const st = mlx.mlx_array_dtype(in.ssm_state);
     if (st != dt and st != .float32) return null;
-    if (!inputsFit(g, t_len, in, true)) return null;
+    if (!inputsFitBatch(g, batch, t_len, in, true)) return null;
     if (k1f_cache == null) k1f_cache = try makeKernel("msv_gdn_decode_recur_seq_fold", &.{ "qkv", "a_in", "b_in", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "z", "norm_w", "eps" }, &.{ "gated", "conv_out", "state_out", "state_seq", "conv_in" }, K1S_FOLD_SOURCE, HEADER);
     const key = FoldKey{ .k = .{ .g = g, .dt = dt, .st = st }, .swish = swish, .nt = foldNt() };
     if (fold_cfg_key == null or !std.meta.eql(fold_cfg_key.?, key)) {
-        for (&fold_cfgs) |*slot| if (slot.*) |c| {
+        for (&fold_cfgs) |*row| for (row) |*slot| if (slot.*) |c| {
             _ = mlx.mlx_fast_metal_kernel_config_free(c);
             slot.* = null;
         };
         fold_ok = @splat(null);
         fold_cfg_key = key;
     }
+    const b_idx: usize = @intCast(batch);
     const idx: usize = @intCast(t_len);
     if (fold_ok[idx] == false) return null;
-    if (fold_cfgs[idx] == null) fold_cfgs[idx] = try buildFoldConfig(g, t_len, dt, st, swish);
+    if (fold_cfgs[b_idx][idx] == null) fold_cfgs[b_idx][idx] = try buildFoldConfig(g, batch, t_len, dt, st, swish);
 
-    const in1 = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, in.z, in.norm_w, in.eps };
+    var qkv_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qkv_c);
+    var a_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_c);
+    var b_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_c);
+    var cs_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cs_c);
+    var ss_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ss_c);
+    var z_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_c);
+    if (batch > 1) {
+        try mlx.check(mlx.mlx_contiguous(&qkv_c, in.qkv, false, s));
+        try mlx.check(mlx.mlx_contiguous(&a_c, in.a, false, s));
+        try mlx.check(mlx.mlx_contiguous(&b_c, in.b, false, s));
+        try mlx.check(mlx.mlx_contiguous(&cs_c, in.conv_state, false, s));
+        try mlx.check(mlx.mlx_contiguous(&ss_c, in.ssm_state, false, s));
+        try mlx.check(mlx.mlx_contiguous(&z_c, in.z, false, s));
+    }
+    const in1 = [_]mlx.mlx_array{
+        if (batch > 1) qkv_c else in.qkv,
+        if (batch > 1) a_c else in.a,
+        if (batch > 1) b_c else in.b,
+        if (batch > 1) cs_c else in.conv_state,
+        if (batch > 1) ss_c else in.ssm_state,
+        in.conv_w,
+        in.A_log,
+        in.dt_bias,
+        in.q_scale,
+        in.k_scale,
+        if (batch > 1) z_c else in.z,
+        in.norm_w,
+        in.eps,
+    };
     const v1 = mlx.mlx_vector_array_new_data(&in1, in1.len);
     defer _ = mlx.mlx_vector_array_free(v1);
     var o1 = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(o1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o1, k1f_cache.?, v1, fold_cfgs[idx].?, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&o1, k1f_cache.?, v1, fold_cfgs[b_idx][idx].?, s));
     var out: [5]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
     errdefer for (out) |a| {
         _ = mlx.mlx_array_free(a);
@@ -599,4 +807,110 @@ pub fn recurSeqFold(g: Geometry, t_len: c_int, in: Inputs, swish: bool, s: mlx.m
         if (!mlx.errorPending()) fold_ok[idx] = true;
     }
     return .{ .gated = out[0], .conv_state = out[1], .ssm_state = out[2], .state_seq = out[3], .conv_input = out[4] };
+}
+
+test "recurFold: bit-identical to recur + gdnNormGateFused for separate and joined inputs (B=1,4,16,32,64)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const rand = @import("../attention/attn256.zig").attn256RandBf16;
+    const maxDiff = @import("../attention/attn256.zig").attn256MaxDiff;
+    const df = @import("decode_fused.zig");
+
+    var prng = std.Random.DefaultPrng.init(0x9d4f01d);
+    const rnd = prng.random();
+    const g = Geometry{ .hk = 16, .hv = 32, .dk = 128, .dv = 128 };
+    const c_dim: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const v_dim: c_int = g.hv * g.dv;
+
+    const conv_w = try rand(rnd, &.{ c_dim, 4, 1 }, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const A_log = try rand(rnd, &.{g.hv}, s);
+    defer _ = mlx.mlx_array_free(A_log);
+    const dt_bias = try rand(rnd, &.{g.hv}, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try rand(rnd, &.{g.dv}, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const qs_f = mlx.mlx_array_new_float(1.0 / 128.0);
+    defer _ = mlx.mlx_array_free(qs_f);
+    var q_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_scale);
+    try mlx.check(mlx.mlx_astype(&q_scale, qs_f, .bfloat16, s));
+    const ks_f = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, 128.0)));
+    defer _ = mlx.mlx_array_free(ks_f);
+    var k_scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_scale);
+    try mlx.check(mlx.mlx_astype(&k_scale, ks_f, .bfloat16, s));
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+
+    for ([_]c_int{ 1, 4, 16, 32, 64 }) |batch| {
+        const qkv = try rand(rnd, &.{ batch, 1, c_dim }, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const z = try rand(rnd, &.{ batch, 1, v_dim }, s);
+        defer _ = mlx.mlx_array_free(z);
+        const a = try rand(rnd, &.{ batch, 1, g.hv }, s);
+        defer _ = mlx.mlx_array_free(a);
+        const b = try rand(rnd, &.{ batch, 1, g.hv }, s);
+        defer _ = mlx.mlx_array_free(b);
+        const conv_state = try rand(rnd, &.{ batch, 3, c_dim }, s);
+        defer _ = mlx.mlx_array_free(conv_state);
+        const ss_b = try rand(rnd, &.{ batch, g.hv, g.dv, g.dk }, s);
+        defer _ = mlx.mlx_array_free(ss_b);
+        var ssm_state = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ssm_state);
+        try mlx.check(mlx.mlx_astype(&ssm_state, ss_b, .float32, s));
+
+        const ins = Inputs{
+            .qkv = qkv,
+            .z = z,
+            .a = a,
+            .b = b,
+            .conv_state = conv_state,
+            .ssm_state = ssm_state,
+            .conv_w = conv_w,
+            .A_log = A_log,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .norm_w = norm_w,
+            .eps = eps,
+            .signs = .{ .ctx = null },
+        };
+
+        const ref = (try recur(g, ins, s)) orelse return error.RecurDeclined;
+        defer _ = mlx.mlx_array_free(ref.y);
+        defer _ = mlx.mlx_array_free(ref.conv_state);
+        defer _ = mlx.mlx_array_free(ref.ssm_state);
+        const ref_gated = (try df.gdnNormGateFused(s, ref.y, z, 0, v_dim, norm_w, eps, false, g.hv, g.dv, batch, 1)) orelse return error.NormGateDeclined;
+        defer _ = mlx.mlx_array_free(ref_gated);
+
+        // Separate inputs
+        const sep = (try recurFold(g, ins, null, false, s)) orelse return error.RecurFoldDeclined;
+        defer _ = mlx.mlx_array_free(sep.gated);
+        defer _ = mlx.mlx_array_free(sep.conv_state);
+        defer _ = mlx.mlx_array_free(sep.ssm_state);
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(sep.gated, ref_gated, s));
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(sep.conv_state, ref.conv_state, s));
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(sep.ssm_state, ref.ssm_state, s));
+
+        // Joined `[qkv | z | a | b]` in-place read
+        const parts = [_]mlx.mlx_array{ qkv, z, a, b };
+        const pvec = mlx.mlx_vector_array_new_data(&parts, parts.len);
+        defer _ = mlx.mlx_vector_array_free(pvec);
+        var joined_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(joined_all);
+        try mlx.check(mlx.mlx_concatenate_axis(&joined_all, pvec, 2, s));
+        const j_out = (try recurFold(g, ins, .{
+            .all = joined_all,
+            .z_off = c_dim,
+            .a_off = c_dim + v_dim,
+            .b_off = c_dim + v_dim + g.hv,
+        }, false, s)) orelse return error.RecurFoldJoinedDeclined;
+        defer _ = mlx.mlx_array_free(j_out.gated);
+        defer _ = mlx.mlx_array_free(j_out.conv_state);
+        defer _ = mlx.mlx_array_free(j_out.ssm_state);
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(j_out.gated, ref_gated, s));
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(j_out.conv_state, ref.conv_state, s));
+        try std.testing.expectEqual(@as(f32, 0), try maxDiff(j_out.ssm_state, ref.ssm_state, s));
+    }
 }

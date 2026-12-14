@@ -113,6 +113,16 @@ class ServerManager: ObservableObject {
     /// the restart banner should appear.
     @Published var lastLaunchedOptions: ServerOptions?
 
+    /// What the last launch ran, replayed as is when a crash is restarted.
+    private var lastLaunchArgs: [String] = []
+    /// When the server last became `.running`: a load's own time is not uptime.
+    private var runningSince = Date()
+    private var crashRestart = CrashRestartPolicy()
+    private var restartTask: Task<Void, Never>?
+    var restartPending: Bool { restartTask != nil }
+    /// Read at each exit, so the Settings toggle applies to the server already running.
+    var restartOnCrash: () -> Bool = { ServerOptions.load().restartOnCrash }
+
     var baseURL: String { "http://localhost:\(port)" }
 
     /// Diff base for the Settings restart banner + per-row dirty dots: the
@@ -137,6 +147,7 @@ class ServerManager: ObservableObject {
 
     func start(modelPath: String, options: ServerOptions) {
         guard status != .running, status != .starting else { return }
+        cancelCrashRestart()
 
         let resolvedModel = Self.launchModelPath(modelPath)
         currentModelPath = resolvedModel
@@ -199,6 +210,7 @@ class ServerManager: ObservableObject {
     /// chat + image + audio + video under one memory budget.
     func startHeadless(modelsDir: String, options: ServerOptions) {
         guard status != .running, status != .starting else { return }
+        cancelCrashRestart()
         currentModelPath = ""
         // `modelsDir` is the caller's primary root; the rest of the library's
         // folders ride along so a headless boot discovers everything the picker
@@ -212,7 +224,8 @@ class ServerManager: ObservableObject {
     /// Shared process launch for `start` / `startHeadless`. `args` already
     /// carries `--model`/`--model-dir`; this wires the env, stderr capture,
     /// termination handler, and health polling.
-    private func launch(args: [String], options: ServerOptions) {
+    private func launch(args: [String], options: ServerOptions, logPreface: String = "") {
+        lastLaunchArgs = args
         do { try GenerationDefaultsFile.migrate(options) }
         catch {
             lastError = "Could not save generation defaults: \(error.localizedDescription)"
@@ -221,6 +234,7 @@ class ServerManager: ObservableObject {
         }
         port = options.port
         api.host = options.host
+        APIClient.localKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         status = .starting
         lastError = ""
         clearServerLog()
@@ -243,12 +257,14 @@ class ServerManager: ObservableObject {
         proc.arguments = args
         lastLaunchedOptions = options
 
-        proc.environment = Self.launchEnvironment()
+        var environment = Self.launchEnvironment()
+        environment[AgentConfigs.keyEnv] = APIClient.localKey.isEmpty ? nil : APIClient.localKey
+        proc.environment = environment
 
         // Echo the launch command at the top of the log (the buffer was just
         // cleared, so this lands above the server's own first line). Lets the
         // user see and reproduce the exact invocation.
-        logBuffer.append(Self.launchCommandLine(binaryPath: binaryPath, args: args) + "\n\n")
+        logBuffer.append(logPreface + Self.launchCommandLine(binaryPath: binaryPath, args: args) + "\n\n")
 
         // Capture stderr to show errors in the UI
         let errPipe = Pipe()
@@ -284,6 +300,8 @@ class ServerManager: ObservableObject {
         }
     }
 
+    private let modelDirResolver: @MainActor (String) -> String?
+
     /// The server is a CHILD PROCESS, so quitting the app has to signal it or
     /// it survives with the whole model resident (#133: ⌘Q and the Quit menu
     /// left `mlx-serve` holding gigabytes; the tray's power button was the only
@@ -291,7 +309,8 @@ class ServerManager: ObservableObject {
     /// The teardown belongs here rather than on a button or in the app
     /// delegate: this object spawned the process, and there is exactly one of
     /// it, so every quit route is covered by construction.
-    init() {
+    init(resolveModelDir: @escaping @MainActor (String) -> String? = ServerManager.resolveModelDir(repo:)) {
+        self.modelDirResolver = resolveModelDir
         quitObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
@@ -302,6 +321,7 @@ class ServerManager: ObservableObject {
     private var quitObserver: NSObjectProtocol?
 
     func stop() {
+        cancelCrashRestart()
         pollSource?.cancel()
         pollSource = nil
         stopLoadProgressPolling()
@@ -396,7 +416,7 @@ class ServerManager: ObservableObject {
             || (log.contains("[METAL]") && log.localizedCaseInsensitiveContains("Insufficient Memory"))
     }
 
-    private func handleTermination(exitCode: Int32) {
+    func handleTermination(exitCode: Int32) {
         pollSource?.cancel()
         pollSource = nil
         stopLoadProgressPolling()
@@ -416,7 +436,12 @@ class ServerManager: ObservableObject {
         let shortErr = Self.summarizeCrash(errSnippet, exitCode: exitCode)
         let fullLog = errSnippet.isEmpty ? "(no stderr captured — exit code \(exitCode))" : errSnippet
 
-        if case .running = status {
+        if status == .running || status == .starting,
+           case .restart(let delay, let attempt) = crashRestart.onExit(
+               enabled: restartOnCrash(), wasRunning: status == .running, log: errSnippet,
+               uptime: Date().timeIntervalSince(runningSince)) {
+            scheduleCrashRestart(after: delay, attempt: attempt, exitCode: exitCode, reason: shortErr)
+        } else if case .running = status {
             status = .error("Exited unexpectedly")
             lastError = shortErr
             presentCrashAlert(title: L10n.text("mlx-serve exited unexpectedly"), log: fullLog, exitCode: exitCode)
@@ -427,6 +452,29 @@ class ServerManager: ObservableObject {
         } else {
             status = .stopped
         }
+    }
+
+    /// Relaunch with the dead process's own arguments after `delay`; Stop, Start and Quit cancel it.
+    private func scheduleCrashRestart(after delay: TimeInterval, attempt: Int, exitCode: Int32, reason: String) {
+        let tries = CrashRestartPolicy.delays.count
+        status = .error("Restarting after a crash")
+        lastError = L10n.format("Restarting after a crash (try %lld of %lld): %@", attempt, tries, reason)
+        if attempt == 1 { TaskNotifier.shared.notifyServerRestarting(reason: reason) }
+        // `launch` clears the log, so the exit that caused this rides at the top of the next one.
+        let preface = "[app] server exited (code \(exitCode)): \(reason)\n[app] restart \(attempt) of \(tries)\n"
+        let args = lastLaunchArgs, options = lastLaunchedOptions ?? ServerOptions()
+        restartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.restartTask = nil
+            self.launch(args: args, options: options, logPreface: preface)
+        }
+    }
+
+    private func cancelCrashRestart() {
+        restartTask?.cancel()
+        restartTask = nil
+        crashRestart.reset()
     }
 
     // MARK: - Server log (throttled)
@@ -601,6 +649,7 @@ class ServerManager: ObservableObject {
     private func transitionToRunning() {
         guard status != .running else { return }
         status = .running
+        runningSince = Date()
         // A `--model` launch gets here only once loaded; headless leaves the path empty.
         StartupModelChoice.recordLoaded(path: currentModelPath)
         Task { await self.refreshModels() }
@@ -727,7 +776,7 @@ class ServerManager: ObservableObject {
         defer { watchLoads(-1) }
         let started = Date()
         let info = try await api.loadModel(port: port, id: id, setDefault: setDefault)
-        if LoadProgress.notifiesReady(after: Date().timeIntervalSince(started), appActive: NSApp.isActive) {
+        if LoadProgress.notifiesReady(after: Date().timeIntervalSince(started), appActive: NSApp?.isActive ?? true) {
             TaskNotifier.shared.notifyModelReady(name: ModelDisplayName.pretty(info.name))
         }
         // A switch moves what the process is serving without restarting it;
@@ -784,10 +833,14 @@ class ServerManager: ObservableObject {
         loadProgress = [:]
     }
 
+    func resolveModelDir(_ repo: String) -> String? {
+        modelDirResolver(repo)
+    }
+
     /// Free a model's resident GPU state (registry keeps the stub). Used by the
     /// media-gen load→generate→unload flow. Idempotent.
-    func unloadModel(id: String) async throws {
-        try await api.unloadModel(port: port, id: id)
+    func unloadModel(id: String, ifIdle: Bool = false) async throws {
+        try await api.unloadModel(port: port, id: id, ifIdle: ifIdle)
         await refreshModels()
     }
 
@@ -802,7 +855,7 @@ class ServerManager: ObservableObject {
             let port = try await ensureRunning(forGenModelDir: "")
             return (port, lan, nil)
         }
-        guard let dir = Self.resolveModelDir(repo: repo) else {
+        guard let dir = resolveModelDir(repo) else {
             throw GenServerError.modelMissing(repo)
         }
         let port = try await ensureRunning(forGenModelDir: dir)

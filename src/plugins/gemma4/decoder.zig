@@ -30,7 +30,7 @@ pub const Run = run_mod.Run;
 pub const Out = run_mod.Out;
 
 /// Every block serves batched rows.
-pub const batches_decode = Attention.supports_batched_rows and Mlp.supports_batched_rows;
+pub const batches_decode = Attention.supports_batched_rows and Mlp.supports_batched_rows and moe.supports_batched_rows;
 
 /// A layer's per-layer-embedding gate, projection and norm.
 pub const Ple = struct { gate: Linear, proj: Linear, norm: Array };
@@ -117,7 +117,7 @@ pub fn pleProject(compiled: *const Compiled, c: *Ctx, p: *const Ple, h: Array, p
     const ple = try g.reshape(slice, &.{ sh[0], sh[1], sh[3] });
     const gate = try p.gate.forward(g, h);
     const dt = ops.dtype(gate);
-    if (sh[0] * sh[1] == 1) blk: {
+    if (sh[0] * sh[1] == 1 and p.proj.lora_count == 0) blk: {
         const table = try compiled.geluTable(dt);
         if (table.ctx == null) break :blk;
         if (try gelu_ple.fusedGeluPleProj(g.s, gate, ple, table, p.proj.w, p.proj.s, p.proj.b, .{ .bits = p.proj.bits, .group_size = p.proj.group_size, .mode = p.proj.mode })) |y| return g.adopt(y);

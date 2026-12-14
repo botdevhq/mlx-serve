@@ -29,9 +29,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
 - `spec/markov.zig`: DSpark's Markov chain in B + 1 launches; `decode/engram_decode.zig` the Engram LRU,
   `decode/gemv_twin.zig` the batched GEMV twin of MLX's M=1 words.
-- `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, built only
-  without NAX (unmeasured on M5); `moe_up` / `moe_down` (NAX only) serve the affine 2/3-bit packs at group 64 or
-  128 (the expert-pruned packs are 2-bit g128). Otherwise `routed` runs.
+- `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, on a tensor
+  rank up to rank 0's cap (`tpMoeRowsWanted`, one cap a group); `moe_up` / `moe_down` (NAX only) serve the affine
+  2/3-bit packs at group 64 or 128 (the expert-pruned packs are 2-bit g128). Otherwise `routed` runs.
 - Under `tp` each `tpSum` is a CPU-stream JACCL all_sum, two a layer. With `MLX_METAL_FAST_SYNCH` (on in a group) MLX
   hands off through its fences (`mlx/backend/metal/fence.cpp`): the GPU dispatches `input_coherent` and `fence_update`
   before the sum and spins in the one-thread `fence_wait` kernel until the CPU finishes it, so the collective's wait
@@ -140,10 +140,11 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   (`wideLayer`), its routes predicted before the attention (`readAhead`) so the reads overlap it.
 - Slot rows per phase (`Routed.phase`): a call wider than `region_rows` is a prompt, else decode; the phase change
   grows the rows into what the prompt's working set held.
-- The bank bills its rows at the load (`streamBudget`: the GPU working set less the wired margin, `stream_host_bytes`,
-  the memory in use settled from the load's start (`inUseAt`) and the phase's working set at the context); the context
-  is `ctx_size`, else the largest `stream_context_rungs` rung keeping `stream_min_rows` (`bank_rows`). The engine's
-  prefill guard leaves the pack to it (`streamed_weights`); a prompt past the billed context is refused by name.
+- The bank bills its rows at the load (`streamBudget`: the host's GPU ceiling `LoadCtx.gpuCeiling`, never the device's,
+  less the wired margin, `stream_host_bytes`, the memory in use settled from the load's start (`inUseAt`) and the
+  phase's working set at the context); the context is the host's ask (`bankAsk`), else the largest
+  `stream_context_rungs` rung under its bound keeping `stream_min_rows` (`bank_rows`), reported as the load's grant
+  (`reportGrant`). The engine's prefill guard leaves the pack to it; a longer prompt is a 400 before any prefill.
 - A plain MLX pack streams with the per-model `stream_experts` (`openPackBank`, the `trunk` arm): one fetch serves
   `Routed.decode_ids` experts, so a wider prompt call runs its experts in groups (`slotWide`). Decode is read-bound
   (nine scattered reads an expert vs one EXL3 record): the repack stays the fast way to stream.

@@ -16,18 +16,17 @@ const Generator = @import("../generate/generator.zig").Generator;
 const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const Transformer = @import("../transformer.zig").Transformer;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const finishSlot = @import("../finish.zig").finishSlot;
-const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
-const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
+const scheduler_mod = @import("server_root").mlx_scheduler;
+const finishSlot = scheduler_mod.finish.finishSlot;
+const runSingleDecodeTick = scheduler_mod.decode.runSingleDecodeTick;
+const loopGuardTick = scheduler_mod.loop_stop.loopGuardTick;
 const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
 const slotSpecMode = @import("wiring.zig").slotSpecMode;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
-const verifyArgmax = @import("verify.zig").verifyArgmax;
-const CommittedArgmax = @import("verify.zig").CommittedArgmax;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const sampleRows = @import("../sampling/lazy.zig").sampleRows;
 
@@ -38,9 +37,10 @@ pub const MAX_SLOTS: usize = dflash_policy.MAX_GROUP_ROWS;
 /// unpaired). Its DSpark slots keep drafting beside company instead of yielding to the plain batch.
 pub fn groupable(xfm: *const Transformer) bool {
     const m = intree.dsv41(xfm) orelse return false;
-    if (m.dspark == null or m.pair != null or m.streamed != null) return false;
-    if (@import("../../../env.zig").one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY)) return dsv41_mod.exactGroupVerify(m);
-    return !dsv41_mod.verify_exact.enabled(.head) and !dsv41_mod.exactServes(m);
+    // An exact model's DSpark slots join no group round, whose verify and accept run the batched kernels. With company
+    // they yield to the plain batch after `COMPANY_YIELD_TICKS` (prefill_interleave), as any slot that does not group:
+    // exact covers one request at a time.
+    return m.dspark != null and m.pair == null and m.streamed == null and !dsv41_mod.exactServes(m);
 }
 
 /// Whether `xfm` keeps every request solo under exact (`MLX_SERVE_DSV41_EXACT=solo`, `dsv41.exactSolo`): the scheduler
@@ -53,14 +53,8 @@ pub fn exactSolo(xfm: *const Transformer) bool {
 /// Whether `slot` ticks DSpark rounds on a groupable model.
 pub fn slotGroupable(slot: *const Slot) bool {
     const gen = if (slot.legacy_gen) |*g| g else return false;
-    if (gen.sampling.constraint != null) return false;
     if (gen.spec_disabled_runtime or slotSpecMode(slot, gen) != .dspark) return false;
-    const xfm = slot.model.transformer orelse return false;
-    if (!groupable(xfm)) return false;
-    // Ordinary stochastic acceptance consumes random numbers per round. Changing its
-    // width would change a seeded stream. Only greedy and keyed serial sampling are width-independent.
-    if (@import("../../../env.zig").one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY)) return dspark.exactSchedule(gen);
-    return true;
+    return groupable(slot.model.transformer orelse return false);
 }
 
 /// The decode tick's DSpark slots on groupable models: one group round per model, `MAX_SLOTS` slots at a time; a slot
@@ -75,11 +69,9 @@ pub fn runDsparkGroups(sch: *Scheduler, slots: []*Slot) !void {
     while (start < slots.len) {
         var end = start + 1;
         while (end < slots.len and slots[end].model == slots[start].model) end += 1;
-        const m = intree.dsv41(slots[start].legacy_gen.?.xfm).?;
-        const limit = if (dsv41_mod.exactGroupVerify(m)) @min(dsv41_mod.exact_group_max_slots, dsv41_mod.exactGroupRows()) else MAX_SLOTS;
         var g0 = start;
         while (g0 < end) {
-            const sub = slots[g0..@min(end, g0 + limit)];
+            const sub = slots[g0..@min(end, g0 + MAX_SLOTS)];
             if (sub.len == 1) try runSingleDecodeTick(sch, sub[0]) else try runGroupTick(sch, sub);
             g0 += sub.len;
         }
@@ -142,7 +134,13 @@ fn enter(gen: *Generator, allocator: std.mem.Allocator) !Entry {
     if (specDecodeUnsupported(gen.sampling, gen.logprobs_n)) return error.SpecDecodeUnsupported;
     if (gen.has_pending_logits or gen.has_pending_token) switch (try gen.drainPipelineForSpec(allocator)) {
         .drained => |tok| return .{ .emitted = tok },
-        .stopped => return .done,
+        .stopped => {
+            if (gen.ssmWrittenInPlace() or gen.xfm.ownsModuleDecodeState()) {
+                gen.forwarded_stop = .{ gen.next_token_id, 0 };
+                gen.forwarded_stop_len = 1;
+            }
+            return .done;
+        },
         .already_clean, .stay_disabled => return error.PipelineHalfState,
     };
     if (try gen.checkStop()) return .done;
@@ -156,16 +154,8 @@ const Kind = enum { plain, copy, stage };
 /// `out[k]` is `gens[k]`'s committed block, its tokens owned through `allocs[k]`.
 pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Allocator, out: []DrafterStepResult) !void {
     const n = gens.len;
-    if (n < 2 or n > MAX_SLOTS or allocs.len != n or out.len != n) return error.Dsv41BatchUnsupported;
     const xfm = gens[0].xfm;
-    if (!groupable(xfm)) return error.Dsv41BatchUnsupported;
     const mdl = intree.dsv41(xfm).?;
-    const exact = dsv41_mod.exactGroupVerify(mdl);
-    const row_limit = if (exact) dsv41_mod.exactGroupRows() else MAX_SLOTS;
-    if (exact) {
-        if (n > dsv41_mod.exact_group_max_slots or n > row_limit) return error.Dsv41BatchUnsupported;
-        for (gens) |g| if (!dspark.exactSchedule(g)) return error.Dsv41BatchUnsupported;
-    }
     const gpa = allocs[0];
     var ctxs: [MAX_SLOTS]*ForwardCtx = undefined;
     for (gens, ctxs[0..n]) |g, *c| c.* = &g.ctx;
@@ -174,31 +164,24 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     if (!intree.dsv41States(xfm, ctxs[0..n], states[0..n], ids[0..n])) return error.Dsv41BatchUnsupported;
 
     // Drafts: the context's continuation where it holds one, else the stages for every slot that drafts, in one pass.
-    const max_copy = if (dsv41_mod.verify_exact.mask() == 0) dsv41_mod.VERIFY_MAX_DRAFTS else dsv41_mod.maxVerifyDrafts(mdl);
-    const lookup_cap = if (exact) dspark.copyDrafts(max_copy) else @min(dspark.copyDrafts(max_copy), max_copy);
-    const threshold = if (exact) dspark.copyThreshold(mdl.ds_block, lookup_cap) else mdl.ds_block;
     var kinds: [MAX_SLOTS]Kind = undefined;
     var drafts: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
     var caps: [MAX_SLOTS]u32 = undefined;
     var suffix: [MAX_SLOTS]u32 = @splat(0);
     var made: usize = 0;
     defer for (drafts[0..made]) |*d| d.deinit(gpa);
-    var staged: [MAX_SLOTS]usize = undefined;
-    var n_stage: usize = 0;
+    var eligible: [MAX_SLOTS]bool = undefined;
+    var own: [MAX_SLOTS]?*dflash_policy.Drafting = undefined;
     for (gens, 0..) |gen, k| {
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
-        if (exact) caps[k] = @min(caps[k], @as(u32, @intCast(dsv41_mod.groupSpanLimit(states[k]) - 1)));
         const idx = try gen.mtpLookupIndex(allocs[k]);
-        const found = idx.matchBest(t1, @intCast(lookup_cap));
-        const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, threshold);
+        const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
+        const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
         // A group with no row to spare verifies no stage draft: it drafts none.
-        const stage = copy == 0 and n < row_limit and (!exact or caps[k] != 0) and if (gen.dspark_pol) |*pol| pol.drafting.shouldDraft() else true;
-        kinds[k] = if (copy > 0) .copy else if (stage) .stage else .plain;
-        if (stage) {
-            staged[n_stage] = k;
-            n_stage += 1;
-        }
+        eligible[k] = copy == 0 and n < dflash_policy.MAX_GROUP_ROWS;
+        own[k] = if (gen.dspark_pol) |*pol| &pol.drafting else null;
+        kinds[k] = if (copy > 0) .copy else .plain;
         const ids_k = try gpa.alloc(u32, copy + 1);
         ids_k[0] = t1;
         if (copy > 0) {
@@ -208,6 +191,15 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         drafts[k] = .{ .ids = ids_k, .len = copy, .logits = &.{}, .confidence = &.{} };
         made += 1;
     }
+    var stage: [MAX_SLOTS]bool = undefined;
+    xfm.dspark_group_drafting.chooseGroup(own[0..n], eligible[0..n], stage[0..n]);
+    var staged: [MAX_SLOTS]usize = undefined;
+    var n_stage: usize = 0;
+    for (stage[0..n], 0..) |s, k| if (s) {
+        kinds[k] = .stage;
+        staged[n_stage] = k;
+        n_stage += 1;
+    };
     var draft_ms: f32 = 0;
     if (n_stage > 0) {
         const draft_watch = io_util.Stopwatch.init(gens[0].timer.io);
@@ -221,8 +213,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             t1s[i] = gens[k].next_token_id;
         }
         var blocks: [MAX_SLOTS]dsv41_mod.DsparkDraft = undefined;
-        const draft_block = if (exact) @min(mdl.draftBlock(), @max(@as(usize, 1), row_limit / n_stage)) else mdl.draftBlock();
-        try dsv41_mod.dsparkDraftBatchedWithBlock(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], draft_block, false, blocks[0..n_stage]);
+        try dsv41_mod.dsparkDraftBatched(mdl, gpa, sts[0..n_stage], sids[0..n_stage], t1s[0..n_stage], false, blocks[0..n_stage]);
         for (staged[0..n_stage], blocks[0..n_stage]) |k, b| {
             drafts[k].deinit(gpa);
             drafts[k] = b;
@@ -243,18 +234,12 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;
-    for (gens) |gen| if (gen.dspark_pol) |*pol| if (pol.plain.seed < 3) {
-        cost.seedPlain(pol.plain.ms);
-        break;
-    };
     var costs = cost.costs(n);
-    if (n_stage > 0 and std.math.isFinite(draft_ms) and draft_ms > 0) {
-        // Drafting is already paid for this round; price verify widths against the true round time (draft + verify).
-        const capped_draft = @min(draft_ms, cost.ms(n, n));
-        for (n..row_limit + 1) |r| costs[r] += capped_draft;
-    }
+    if (n_stage > 0) for (n..costs.len) |rr| {
+        costs[rr] += draft_ms;
+    };
     var rows_k: [MAX_SLOTS]u32 = undefined;
-    _ = dflash_policy.chooseGroupRowsLimited(p[0..n], &costs, rows_k[0..n], row_limit);
+    _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
     var chunks: [MAX_SLOTS][]const u32 = undefined;
     var rows: usize = 0;
     for (drafts[0..n], rows_k[0..n], chunks[0..n]) |*d, b, *ch| {
@@ -263,91 +248,33 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         rows += b + 1;
     }
 
-    // The exact lane also verifies anchor-only rounds, independent of the plain batch switch.
+    // One verify: a round that verifies no draft is the group's plain step, with nothing to roll back.
     const verify_watch = io_util.Stopwatch.init(gens[0].timer.io);
-    const verify = exact or rows > n;
-    const logits = if (verify)
-        try dsv41_mod.extendBatchedVerifyDeferred(mdl, gpa, states[0..n], ids[0..n], chunks[0..n])
-    else
-        try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], false);
+    const drafted = rows > n;
+    const logits = try dsv41_mod.extendBatched(mdl, gpa, states[0..n], ids[0..n], chunks[0..n], drafted);
     defer _ = mlx.mlx_array_free(logits);
-    var verify_pending = verify;
-    errdefer if (verify_pending) {
-        var zeros: [MAX_SLOTS]u32 = @splat(0);
-        dsv41_mod.finishGroupVerify(mdl, gpa, states[0..n], zeros[0..n]) catch {};
-    };
     // Each slot's accept on its own rows. A slot's `t1` alone draws its next token with the others' in one batch, as the
-    // plain batched tick does. When `verify` is true, chain `verifyArgmax` onto the lazy verify logits so verify +
-    // argmax + state complete in ONE blocking sync instead of two.
+    // plain batched tick does.
     var greedy = false;
-    var need_logits = false;
-    for (gens, rows_k[0..n]) |g, b| {
-        const plain_draw = !exact and b == 0;
-        if (plain_draw or g.dspark_stochastic) need_logits = true;
-        if (!plain_draw and !g.dspark_stochastic) greedy = true;
-    }
-    var picked: CommittedArgmax = if (greedy) try verifyArgmax(logits, xfm.suppress_mask, mdl.s) else .{};
-    defer picked.deinit();
-    if (verify) {
-        const extra = [_]mlx.mlx_array{
-            if (greedy) picked.lazy() else .{ .ctx = null },
-            if (need_logits) logits else .{ .ctx = null },
-        };
-        try dsv41_mod.evalGroupVerify(gpa, states[0..n], &extra);
-    } else if (greedy) {
-        try mlx.check(mlx.mlx_array_eval(picked.lazy()));
-    }
-    const picked_ids: []const i32 = if (greedy) try picked.ids(rows) else &.{};
+    for (gens, rows_k[0..n]) |g, b| greedy = greedy or (b > 0 and !g.dspark_stochastic);
+    const best: []const i32 = if (greedy) try argmaxRows(gpa, logits, mdl.s) else &.{};
+    defer gpa.free(best);
     var accepted: [MAX_SLOTS]u32 = @splat(0);
     var next: [MAX_SLOTS]u32 = undefined;
-    var draw_rows: [MAX_SLOTS]mlx.mlx_array = undefined;
-    var draw_params: [MAX_SLOTS]SamplingParams = undefined;
-    var draw_slot: [MAX_SLOTS]usize = undefined;
-    var n_draw: usize = 0;
-    defer for (draw_rows[0..n_draw]) |r| {
-        _ = mlx.mlx_array_free(r);
-    };
-    var off: usize = 0;
-    for (gens, chunks[0..n], 0..) |gen, ch, k| {
-        defer off += ch.len;
-        if (!exact and ch.len == 1) {
-            const row = try rowsOf(logits, off, 1, mdl.vocab, mdl.s);
-            defer _ = mlx.mlx_array_free(row);
-            var r = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(r);
-            try mlx.check(mlx.mlx_reshape(&r, row, &[_]c_int{ 1, 1, @intCast(mdl.vocab) }, 3, mdl.s));
-            draw_rows[n_draw] = r;
-            draw_params[n_draw] = gen.sampling;
-            draw_slot[n_draw] = k;
-            n_draw += 1;
-        } else if (gen.dspark_stochastic) {
-            const rows_l = try rowsOf(logits, off, ch.len, mdl.vocab, mdl.s);
-            defer _ = mlx.mlx_array_free(rows_l);
-            const v = try dspark.stochasticVerdict(gen, rows_l, ch, mdl.vocab, caps[k], null);
-            accepted[k] = v.accepted;
-            next[k] = v.next_token;
-        } else {
-            var a: u32 = 0;
-            while (a + 1 < ch.len and @as(u32, @intCast(picked_ids[off + a])) == ch[a + 1]) a += 1;
-            accepted[k] = @min(a, caps[k]);
-            next[k] = @intCast(picked_ids[off + accepted[k]]);
-        }
+    try groupAcceptAndCap(gens, logits, chunks[0..n], best, kinds[0..n], caps[0..n], mdl.vocab, mdl.s, accepted[0..n], next[0..n]);
+    const v_ms = msOf(verify_watch.read());
+    cost.sample(n, rows, v_ms);
+    if (std.c.getenv("MLX_DSPARK_LOG_COST") != null) {
+        var acc_tot: u32 = 0;
+        for (accepted[0..n]) |ak| acc_tot += ak;
+        log.info("[dspark-cost] states={d} rows={d} n_stage={d} draft_ms={d:.2} verify_ms={d:.2} kept={d} scale={d:.3}\n", .{ n, rows, n_stage, draft_ms, v_ms, acc_tot, cost.scale });
     }
-    if (n_draw > 0) {
-        var drawn: [MAX_SLOTS]i32 = undefined;
-        try sampleRows(drawn[0..n_draw], draw_rows[0..n_draw], draw_params[0..n_draw], mdl.s);
-        for (draw_slot[0..n_draw], drawn[0..n_draw], draw_params[0..n_draw]) |k, t, sp| {
-            next[k] = @intCast(t);
-            gens[k].sampling.draw = sp.draw;
-        }
-    }
-    cost.sample(n, rows, msOf(verify_watch.read()));
 
-    // Each slot keeps its prefix, and teaches its drafting backoff what drafting cost the round (its share of the draft,
-    // its rows) against what its accepted drafts saved (the group's plain step a token).
-    if (verify) {
-        verify_pending = false;
-        try dsv41_mod.finishGroupVerify(mdl, gpa, states[0..n], accepted[0..n]);
+    // Each slot keeps its prefix; the drafting backoff learns what drafting cost the round against its kept drafts.
+    if (drafted) {
+        var keeps: [MAX_SLOTS]usize = undefined;
+        for (accepted[0..n], keeps[0..n]) |ak, *kp| kp.* = ak + 1;
+        try dsv41_mod.finishVerifyBatched(mdl, gpa, states[0..n], keeps[0..n]);
     }
     var done: usize = 0;
     errdefer for (out[0..done], allocs[0..done]) |r, a| a.free(r.tokens);
@@ -369,15 +296,17 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                 gen.dspark_copy_accepted += accepted[k];
                 if (gen.dspark_pol) |*pol| pol.copy.observe(suffix[k], @intCast(d.len), accepted[k]);
             },
-            .plain => gen.dspark_plain += 1,
+            .plain => {
+                gen.dspark_plain += 1;
+                gen.dspark_group_plain += 1;
+            },
         }
         gen.dspark_group_rounds += 1;
     }
     const token_ms = cost.ms(n, n) / @as(f32, @floatFromInt(n));
-    for (gens, kinds[0..n], accepted[0..n], rows_k[0..n]) |gen, kind, a, b| if (kind == .stage and b > 0) if (gen.dspark_pol) |*pol| {
-        const spent = token_ms + draft_ms / @as(f32, @floatFromInt(n_stage)) + @as(f32, @floatFromInt(b)) * cost.rowMs();
-        pol.drafting.record(@as(f32, @floatFromInt(a + 1)) * token_ms, spent);
-    };
+    var learn: [MAX_SLOTS]bool = undefined;
+    for (stage[0..n], rows_k[0..n], learn[0..n]) |s, b, *l| l.* = s and (b > 0 or rows < dflash_policy.MAX_GROUP_ROWS);
+    xfm.dspark_group_drafting.recordGroup(own[0..n], learn[0..n], rows_k[0..n], accepted[0..n], token_ms, cost.rowMs(), draft_ms);
 }
 
 /// Rows [lo, lo + n) of `logits` `[R, V]` (caller frees).
@@ -388,6 +317,217 @@ fn rowsOf(logits: mlx.mlx_array, lo: usize, n: usize, vocab: usize, s: mlx.mlx_s
     return o;
 }
 
+/// Every row's argmax of `logits` `[R, V]` on the host (caller frees).
+fn argmaxRows(gpa: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) ![]i32 {
+    var am = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am);
+    try mlx.check(mlx.mlx_argmax_axis(&am, logits, -1, false, s));
+    var am32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(am32);
+    try mlx.check(mlx.mlx_astype(&am32, am, .int32, s));
+    try mlx.check(mlx.mlx_array_eval(am32));
+    const data = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
+    return gpa.dupe(i32, data[0..mlx.mlx_array_size(am32)]);
+}
+
+fn groupAcceptAndCap(
+    gens: []const *Generator,
+    logits: mlx.mlx_array,
+    chunks: []const []const u32,
+    best: []const i32,
+    kinds: []const Kind,
+    caps: []const u32,
+    vocab: usize,
+    s: mlx.mlx_stream,
+    accepted: []u32,
+    next: []u32,
+) !void {
+    var draw_rows: [MAX_SLOTS]mlx.mlx_array = undefined;
+    var draw_params: [MAX_SLOTS]SamplingParams = undefined;
+    var draw_slot: [MAX_SLOTS]usize = undefined;
+    var n_draw: usize = 0;
+    defer for (draw_rows[0..n_draw]) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    var pend: [MAX_SLOTS]?dspark.PendingAccept = @splat(null);
+    var n_pend: usize = 0;
+    defer for (pend[0..gens.len]) |*p| if (p.*) |*x| x.deinit();
+    var off: usize = 0;
+    for (gens, chunks, 0..) |gen, ch, k| {
+        defer off += ch.len;
+        if (ch.len == 1 and best.len > 0 and !gen.dspark_stochastic and gen.sampling.temperature == 0 and gen.sampling.repeat_penalty == 1 and gen.sampling.presence_penalty == 0 and gen.sampling.frequency_penalty == 0 and gen.sampling.logit_bias.len == 0) {
+            accepted[k] = 0;
+            next[k] = @intCast(best[off]);
+        } else if (ch.len == 1) {
+            const row = try rowsOf(logits, off, 1, vocab, s);
+            defer _ = mlx.mlx_array_free(row);
+            var r = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(r);
+            try mlx.check(mlx.mlx_reshape(&r, row, &[_]c_int{ 1, 1, @intCast(vocab) }, 3, s));
+            draw_rows[n_draw] = r;
+            draw_params[n_draw] = gen.sampling;
+            draw_slot[n_draw] = k;
+            n_draw += 1;
+        } else if (gen.dspark_stochastic) {
+            const rows_l = try rowsOf(logits, off, ch.len, vocab, s);
+            defer _ = mlx.mlx_array_free(rows_l);
+            pend[k] = try dspark.acceptStart(gen, rows_l, ch, vocab, null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy));
+            n_pend += 1;
+        } else {
+            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.eos_token_ids);
+            accepted[k] = v.accepted;
+            next[k] = v.next_token;
+        }
+    }
+    if (n_pend > 0) {
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
+        for (pend[0..gens.len]) |*p| if (p.*) |*x| {
+            _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_p);
+            if (x.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_q);
+            _ = mlx.mlx_vector_array_append_value(ev, x.bg.corr_samples);
+        };
+        try mlx.check(mlx.mlx_async_eval(ev));
+        for (gens, chunks, pend[0..gens.len], 0..) |gen, ch, *p, k| if (p.*) |*x| {
+            const v = dspark.stopPending(try dspark.acceptRead(gen, x, caps[k]), ch, gen.eos_token_ids);
+            accepted[k] = v.accepted;
+            next[k] = v.next_token;
+        };
+    }
+    if (n_draw > 0) {
+        var drawn: [MAX_SLOTS]i32 = undefined;
+        try sampleRows(drawn[0..n_draw], draw_rows[0..n_draw], draw_params[0..n_draw], s);
+        for (draw_slot[0..n_draw], drawn[0..n_draw], draw_params[0..n_draw]) |k, t, sp| {
+            next[k] = @intCast(t);
+            gens[k].sampling.draw = sp.draw;
+        }
+    }
+}
+
+fn greedySlotVerdict(ch: []const u32, best: []const i32, cap: u32, stops: []const u32) dspark.Verdict {
+    const cap_len = @min(ch.len, @as(usize, cap) +| 1);
+    return dspark.stopPending(dspark.greedyVerdict(ch[0..cap_len], best[0..cap_len]), ch, stops);
+}
+
 fn msOf(ns: u64) f32 {
     return @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
+test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots before EOS" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const eos = [_]u32{2};
+
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.s = s;
+    var g0: Generator = undefined;
+    g0.penalty_counts = .{};
+    g0.xfm = &xfm;
+    g0.eos_token_ids = &eos;
+    g0.dspark_stochastic = true;
+    g0.dspark_typical = null;
+    g0.dspark_typical_rounds = 0;
+    g0.sampling = .{ .temperature = 0.7, .seed = 11, .draw = 0 };
+    g0.prng = std.Random.DefaultPrng.init(11);
+
+    var g1: Generator = undefined;
+    g1.penalty_counts = .{};
+    g1.xfm = &xfm;
+    g1.eos_token_ids = &eos;
+    g1.dspark_stochastic = false;
+    g1.dspark_typical = null;
+    g1.sampling = .{ .temperature = 0 };
+
+    // 7 rows x 8 vocab: slot 0 [1, 5, 2(EOS), 7] (stochastic), slot 1 [3, 2(EOS), 4] (greedy).
+    var logits_buf: [7 * 8]f32 = @splat(0);
+    logits_buf[0 * 8 + 5] = 100;
+    logits_buf[1 * 8 + 2] = 100;
+    logits_buf[2 * 8 + 7] = 100;
+    logits_buf[3 * 8 + 6] = 100;
+    logits_buf[4 * 8 + 2] = 100;
+    logits_buf[5 * 8 + 4] = 100;
+    logits_buf[6 * 8 + 9 % 8] = 100;
+    const shape = [_]c_int{ 7, 8 };
+    const arr = mlx.mlx_array_new_data(&logits_buf, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(arr);
+
+    const ch0 = [_]u32{ 1, 5, 2, 7 };
+    const ch1 = [_]u32{ 3, 2, 4 };
+    const best = [_]i32{ 5, 2, 7, 6, 2, 4, 1 };
+    var accepted: [2]u32 = undefined;
+    var next: [2]u32 = undefined;
+    try groupAcceptAndCap(&.{ &g0, &g1 }, arr, &.{ &ch0, &ch1 }, &best, &.{ .stage, .stage }, &.{ 4, 4 }, 8, s, &accepted, &next);
+    try testing.expectEqual(@as(u32, 1), accepted[0]);
+    try testing.expectEqual(@as(u32, 2), next[0]);
+    try testing.expectEqual(@as(u32, 0), accepted[1]);
+    try testing.expectEqual(@as(u32, 2), next[1]);
+}
+
+test "dspark_group: two-slot greedySlotVerdict caps slot with [EOS, next] before EOS while keeping other slot" {
+    const testing = std.testing;
+    const eos = [_]u32{2};
+    const ch0 = [_]u32{ 10, 2, 7 }; // t1=10, drafts=[EOS=2, 7]
+    const best0 = [_]i32{ 2, 7, 9 };
+    const ch1 = [_]u32{ 20, 31, 32 }; // t1=20, drafts=[31, 32]
+    const best1 = [_]i32{ 31, 32, 33 };
+
+    const v0 = greedySlotVerdict(&ch0, &best0, 4, &eos);
+    const v1 = greedySlotVerdict(&ch1, &best1, 4, &eos);
+    try testing.expectEqual(dspark.Verdict{ .accepted = 0, .next_token = 2 }, v0);
+    try testing.expectEqual(dspark.Verdict{ .accepted = 2, .next_token = 33 }, v1);
+}
+
+test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
+    const testing = std.testing;
+    const plugin_cfg = @import("../plugin/config.zig");
+    const plugin_drv = @import("../plugin/driver.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var binding = plugin_cfg.Binding{ .table = undefined, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_drv.Bound = .{ .table = undefined, .model = undefined };
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.s = s;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
+
+    const eos = [_]u32{2};
+    const tok_i32: i32 = 2;
+    const shape = [_]c_int{1};
+    const logits_shape = [_]c_int{ 1, 1, 4 };
+    var logits_buf = [_]f32{ 0, 0, 1, 0 };
+    var gen: Generator = undefined;
+    gen.penalty_counts = .{};
+    gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
+    gen.done = false;
+    gen.sampling = .{};
+    gen.logprobs_n = 0;
+    gen.step = 1;
+    gen.max_tokens = 10;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    const clock = @import("../../../sdk/testing/clock.zig");
+    var clk = clock.Frozen.init(std.testing.io);
+    gen.timer = io_util.Stopwatch.init(clk.io());
+    gen.generated_ids = .empty;
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    gen.has_pending_token = true;
+    gen.pending_token = mlx.mlx_array_new_data(&tok_i32, &shape, 1, .int32);
+    gen.has_pending_logits = true;
+    gen.pending_logits = mlx.mlx_array_new_data(&logits_buf, &logits_shape, 3, .float32);
+    defer if (gen.has_pending_logits) {
+        _ = mlx.mlx_array_free(gen.pending_logits);
+    };
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    try testing.expectEqual(Entry.done, try enter(&gen, testing.allocator));
+    try testing.expect(gen.done);
+    try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
+    try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 }

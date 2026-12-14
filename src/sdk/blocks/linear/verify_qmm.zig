@@ -525,6 +525,19 @@ pub fn verifyQmm(
     bits: u32,
     group_size: u32,
 ) !?mlx.mlx_array {
+    return verifyQmmProjected(s, x, w, sc, bi, bits, group_size, false);
+}
+
+pub fn verifyQmmProjected(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    bits: u32,
+    group_size: u32,
+    solo_verify: bool,
+) !?mlx.mlx_array {
     if (!verifyQmmEnabled() or !mlx.streamIsGpu(s)) return null;
     // The plain-SIMD split-K/msg kernels carry byte-addressed 5/6/8-bit unpack,
     // but mixed-width adoption remains restricted to measured width/shape
@@ -569,9 +582,12 @@ pub fn verifyQmm(
     };
     switch (lane) {
         .none => return null,
-        // NAX m16 tile (M5-class): M 8..16 by default — past the plain-SIMD
-        // register cliff. Construction stays strictly behind the probe.
-        .nax => return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, vqmmTileRows(tile, m), K, N, xd, xsh),
+        .nax => {
+            // Eight solo GDN rows fill a native tile without padding or slicing.
+            const compact = solo_verify and m == 8 and bits == 8 and K == 2048 and N == 8192;
+            const rows = if (compact) m else vqmmTileRows(tile, m);
+            return try runVerifyQmmNax(s, x, w, sc, bi, bits, group_size, m, rows, K, N, xd, xsh);
+        },
         // Huge-N (lm_head class): the tiny-tile split-K grid thrashes the
         // scheduler there (measured 2.1x stock at M=4) — route through the
         // wide multi-simdgroup tile instead (2-column tile at M=7).
@@ -635,6 +651,9 @@ var vqmm_splitk_cfgs = KernelCfgCache(VqmmSplitkKey, 1, 64){};
 
 const VQMM_MSG_NSG: c_int = 8; // simdgroups per threadgroup (their sweep winner)
 
+const VqmmMsgKey = struct { m: c_int, n: c_int, gs: u32, bits: u32, dtype: mlx.mlx_dtype };
+var vqmm_msg_cfgs = KernelCfgCache(VqmmMsgKey, 1, 32){};
+
 pub fn runVerifyQmmMsg(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -652,18 +671,23 @@ pub fn runVerifyQmmMsg(
     const K_arr = cachedScalarInt(K);
     const N_arr = cachedScalarInt(N);
 
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    const y_shape = [_]c_int{ m, N };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
-    const cols: c_int = vqmmMsgBn(m) * VQMM_MSG_NSG;
-    const tg_count: c_int = @divTrunc(N + cols - 1, cols); // in-kernel n0 guard covers the tail
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * VQMM_MSG_NSG, tg_count, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32 * VQMM_MSG_NSG, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", VQMM_MSG_NSG));
+    const key = VqmmMsgKey{ .m = m, .n = N, .gs = group_size, .bits = bits, .dtype = xd };
+    const config = if (vqmm_msg_cfgs.get(key)) |hit| hit[0] else blk: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const y_shape = [_]c_int{ m, N };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
+        const cols: c_int = vqmmMsgBn(m) * VQMM_MSG_NSG;
+        const tg_count: c_int = @divTrunc(N + cols - 1, cols); // in-kernel n0 guard covers the tail
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * VQMM_MSG_NSG, tg_count, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * VQMM_MSG_NSG, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", xd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(group_size)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", VQMM_MSG_NSG));
+        vqmm_msg_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
     const inputs_arr = [_]mlx.mlx_array{ x, w, sc, bi, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);

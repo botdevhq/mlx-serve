@@ -10,7 +10,6 @@ const Trunk = @import("../trunk.zig").Trunk;
 const ple = @import("../ple.zig");
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const SSMCacheEntry = @import("../../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
-const splitSpecCaptures = @import("../../../engines/mlx/ssm/entry.zig").splitSpecCaptures;
 const ssmFreeSpecCapture = @import("../../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const group = @import("../../../engines/mlx/ssm/group.zig");
 const sliceBatchRows = @import("../../../engines/mlx/batched/layered.zig").sliceBatchRows;
@@ -26,14 +25,13 @@ pub fn forwardMoeBatchedDecode(self: *Trunk, next_tokens: []const u32, ctxs: []c
         decode_logged = true;
         log.info("[batched] gdn batched decode engaged (slots={d})\n", .{next_tokens.len});
     }
-    const token_buf = try self.allocator.alloc(i32, next_tokens.len);
-    defer self.allocator.free(token_buf);
-    for (next_tokens, 0..) |t, i| token_buf[i] = @intCast(t);
-    const token_arr = mlx.mlx_array_new_data(token_buf.ptr, &[_]c_int{ @intCast(next_tokens.len), 1 }, 2, .int32);
+    // Token ids are non-negative int32 values. MLX copies the data before returning.
+    for (next_tokens) |id| std.debug.assert(id <= std.math.maxInt(i32));
+    const token_arr = mlx.mlx_array_new_data(next_tokens.ptr, &[_]c_int{ @intCast(next_tokens.len), 1 }, 2, .int32);
     defer _ = mlx.mlx_array_free(token_arr);
     var hidden = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hidden);
-    const logits = try self.forwardMoeBatchedRows(token_arr, ctxs, rope_offsets, false, if (hidden_rows != null) &hidden else null, null);
+    const logits = try self.forwardMoeBatchedRows(token_arr, ctxs, rope_offsets, next_tokens, if (hidden_rows != null) &hidden else null, null);
     defer _ = mlx.mlx_array_free(logits);
     if (hidden_rows) |out| out.* = try sliceBatchRows(self.allocator, self.s, hidden, next_tokens.len);
     return sliceBatchRows(self.allocator, self.s, logits, next_tokens.len);
@@ -48,10 +46,11 @@ pub fn forwardMoeBatchedVerify(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []c
         verify_rows_logged = rows;
         log.info("[batched] gdn batched verify engaged (slots={d}, width={d})\n", .{ ctxs.len, width });
     }
-    return self.forwardMoeBatchedRows(token_arr, ctxs, rope_offsets, true, hidden_last, hidden_all);
+    return self.forwardMoeBatchedRows(token_arr, ctxs, rope_offsets, null, hidden_last, hidden_all);
 }
 
-pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, capture_ssm: bool, hidden_last: ?*mlx.mlx_array, hidden_all: ?*mlx.mlx_array) !mlx.mlx_array {
+pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, decode_ids: ?[]const u32, hidden_last: ?*mlx.mlx_array, hidden_all: ?*mlx.mlx_array) !mlx.mlx_array {
+    const capture_ssm = decode_ids == null;
     self.fwd_gen +%= 1;
     const N: c_int = @intCast(ctxs.len);
     std.debug.assert(ctxs.len == rope_offsets.len);
@@ -69,8 +68,12 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
     defer _ = mlx.mlx_array_free(rope_offset_arr);
 
     // Each linear (and PLE) layer's per-slot state merged into one batch-N entry; `batchedGdnReady` gates on every
-    // slot carrying it.
-    const persist = self.persistent_group_state_override orelse true;
+    // slot carrying it. A verify pass (`capture_ssm`) always splits back so partial-accept rollbacks mutate per-slot
+    // entries without leaving a stale group binding.
+    const persist = !capture_ssm and (self.persistent_group_state_override orelse true);
+    if (!persist and self.ssm_group.live) {
+        for (ctxs) |ctx| try self.ssmGroupRelease(ctx);
+    }
     self.ssm_group.allocator = self.allocator;
     const stable = persist and self.ssm_group.live and self.ssm_group.matches(ctxs);
     var kinds_buf: []group.SsmMergeKind = &.{};
@@ -114,20 +117,48 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         ple.discardDeferredPle(self, &bctx);
         _ = mlx.mlx_array_free(logits);
     }
-    try ple.flushDeferredPle(self, &bctx);
+    if (decode_ids) |ids| try ple.flushDecodePle(self, &bctx, ids) else try ple.flushDeferredPle(self, &bctx);
+    try asyncEvalQsaHistory(self, ctxs, logits);
 
     if (persist) {
-        if (capture_ssm) {
-            for (merged, 0..) |*m, li| {
-                if (!kinds[li].linear and !kinds[li].ple) continue;
-                for (ctxs, 0..) |c, i| try splitSpecCaptures(self.s, m, &c.ssm_entries.?[li], i);
-            }
-        }
         if (!stable) group.ssmBindSlotRefs(&self.ssm_group, ctxs);
     } else {
         try group.ssmSplitAll(self.s, merged, ctxs, kinds);
     }
     return logits;
+}
+
+/// Schedule evaluation of the per-slot QSA key ring and pooled-block updates created during
+/// `forwardQwen4With`. While `kv <= budget + ratio - 1`, `qsaMaskBatched` returns a null mask so
+/// `logits` has no dependency on these arrays; without an explicit eval they chain lazy graphs
+/// across batched decode steps until Metal hits its 499k resource limit.
+pub fn asyncEvalQsaHistory(self: *const Trunk, ctxs: []const *ForwardCtx, extra: mlx.mlx_array) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var count: usize = 0;
+    for (self.moe_layers, 0..) |*lw, li| {
+        // Skip linear (GDN) and PLE layers: only full-attention (QSA) layers own QSA history
+        // (`qsa_key_buf`, `qsa_pooled*`); PLE layers store their conv window in `entry.aux_state`,
+        // which `ssm_group` merges and evaluates on its own path.
+        if (lw.is_linear or lw.ple != null) continue;
+        for (ctxs) |sc| {
+            const entries = sc.ssm_entries orelse continue;
+            if (li >= entries.len) continue;
+            const e = &entries[li];
+            inline for (.{ e.qsa_key_buf, e.aux_state, e.qsa_pooled_buf, e.qsa_pooled }) |arr| {
+                if (arr.ctx != null) {
+                    _ = mlx.mlx_vector_array_append_value(vec, arr);
+                    count += 1;
+                }
+            }
+        }
+    }
+    if (extra.ctx != null) {
+        _ = mlx.mlx_vector_array_append_value(vec, extra);
+        count += 1;
+    }
+    if (count == 0) return;
+    try mlx.check(mlx.mlx_async_eval(vec));
 }
 
 /// Can these slots take one batched tick? Every slot must carry live state on every linear layer and its PLE
@@ -153,7 +184,7 @@ pub fn ssmGroupRelease(self: *Trunk, ctx: *ForwardCtx) !void {
 }
 
 pub fn ssmGroupDrop(self: *Trunk, entries: []SSMCacheEntry) void {
-    group.ssmGroupDropMember(&self.ssm_group, self.s, entries) catch {};
+    group.ssmGroupDropMember(&self.ssm_group, entries) catch {};
 }
 
 /// One layer's per-slot recurrent state merged into a batch-N entry.

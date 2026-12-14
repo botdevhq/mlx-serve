@@ -32,17 +32,13 @@ pub const table = Adapter(bridge, std.heap.smp_allocator).table;
 /// The context a sequence gets when the host names none.
 pub const default_context: u32 = 8192;
 
-/// Every GGUF whose header does not route to ds4 (`engine_pick.preferredEngine`).
+/// Every file with a readable GGUF header.
 pub fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
     var info = engine_pick.readFromFile(io, std.heap.smp_allocator, abi.items(u8, model_dir)) catch {
         out.* = abi.Verdict.refuse(.unsupported, "not a GGUF file: the llama.cpp engine opens a .gguf");
         return false;
     };
-    defer info.deinit(std.heap.smp_allocator);
-    if (engine_pick.preferredEngine(info) != .llama) {
-        out.* = abi.Verdict.refuse(.unsupported, "a ds4 GGUF: its header routes to the ds4 engine");
-        return false;
-    }
+    info.deinit(std.heap.smp_allocator);
     return true;
 }
 
@@ -67,7 +63,14 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .token_bytes = tokenBytes,
             .chat_template = chatTemplate,
             .render = null,
+            .context_for = contextFor,
         };
+
+        /// The sequence `open` gives `o`, before any open.
+        fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+            out.* = if (o.context > 0) o.context else default_context;
+            return .{};
+        }
 
         const State = struct {
             book: Book,
@@ -492,7 +495,7 @@ const FakeBridge = struct {
 
 const Fake = Adapter(FakeBridge, testing.allocator);
 
-/// A file whose GGUF header routes to llama.cpp, in `tmp`; returns its absolute path in `buf`.
+/// A GGUF header file in `tmp`; returns its absolute path in `buf`.
 fn llamaGguf(tmp: *std.testing.TmpDir, buf: []u8) ![]const u8 {
     const header = try engine_pick.buildHeader(testing.allocator, &.{.{ .key = "general.architecture", .value = .{ .str = "qwen3" } }});
     defer testing.allocator.free(header);
@@ -519,14 +522,6 @@ test "llama adapter: probe reads the GGUF header" {
     const path = try llamaGguf(&tmp, &buf);
     var v: abi.Verdict = .{};
     try testing.expect(probe(abi.span(u8, path), .{}, &v));
-    const ds4 = try engine_pick.buildHeader(testing.allocator, &.{
-        .{ .key = "general.architecture", .value = .{ .str = "deepseek4" } },
-        .{ .key = "deepseek4.attention.output_lora_rank", .value = .{ .u32_v = 1024 } },
-    });
-    defer testing.allocator.free(ds4);
-    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = ds4 });
-    try testing.expect(!probe(abi.span(u8, path), .{}, &v));
-    try testing.expect(std.mem.indexOf(u8, abi.items(u8, v.why), "ds4") != null);
     try testing.expect(!probe(abi.span(u8, "/nonexistent/m.gguf"), .{}, &v));
 }
 
@@ -645,6 +640,36 @@ test "llama adapter: the contract holds on a real GGUF" {
     const path = realGguf() orelse return error.SkipZigTest;
     const R = Adapter(bridge, testing.allocator);
     try contract.run(&R.table, .{ .model_dir = path, .model_type = "gguf", .config_json = "", .prompt = &.{ 1, 2, 3 }, .settings_json = "{\"seqs\":4}", .timeout_ms = 120_000, .gate_ms = 10_000 });
+}
+
+test "llama adapter: the contract holds on a real GGUF drafting with an MTP head" {
+    // The draft round feeds the trunk's NextN hidden as the batch's STATE embedding; llama.cpp asserts
+    // (and takes the process down) when a draft graph is handed none.
+    if (!build_options.llama_engine) return error.SkipZigTest;
+    const path = realGguf() orelse return error.SkipZigTest;
+    const R = Adapter(bridge, testing.allocator);
+    try contract.run(&R.table, .{ .model_dir = path, .model_type = "gguf", .config_json = "", .prompt = &.{ 1, 2, 3 }, .settings_json = "{\"seqs\":1,\"mtp_drafts\":2}", .timeout_ms = 120_000, .gate_ms = 10_000 });
+}
+
+test "llama bridge: a channel marker renders its text and end of generation renders nothing on a real GGUF" {
+    if (!build_options.llama_engine) return error.SkipZigTest;
+    const path = realGguf() orelse return error.SkipZigTest;
+    const engine = try bridge.LlamaEngine.open(testing.allocator, path, .{});
+    defer engine.close();
+    const eos = try engine.detokenizeOne(testing.allocator, engine.eosToken());
+    defer testing.allocator.free(eos);
+    try testing.expectEqualStrings("", eos);
+    var checked: usize = 0;
+    for ([_][]const u8{ "<|end_message|>", "<|content_text|>", "<think>", "</think>", "<|channel>" }) |marker| {
+        const ids = try engine.tokenizeText(testing.allocator, marker, false);
+        defer testing.allocator.free(ids);
+        if (ids.len != 1 or engine.isEog(ids[0])) continue;
+        const piece = try engine.detokenizeOne(testing.allocator, ids[0]);
+        defer testing.allocator.free(piece);
+        try testing.expectEqualStrings(marker, piece);
+        checked += 1;
+    }
+    if (checked == 0) return error.SkipZigTest;
 }
 
 test "llama adapter: greedy tokens equal the plain bridge sequence on a real GGUF" {

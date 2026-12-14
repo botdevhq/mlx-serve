@@ -13,12 +13,14 @@ const testing = std.testing;
 /// The kwargs strings MOVE to the freshly loaded `chat_config` (same allocator).
 /// `mtp_flag` false (`--no-mtp`) stamps the head off unless the model overrides it.
 pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *model_settings.Override, mtp_flag: bool) void {
+    config.settings_key = settingsKey(o.*);
     config.ctx_override = o.ctx_size orelse 0;
     config.kv_quant_override = o.kv_quant;
     config.mtp_override = o.mtp orelse if (mtp_flag) null else false;
     config.mtp_acceptance_override = o.mtp_acceptance;
     config.mtp_greedy_tail_override = o.mtp_greedy_tail;
     config.int8_prefill_override = o.int8_prefill;
+    config.qwen4_w8a8_override = o.qwen4_w8a8;
     config.lm_head_mxfp8_override = o.lm_head_mxfp8;
     config.ane_override = o.aneChoice();
     config.stream_experts_override = o.stream_experts;
@@ -26,6 +28,13 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     o.drafter = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
     o.chat_template_kwargs = null;
+}
+
+/// The model's whole settings entry as one hash: every field, so a setting added later joins the load key.
+pub fn settingsKey(o: model_settings.Override) u64 {
+    var h = std.hash.Wyhash.init(0);
+    @import("served_context.zig").hashAll(&h, o);
+    return h.final();
 }
 
 // ── tests ──

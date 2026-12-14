@@ -30,10 +30,6 @@ pub const DrafterStepResult = struct {
     tokens: []const u32,
     /// Number of *drafted* tokens accepted (excludes always-accepted t1).
     accepted_tokens: u32,
-    /// True when the single returned token was deliberately committed as a
-    /// reasoning/protocol boundary token (so `publishSpeculativeBlock` must
-    /// still deliver it even if the checkpoint's atomic closer overlaps an EOS id).
-    skip_eos_check: bool = false,
 };
 
 /// Drafter-assisted decode step. Mirrors `nextPld` but the draft comes

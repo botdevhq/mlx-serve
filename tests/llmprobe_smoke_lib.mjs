@@ -14,18 +14,18 @@ import { join } from "node:path";
 // ── families ───────────────────────────────────────────────────────────────
 
 /** Architectures the Zig MLX path serves (`model_discovery.supported_model_types`
- *  minus the engine-served and non-chat ones). GGUF routes to llama.cpp/ds4 and
+ *  minus the engine-served and non-chat ones). GGUF routes to llama.cpp and
  *  is deliberately out of scope. */
 const MLX_CHAT_ARCHS = new Set([
   "gemma3", "gemma4", "gemma4_unified",
   "qwen2", "qwen3", "qwen3_5", "qwen3_5_moe", "qwen3_moe", "qwen3_next",
-  "llama", "mistral", "lfm2", "nemotron_h", "hy_v3",
+  "llama", "mistral", "lfm2", "nemotron_h",
   // Ling-3.0-flash. Its MoE-ness comes from `is_moe` (the arch name carries no
   // `_moe` suffix), so familyKey lands it on `bailing_hybrid-moe` and it
   // inherits the MoE rules: MTP + drafter default OFF. Note the mirror is
   // 68.5 GB against SMOKE_MAX_GB's 60 default, so it needs the cap raised.
   "bailing_hybrid",
-  "lfm2_moe", "lfm2_vl", "laguna", "inkling_mm_model", "muse_glimmer", "spark2_5", "qwen4_exp",
+  "lfm2_moe", "lfm2_vl", "laguna", "inkling2_loop", "muse_glimmer", "spark2_5", "qwen4_exp",
 ]);
 
 /** Speculative drafters exist for Gemma 4 only (`drafter.zig` cross-attends

@@ -62,6 +62,12 @@ pub const LoadParams = struct {
     /// checkpoint. `drafter_dir == ""` stopped meaning "off" the moment a
     /// checkpoint could carry its own, so the opt-out needs its own bit.
     no_drafter: bool = false,
+    /// `--no-batched-decode`: one request decodes at a time per model, each on
+    /// the serial single-slot path — greedy output is deterministic however
+    /// many clients arrive together.
+    no_batched_decode: bool = false,
+    /// `--cache-transfer` / `--cache-transfer-key-file`: each load hashes its pack (`pack_identity`) for peers.
+    cache_transfer: bool = false,
     /// Auto-load the Qwen native MTP sidecar when the model dir ships one.
     mtp_enabled: bool = true,
     mtp_head_kv_quant: bool = false,
@@ -136,19 +142,6 @@ pub const LoadParams = struct {
     /// `config`/`tok`/`chat_config` are stubs (the engine owns the real tokenizer + chat template); they still move
     /// onto the entry so server-side reads of `lm.config.?` keep working.
     gguf: ?GgufRoute = null,
-    /// SSD weight-streaming for the ds4 engine (issue #39): stream experts from
-    /// disk instead of requiring the full model resident in RAM.
-    ds4_ssd_streaming: bool = false,
-    /// Auto-load the ds4 MTP draft head (found beside the model) for speculative
-    /// decode. Default on; forced off when `ds4_ssd_streaming` (ds4 refuses the
-    /// combination). `--no-ds4-mtp` disables it.
-    ds4_mtp: bool = true,
-    /// Select ds4's DSpark runtime when the auto-found support GGUF carries
-    /// DSpark stages (`--dspark`, the same flag that opts the NATIVE dsv4
-    /// engine into its draft stages). Off by default — the engine loads the
-    /// stages but keeps target-only decode. Requires `ds4_mtp` (the sidecar
-    /// is the support model).
-    ds4_dspark: bool = false,
     /// Headless boot: skip the startup load entirely and run the inference
     /// loop idle. The registry holds discovery stubs (or nothing); the first
     /// model — chat or media — loads on demand via `/v1/load-model`. `entry`/
@@ -161,7 +154,7 @@ pub const LoadParams = struct {
     /// The --ctx-size launch flag (0 = unset). Cold-loaded GGUF entries have
     /// no config.json to size their context from, so `preloadCpuState` sizes
     /// the stub config with this — same rule as the startup GGUF paths
-    /// (llama: ctx or 8192; ds4: clampSessionCtx). MLX cold loads read their
+    /// (llama: ctx or 8192). MLX cold loads read their
     /// own config.json and ignore it.
     ctx_size: u32 = 0,
 };
@@ -187,6 +180,10 @@ pub const SubmitParams = struct {
     max_tokens: u32,
     timeout_ns: u64 = 0,
     enable_pld: bool = false,
+    /// Recall lane: the request's peer is loopback. Keyed/LAN peers keep it
+    /// false — they never read or write the shared record unless the
+    /// operator started the server with --recall-shared.
+    recall_loopback: bool = false,
     enable_drafter: bool = false,
     drafter: ?*handles.DrafterModel = null,
     /// DFlash assistant for this model. Rides the SAME `enable_drafter`
@@ -205,6 +202,8 @@ pub const SubmitParams = struct {
     /// instead of dequant + dense SDPA. No effect when the cache scheme
     /// isn't `.affine`. Default false → unchanged behavior.
     kv_attn_fused: bool = false,
+    /// Packed KV reads on open draft verifies when `kv_attn_fused` is false (plugin verify crossover).
+    kv_attn_verify_fused: bool = false,
     /// Vision embeddings spliced at image-token positions during prefill.
     /// Ownership transferred to the slot; freed on slot.deinit.
     vision_embeddings: ?mlx.mlx_array = null,
@@ -212,6 +211,8 @@ pub const SubmitParams = struct {
     media: []const MediaSpan = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
+    /// Optional `X-Session-Key` tag (0 = none): tags the module entries the request commits.
+    session: u64 = 0,
     /// A prefix cache of the request's own, in place of the model's (a warm request leaves the model's untouched).
     prefix_cache: ?*handles.HotPrefixCache = null,
     client: metrics_mod.Client = .other,
@@ -228,6 +229,9 @@ pub const SubmitParams = struct {
     prompt_logprobs: bool = false,
     /// Directional ablation; the prefix cache keys a module-owned model's entries by it and is otherwise skipped.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,
+    /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
+    /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
+    adapter_id: u64 = 0,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     /// Wave 1.A: per-request override of the process-default KV-cache quant

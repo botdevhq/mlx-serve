@@ -14,11 +14,12 @@ const http_server = @import("server.zig");
 
 const Conn = @import("conn.zig").Conn;
 const AdmissionBill = @import("../../abi/engine.zig").Bill;
-const PROMPT_LOGPROBS_UNAVAILABLE_MSG = @import("../api/completions.zig").PROMPT_LOGPROBS_UNAVAILABLE_MSG;
+const routes = @import("server_root").http_routes;
+const PROMPT_LOGPROBS_UNAVAILABLE_MSG = routes.completions_api.PROMPT_LOGPROBS_UNAVAILABLE_MSG;
 const sendResponse = @import("respond.zig").sendResponse;
 const jsonEscape = @import("../api/format.zig").jsonEscape;
-const sendAnthropicErrorWithReason = @import("../api/anthropic.zig").sendAnthropicErrorWithReason;
-const sendAnthropicEvent = @import("../api/anthropic.zig").sendAnthropicEvent;
+const sendAnthropicErrorWithReason = routes.anthropic_api.sendAnthropicErrorWithReason;
+const sendAnthropicEvent = routes.anthropic_api.sendAnthropicEvent;
 const sendResponsesEvent = @import("../api/responses/events.zig").sendResponsesEvent;
 const engine_requests = @import("../engines/refusal.zig");
 
@@ -33,6 +34,10 @@ pub fn slotFailure(slot: *Stream) anyerror {
         return error.PrefillDoesNotFit;
     }
     if (slot.errorNameIs("PromptLogprobsUnavailable")) return error.PromptLogprobsUnavailable;
+    if (slot.errorNameIs("PromptPastServedContext")) {
+        context_refusal = if (slot.refused_bill) |b| .{ .tokens = b[0], .ctx = b[1] } else .{ .tokens = slot.prompt_len, .ctx = 0 };
+        return error.PromptPastServedContext;
+    }
     if (slot.errorIsMemory()) return error.GenerationOutOfMemory;
     if (slot.errorNameIs("DistWorkerLeft")) return error.DistWorkerLeft;
     return error.GenerationFailed;
@@ -60,6 +65,8 @@ const PREFILL_NOFIT_MSG = "This prompt does not fit in GPU memory even after fre
 /// The figures of the `PrefillDoesNotFit` this connection thread last drained, read once by
 /// `mapGenerationError`: the error name alone cannot carry them past `slotFailure`.
 threadlocal var prefill_refusal: ?struct { tokens: usize, needed: u64, available: u64 } = null;
+/// The figures of the `PromptPastServedContext` this connection thread last drained (a runtime's own refusal).
+threadlocal var context_refusal: struct { tokens: usize, ctx: usize } = .{ .tokens = 0, .ctx = 0 };
 
 /// `PREFILL_NOFIT_MSG` with the figures the refusal compared, worded like the guard's 400 so a client
 /// reads both refusals the same way. The bare message when no figures were drained.
@@ -146,6 +153,14 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "server_error",
             .anthropic_type = "overloaded_error",
             .message = "Server is shutting down",
+        },
+        // A runtime refused a prompt past what it serves: the same 400 as the host's own overflow check.
+        error.PromptPastServedContext => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = contextOverflowMessage(buf, context_refusal.tokens, context_refusal.ctx),
         },
         error.GenerationFailed => .{
             .status_line = "500 Internal Server Error",
@@ -408,13 +423,17 @@ pub fn countRejected() void {
     if (http_server.g_metrics) |m| m.recordRejected();
 }
 
+/// The 400 for a prompt longer than the model's served context; the app parses the leading sentence.
 pub fn contextOverflowMessage(buf: []u8, prompt_tokens: usize, ctx: usize) []const u8 {
     return std.fmt.bufPrint(
         buf,
-        "Prompt exceeds maximum context length: {d} tokens requested, {d} available",
+        "Prompt exceeds maximum context length: {d} tokens requested, {d} available (the model's served context; change it with --ctx-size / --memory-preset)",
         .{ prompt_tokens, ctx },
     ) catch "Prompt exceeds maximum context length";
 }
+
+/// What `contextOverflowMessage` writes into.
+pub const OverflowBuf = [256]u8;
 
 pub fn sendErrorResponse(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, err_type: []const u8, message: []const u8, code: ?u32) !void {
     return sendErrorResponseWithReason(allocator, stream, status, err_type, message, code, null);
@@ -424,6 +443,18 @@ pub fn sendErrorResponseWithReason(allocator: std.mem.Allocator, stream: *Conn, 
     const body = try buildErrorResponseBody(allocator, err_type, message, code, reason);
     defer allocator.free(body);
     try sendResponse(stream, status, "application/json", body);
+}
+
+/// The 400 for a model that cannot serve this route. After an unknown-id fallback the client already named the
+/// right kind of model, so `message`'s advice about the default would mislead: name the id that is missing instead.
+pub fn sendWrongModel(allocator: std.mem.Allocator, stream: *Conn, message: []const u8, code: ?u32) !void {
+    var buf: [768]u8 = undefined;
+    return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", wrongModelMessage(&buf, stream.fallback_from, message), code);
+}
+
+fn wrongModelMessage(buf: []u8, fallback_from: ?[]const u8, message: []const u8) []const u8 {
+    const id = fallback_from orelse return message;
+    return std.fmt.bufPrint(buf, "Model \"{s}\" is not registered on this server, and the default model it fell back to cannot serve this request. GET /v1/models lists the registered ids; POST /v1/models/rescan adds a model downloaded after the server started.", .{id}) catch message;
 }
 
 pub fn buildErrorResponseBody(allocator: std.mem.Allocator, err_type: []const u8, message: []const u8, code: ?u32, reason: ?[]const u8) ![]u8 {
@@ -624,13 +655,13 @@ test "a streaming fault answers with the SAME mapped error a non-streaming one d
 
 test "contextOverflowMessage: the 400 names both counts so a client can act on it" {
     const t = std.testing;
-    var buf: [160]u8 = undefined;
+    var buf: OverflowBuf = undefined;
 
     // The counts ARE the feature: without them a client can only say "too
     // long", and our own app can't offer "raise the context to N" — which is
     // the one action that fixes it.
     const msg = contextOverflowMessage(&buf, 4108, 4096);
-    try t.expectEqualStrings("Prompt exceeds maximum context length: 4108 tokens requested, 4096 available", msg);
+    try t.expectEqualStrings("Prompt exceeds maximum context length: 4108 tokens requested, 4096 available (the model's served context; change it with --ctx-size / --memory-preset)", msg);
 
     // Legacy prefix preserved verbatim — APIError.looksLikeContextOverflow and
     // every third-party client key on this exact phrase.
@@ -639,6 +670,16 @@ test "contextOverflowMessage: the 400 names both counts so a client can act on i
     // No quotes or control bytes, so the message is safe to drop into a JSON
     // error body without escaping (the appendJsonString class).
     for (msg) |c| try t.expect(c >= 0x20 and c != '"' and c != '\\');
+}
+
+test "a runtime's refusal past its served context is the overflow 400 with both numbers, not a 500" {
+    const t = std.testing;
+    var buf: [320]u8 = undefined;
+    context_refusal = .{ .tokens = 300_000, .ctx = 262_144 };
+    const w = mapGenerationError(error.PromptPastServedContext, &buf);
+    try t.expectEqual(@as(u32, 400), w.code);
+    try t.expect(std.mem.startsWith(u8, w.message, "Prompt exceeds maximum context length: 300000 tokens requested, 262144 available"));
+    try t.expect(std.mem.indexOf(u8, w.message, "--ctx-size / --memory-preset") != null);
 }
 
 test "contextOverflowMessage: a buffer too small falls back rather than sending nothing" {
@@ -758,4 +799,19 @@ test "shutdown maps to a 503 anthropic overloaded_error" {
     const body = try buildAnthropicStreamError(t.allocator, w);
     defer t.allocator.free(body);
     try t.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server is shutting down\"}}", body);
+}
+
+test "a wrong-model 400 after an unknown-id fallback names the id, not the default's shortcoming" {
+    const t = std.testing;
+    var buf: [768]u8 = undefined;
+    const own = "This model does not transcribe audio: target a Qwen3-ASR model";
+    try t.expectEqualStrings(own, wrongModelMessage(&buf, null, own));
+    const msg = wrongModelMessage(&buf, "org/Not-Downloaded-ASR", own);
+    try t.expect(std.mem.indexOf(u8, msg, "\"org/Not-Downloaded-ASR\" is not registered") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "GET /v1/models") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "POST /v1/models/rescan") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "Qwen3-ASR") == null);
+    // An id too long for the buffer still gets the default's own message rather than none.
+    const long: [1024]u8 = @splat('x');
+    try t.expectEqualStrings(own, wrongModelMessage(&buf, &long, own));
 }

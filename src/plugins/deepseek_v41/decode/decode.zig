@@ -1,5 +1,5 @@
-//! DeepSeek-V4.1's decode kernels, one file a kernel (`~/plans/dsv41-decode-kernels-spec.md`): a layer's 1..6 rows in
-//! about ten dependent launches, each at its weights' byte floor. What their tests and ubenches share lives here.
+//! DeepSeek-V4.1's decode kernels, one file a kernel (`~/plans/dsv41-decode-kernels-spec.md`): a layer's rows (up to
+//! `max_rows`) in about ten dependent launches, each at its weights' byte floor. What their tests and ubenches share lives here.
 
 const std = @import("std");
 const env = @import("../../../env.zig");
@@ -16,53 +16,15 @@ pub const wo_a = @import("wo_a.zig");
 pub const ffn_in = @import("ffn_in.zig");
 pub const moe_up = @import("moe_up.zig");
 pub const moe_fp4 = @import("moe_fp4.zig");
-pub const hybrid_fused = @import("hybrid_fused.zig");
-pub const vexact_qmv = @import("vexact_qmv.zig");
-pub const dspark_delta = @import("dspark_delta.zig");
 pub const moe_down = @import("moe_down.zig");
 
 const dsv41 = @import("../deepseek_v41.zig");
 
 const A = mlx.mlx_array;
 
-/// The most rows a decode kernel serves in one launch: a plain step, or a DSpark verify block.
-pub const max_rows = 8;
-
-/// Most plain-decode slots `--exact-batch --exact-batch-max` can fuse in one pass (2..16).
-/// Solo verify / DSpark stays capped at `max_rows` (8); 9..16 only engages when explicitly opted in.
-pub const exact_batch_max_rows = 16;
-
-/// Effective row cap for exact-batch-capable decode kernels: identical to `rowsCap()` unless
-/// `--exact-batch` + `--exact-batch-max 9..16` or `--exact-group-verify` is active alongside `--dec-rows 8` (or in tests).
-pub fn exactBatchRowsCap() usize {
-    const cap = rowsCap();
-    if (cap < max_rows) return cap;
-    const grp = env.one(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY);
-    if (!grp and !env.one(.MLX_SERVE_DSV41_EXACT_BATCH)) return cap;
-    const fallback = if (grp) exact_batch_max_rows else cap;
-    const v = env.span(.MLX_SERVE_DSV41_EXACT_BATCH_MAX) orelse return fallback;
-    const n = std.fmt.parseInt(usize, v, 10) catch return fallback;
-    return std.math.clamp(n, cap, exact_batch_max_rows);
-}
-
-/// Rows the fused decode kernels serve (`--dec-rows`, 1..`max_rows`): 6 unless set, today's served range, so a build
-/// with `max_rows` 8 runs today's kernels at 1-6 rows and the op chain past them. Unit tests serve all of `max_rows`.
-/// Read once.
-pub fn rowsCap() usize {
-    const S = struct {
-        var cap: usize = 0;
-    };
-    if (env.requestOverridden()) return rowsCapNow();
-    if (S.cap == 0) S.cap = rowsCapNow();
-    return S.cap;
-}
-
-fn rowsCapNow() usize {
-    const dflt: usize = if (@import("builtin").is_test) max_rows else 6;
-    const v = env.span(.MLX_SERVE_DSV41_DEC_ROWS);
-    return if (v) |t| std.math.clamp(std.fmt.parseInt(usize, t, 10) catch dflt, 1, max_rows) else dflt;
-}
-pub const exact_batch_max: usize = 16;
+/// The most rows a decode kernel serves in one launch: a plain step, or a DSpark verify block (the mxfp4 MoE takes a
+/// tensor rank's whole batch, `moe_fp4.max_rows`).
+pub const max_rows = 6;
 
 /// What this machine streams from memory in practice (a plain reduction on the M5 Ultra), bytes a microsecond.
 pub const stream_bytes_per_us: f64 = 1.065e6;
@@ -254,5 +216,5 @@ test "dsv41 dec ubench: a tensor sum's GPU-CPU-GPU hand-off without the network 
 test {
     _ = fixture;
     _ = @import("exact_test.zig");
-    inline for (.{ in_proj, wq_b, idx_score, topk, attn, wo_a, ffn_in, moe_up, moe_down, vexact_qmv }) |k| _ = k;
+    inline for (.{ in_proj, wq_b, idx_score, topk, attn, wo_a, ffn_in, moe_up, moe_down }) |k| _ = k;
 }

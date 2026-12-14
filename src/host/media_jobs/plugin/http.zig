@@ -11,6 +11,8 @@ const gen = @import("../gen.zig");
 const sse = @import("../sse.zig");
 const media_progress = @import("../../../sdk/media/progress.zig");
 const log = @import("../../../sdk/util/log.zig");
+const io_util = @import("../../../sdk/util/io_util.zig");
+const wav_mod = @import("../../../sdk/media/wav.zig");
 const server_mod = @import("../../http/server.zig");
 const engine = @import("engine.zig");
 const Engine = engine.Engine;
@@ -20,7 +22,11 @@ const Conn = server_mod.Conn;
 /// Serves `route` on `e`'s table; the response (or nothing, when the client left) is written to `conn`.
 pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8) !void {
     const t = e.table;
+    // A job that waited in the queue may have lost its client already: it never reaches the GPU.
+    if (conn.peerClosed()) return logLeft(t, " before the job started");
     if (routeHint(e, route)) |hint| return gen.sendError(conn, 400, hint);
+    const pcm = route == .speech and wantsPcm(allocator, body);
+    if (pcm and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
 
     var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
     var scales: [lora_mod.MAX_LORAS]f32 = undefined;
@@ -37,7 +43,12 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
         var loras: [lora_mod.MAX_LORAS]abi.Lora = undefined;
         for (path_bufs[0..n], scales[0..n], loras[0..n]) |p, s, *l| l.* = .{ .path = .of(p), .scale = s };
         const v = set(e.handle, .of(loras[0..n]));
-        if (!v.isOk()) return gen.sendError(conn, 400, v.why.slice());
+        if (!v.isOk()) {
+            if (v.code == .busy) {
+                return gen.sendTypedError(conn, 503, if (mlx.gpuContextLost()) null else "out_of_memory", v.why.slice());
+            }
+            return gen.sendError(conn, 400, v.why.slice());
+        }
     }
 
     var inputs: std.ArrayList([]u8) = .empty;
@@ -54,13 +65,13 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     job.wire();
     job.req.inputs = .of(spans);
     job.req.dir = &e.pack;
+    job.pcm = pcm;
     const had_error = mlx.errorPending();
     const v = t.step(e.handle, &job.req, &job.sink.progress());
-    if (!v.isOk() and job.sink.left) {
-        log.info("[gen] {s} job cancelled: the client left\n", .{t.name.slice()});
-        return;
-    }
+    if (!v.isOk() and job.sink.left) return logLeft(t, "");
     if (!v.isOk()) return job.fail(v);
+    // The plugin's last poll ran before its decode: a client gone since then gets no encode and no response.
+    if (job.sink.prog.cancelled()) return logLeft(t, " after the last step");
     // A failure latched during the job is the job's, even when the plugin answered ok: never a 200 over it.
     if (!had_error and mlx.errorPending()) return job.fail(abi.Verdict.refuse(.failed, "generation failed"));
     var out: abi.Str = .{};
@@ -70,6 +81,19 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     var extra: abi.Str = .{};
     if (t.extras) |x| x(e.handle, &extra);
     return job.send(t.modality, out.slice(), extra.slice());
+}
+
+fn logLeft(t: *const abi.MediaTable, comptime when: []const u8) void {
+    log.info("[gen] {s} job cancelled: the client left" ++ when ++ "\n", .{t.name.slice()});
+}
+
+/// `response_format: "pcm"`, which a speech job answers as its WAV's samples with no header.
+fn wantsPcm(a: std.mem.Allocator, body: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const f = parsed.value.object.get("response_format") orelse return false;
+    return f == .string and std.mem.eql(u8, f.string, "pcm");
 }
 
 /// One queued request of a merged decision pass.
@@ -114,7 +138,7 @@ pub fn handleMany(e: *Engine, model_id: []const u8, queued: []const Queued) void
 }
 
 fn failAll(queued: []const Queued) void {
-    for (queued) |q| gen.sendError(q.conn, 500, "out of memory") catch {};
+    for (queued) |q| gen.sendTypedError(q.conn, 503, "out_of_memory", "out of memory") catch {};
 }
 
 fn quietReport(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
@@ -205,6 +229,8 @@ const Job = struct {
     msg_buf: [512]u8 = undefined,
     msg_len: usize = 0,
     mach: abi.Machine = .{},
+    started: io_util.Stopwatch,
+    pcm: bool = false,
 
     /// `streams`: the modality answers `"stream": true` with SSE (decisions never do).
     fn init(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, model_id: []const u8, streams: bool) Job {
@@ -212,6 +238,7 @@ const Job = struct {
             .allocator = allocator,
             .req = .{ .body = .of(body), .model_id = .of(model_id) },
             .sink = .{ .sctx = gen.videoStreamCtx(conn, allocator, body, streams and sse.bodyWantsTrue(body, "stream")) },
+            .started = io_util.Stopwatch.init(conn.io),
         };
     }
 
@@ -227,6 +254,14 @@ const Job = struct {
         return if (self.msg_len > 0) self.msg_buf[0..self.msg_len] else v.why.slice();
     }
 
+    /// Whether `v` is a memory refusal or runtime OOM (never a lost GPU context, which only a restart clears).
+    fn isOutOfMemory(v: abi.Verdict) bool {
+        if (mlx.gpuContextLost()) return false;
+        if (v.code == .too_large or v.code == .busy) return true;
+        const latched = mlx.peekErrorName() orelse return false;
+        return std.mem.eql(u8, latched, "OutOfMemory");
+    }
+
     /// The failure arm: a refusal of the request is a 400, the machine's capacity a 503, anything else a 500 (or a
     /// 503 when the latched MLX failure says memory); once the stream began, an SSE `error` event.
     fn fail(self: *Job, v: abi.Verdict) !void {
@@ -234,22 +269,26 @@ const Job = struct {
         const msg = self.text(v);
         log.err("[gen] job failed: {s}\n", .{msg});
         const refusal = v.code == .unsupported or v.code == .too_large;
+        const err_type: ?[]const u8 = if (isOutOfMemory(v)) "out_of_memory" else null;
         if (self.sink.sctx.stream and (self.sink.began or !refusal)) {
             try self.sink.begin();
-            sse.sendError(conn, msg);
+            sse.sendTypedError(conn, err_type, msg);
             return;
         }
         const status: u16 = if (refusal) 400 else if (v.code == .busy) 503 else gen.jobFailureStatus(error.MediaJobFailed);
-        return gen.sendError(conn, status, msg);
+        return gen.sendTypedError(conn, status, err_type, msg);
     }
 
-    /// The modality's response for `bytes` (as `encode` defines them); `extra` = the table's `extras`.
+    /// The modality's response for `bytes` (as `encode` defines them); `extra` = the table's `extras`. A job that
+    /// answered counts in its model's usage row.
     fn send(self: *Job, modality: abi.Modality, bytes: []const u8, extra: []const u8) !void {
         try self.sink.begin();
         const conn = self.sink.sctx.conn;
         const stream = self.sink.sctx.stream;
-        return switch (modality) {
-            .audio => gen.sendWavWith(self.allocator, conn, bytes, stream, extra),
+        // Taken before the switch: a result that is not a WAV is a 500, never a served job.
+        const samples = if (self.pcm) wav_mod.dataChunk(bytes) catch return gen.sendError(conn, 500, "the model's audio is not a WAV") else null;
+        try switch (modality) {
+            .audio => if (samples) |pcm| gen.sendPcm(self.allocator, conn, pcm) else gen.sendWavWith(self.allocator, conn, bytes, stream, extra),
             .image => gen.sendPngResult(self.allocator, conn, bytes, stream),
             .mesh => gen.sendGlbResult(self.allocator, conn, bytes, stream),
             .video => gen.sendJsonMembers(self.allocator, conn, bytes, stream),
@@ -257,6 +296,7 @@ const Job = struct {
             // No route reaches a diarizer (`diarize` serves the transcription companion).
             .diarization => unreachable,
         };
+        if (server_mod.g_metrics) |m| m.recordMediaJob(self.req.model_id.slice(), self.started.read());
     }
 };
 
@@ -282,7 +322,10 @@ const Sink = struct {
     fn begin(self: *Sink) !void {
         if (self.began) return;
         self.began = true;
-        if (self.sctx.stream) try self.sctx.conn.writeAll(sse.headers);
+        if (self.sctx.stream) {
+            try self.sctx.conn.writeAll(sse.headers);
+            self.sctx.conn.sse_headers_sent = true;
+        }
     }
 
     /// An empty `stage` begins the response (SSE headers) without an event: a job that answered a streamed request
@@ -315,39 +358,11 @@ const Sink = struct {
 // ── tests ──
 
 const testing = std.testing;
-const served_mod = @import("served.zig");
-const sa_plugin = @import("../../../plugins/stable_audio3/plugin.zig");
 const test_conn = @import("test_conn.zig");
+const metrics_mod = @import("../../metrics/metrics.zig");
 
 const capture = test_conn.capture;
 const captureMany = test_conn.captureMany;
-
-test "plugin arm: a stable_audio3 pack is the plugin's, billed as the legacy arm billed it" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const fx = try sa_plugin.conformanceFixture(arena.allocator());
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "t5gemma-b-b-ul2");
-    for (fx.files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-
-    // Identity and bills: the pack is the plugin's, billed as the legacy arm billed it (every safetensors, resident).
-    const mt = gen.peekModelType(io, a, path).?;
-    defer a.free(mt);
-    try testing.expectEqualStrings("stable_audio3", mt);
-    try testing.expectEqual(gen.Modality.audio, gen.detectModality(io, a, path).?);
-    const legacy_bill = gen.sumSafetensorsAt(io, path);
-    try testing.expect(legacy_bill > 0);
-    try testing.expectEqual(legacy_bill, gen.estimatePeakResidentBytes(io, path, mt));
-
-    const pe = try Engine.load(io, a, path, served_mod.byName(mt).?, mlx.mlx_default_cpu_stream_new());
-    defer pe.deinit();
-    try testing.expectEqual(@as(u64, 0), pe.requestPeak(fx.body));
-}
 
 test "plugin arm: chat gets one turn per step boundary, from the driver, through a backend's progress" {
     var sv: [2]std.posix.fd_t = undefined;
@@ -382,6 +397,10 @@ const Fake = struct {
     var request_peak: u64 = 0;
     var refused_load: ?[]const u8 = null;
     var handle_byte: u8 = 0;
+    var steps: u32 = 0;
+    var encodes: u32 = 0;
+    /// "leaves_late" in the body: `step` closes this peer and answers ok without polling (a decode past its last check).
+    var hang_up: ?std.posix.fd_t = null;
     const jpeg = "\xff\xd8not-a-real-jpeg";
 
     fn table(m: abi.Modality, batch: bool) abi.MediaTable {
@@ -424,19 +443,29 @@ const Fake = struct {
     /// request carries the engine's pack.
     fn one(req: *const abi.Request) abi.Verdict {
         if (req.dir == null) return abi.Verdict.refuse(.failed, "no pack dir on the request");
+        if (std.mem.indexOf(u8, req.body.slice(), "too_large") != null)
+            return req.refuseFmt(.too_large, "canvas does not fit", "canvas does not fit for {s}", .{req.model_id.slice()});
+        if (std.mem.indexOf(u8, req.body.slice(), "oom") != null)
+            return abi.Verdict.refuse(.busy, "out of memory");
         if (std.mem.indexOf(u8, req.body.slice(), "bad") != null)
             return req.refuseFmt(.unsupported, "bad request", "bad request for {s}", .{req.model_id.slice()});
         return .ok;
     }
     fn step(_: *anyopaque, req: *const abi.Request, p: *const abi.Progress) callconv(.c) abi.Verdict {
+        steps += 1;
         const v = one(req);
         if (!v.isOk()) return v;
+        if (std.mem.indexOf(u8, req.body.slice(), "leaves_late") != null) {
+            if (hang_up) |fd| _ = std.c.close(fd);
+            return .ok;
+        }
         p.report(p.ctx, .of("denoise"), 0, 2);
         if (p.preview) |f| f(p.ctx, .of("denoise"), 1, 2, &.{ .bytes = .of(jpeg), .w = 4, .h = 2 });
         if (p.boundary(p.ctx)) return abi.Verdict.refuse(.failed, "the client left");
         return .ok;
     }
     fn encode(_: *anyopaque, out: *abi.Str) callconv(.c) abi.Verdict {
+        encodes += 1;
         out.* = .of(result);
         return .ok;
     }
@@ -483,6 +512,9 @@ test "plugin arm: merged decision requests run as one batch, each answered with 
     const t = Fake.table(.decision, true);
     const e = try fakeEngine(&tmp, &t);
     defer e.deinit();
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
     const bodies = [_][]const u8{ "{\"questions\":{\"a\":{},\"b\":{}}}", "{\"bad\":1}" };
     const Run = struct {
         fn f(conns: *[2]Conn, eng: *Engine, al: std.mem.Allocator, bs: []const []const u8) void {
@@ -499,6 +531,15 @@ test "plugin arm: merged decision requests run as one batch, each answered with 
     defer a.free(bad);
     try testing.expectEqualStrings(ok, got[0]);
     try testing.expectEqualStrings(bad, got[1]);
+    // The pass answered one of its two requests: one media job on the model's row.
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try metrics_mod.renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const row = parsed.value.object.get("usage").?.array.items[0].object;
+    try testing.expectEqualStrings("laya-x", row.get("model").?.string);
+    try testing.expectEqual(@as(i64, 1), row.get("media_requests").?.integer);
     try testing.expectEqual(@as(u32, 2), questionCount(bodies[0]));
     try testing.expectEqual(@as(u32, 1), questionCount("{\"questions\":[]}"));
 }
@@ -545,8 +586,97 @@ test "plugin arm: a video job writes the legacy bytes, previews and JSON members
     try testing.expectEqualStrings(one, parts);
 }
 
+test "plugin arm: a served job counts once in its model's usage row and the media histogram; a refused one does not" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.video, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    Fake.result = "\"frames\":1,\"height\":2,\"width\":4,\"fps\":24,\"format\":\"rgb8\",\"data\":\"AAAA\"";
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
+    for ([_][]const u8{ "{}", "{\"bad\":1}" }) |body| a.free(try capture(a, videoRoute, .{ a, body, e }));
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try metrics_mod.renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const rows = parsed.value.object.get("usage").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("v", rows[0].object.get("model").?.string);
+    try testing.expectEqual(@as(i64, 1), rows[0].object.get("media_requests").?.integer);
+    try testing.expect(rows[0].object.get("media_ns").?.integer > 0);
+    const media = parsed.value.object.get("histograms").?.object.get("media_job_seconds").?.object;
+    try testing.expectEqual(@as(i64, 1), media.get("count").?.integer);
+}
+
+test "plugin arm: a job whose client left never runs from the queue, and past its last check is neither encoded nor counted" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.video, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
+    Fake.steps = 0;
+    Fake.encodes = 0;
+    defer Fake.hang_up = null;
+    for ([_]bool{ true, false }) |queued| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[0]);
+        if (queued) _ = std.c.close(sv[1]) else Fake.hang_up = sv[1];
+        var conn: Conn = undefined;
+        conn.init(.{ .socket = .{ .handle = sv[0], .address = test_conn.loopback } }, testing.io);
+        handle(a, &conn, "{\"leaves_late\":1}", e, .video, "v") catch {};
+        media_progress.streamKeepalive().* = null;
+    }
+    try testing.expectEqual(@as(u32, 1), Fake.steps);
+    try testing.expectEqual(@as(u32, 0), Fake.encodes);
+    try testing.expectEqual(@as(u64, 0), m.media_job_ns.count.load(.monotonic));
+}
+
+fn imageRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    return handle(a, conn, body, e, .image, "img");
+}
+
+test "plugin arm: an image job forwards SSE preview frames when preview:true and omits them otherwise" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.image, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    Fake.result = "png-bytes";
+
+    const enc = std.base64.standard.Encoder;
+    const b64_jpg = try a.alloc(u8, enc.calcSize(Fake.jpeg.len));
+    defer a.free(b64_jpg);
+    _ = enc.encode(b64_jpg, Fake.jpeg);
+    const preview_needle = try std.fmt.allocPrint(a, "\"preview\":\"{s}\"", .{b64_jpg});
+    defer a.free(preview_needle);
+
+    const with_prev = try capture(a, imageRoute, .{ a, "{\"stream\":true,\"preview\":true,\"preview_max_side\":256}", e });
+    defer a.free(with_prev);
+    try testing.expect(std.mem.indexOf(u8, with_prev, preview_needle) != null);
+    try testing.expect(std.mem.indexOf(u8, with_prev, "\"mime\":\"image/jpeg\"") != null);
+
+    const no_prev = try capture(a, imageRoute, .{ a, "{\"stream\":true}", e });
+    defer a.free(no_prev);
+    try testing.expect(std.mem.indexOf(u8, no_prev, "\"preview\":") == null);
+    try testing.expect(std.mem.indexOf(u8, no_prev, "\"stage\":\"denoise\"") != null);
+}
+
 fn audioRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
     return handle(a, conn, body, e, .speech, "w");
+}
+fn musicRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    return handle(a, conn, body, e, .music, "w");
 }
 fn legacyWav(conn: *Conn, a: std.mem.Allocator, body: []const u8, wav: []const u8, extra: []const u8) !void {
     const stream = sse.bodyWantsTrue(body, "stream");
@@ -581,6 +711,72 @@ test "plugin arm: an audio result's extras ride the streamed complete event besi
     }
 }
 
+test "plugin arm: response_format pcm answers the WAV's samples with no header on speech only; a pcm stream is a named 400" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.audio, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    const wav = try wav_mod.encodePcm16Mono(a, &.{ 0, 0.5, -0.5 }, 24000);
+    defer a.free(wav);
+    Fake.result = wav;
+
+    const pcm = try capture(a, audioRoute, .{ a, "{\"response_format\":\"pcm\"}", e });
+    defer a.free(pcm);
+    try testing.expect(std.mem.indexOf(u8, pcm, "Content-Type: audio/pcm\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, pcm, "\r\n\r\n" ++ "\x00\x00\x00\x40\x00\xc0"));
+
+    const streamed = try capture(a, audioRoute, .{ a, "{\"response_format\":\"pcm\",\"stream\":true}", e });
+    defer a.free(streamed);
+    const refused = try capture(a, sendErr, .{ 400, "a streamed answer is WAV: 'response_format' must be \"wav\"" });
+    defer a.free(refused);
+    try testing.expectEqualStrings(refused, streamed);
+
+    const body = "{\"response_format\":\"wav\"}";
+    const got = try capture(a, audioRoute, .{ a, body, e });
+    defer a.free(got);
+    const want = try capture(a, legacyWav, .{ a, body, wav, "" });
+    defer a.free(want);
+    try testing.expectEqualStrings(want, got);
+
+    e.caps.routes.music = true;
+    const music_body = "{\"response_format\":\"pcm\",\"stream\":true}";
+    const music = try capture(a, musicRoute, .{ a, music_body, e });
+    defer a.free(music);
+    const music_want = try capture(a, legacyWav, .{ a, music_body, wav, "" });
+    defer a.free(music_want);
+    try testing.expectEqualStrings(music_want, music);
+}
+
+test "plugin arm: a pcm answer from a result that is not a WAV is a named 500 and counts as no served job" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.audio, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    Fake.result = "not a wav";
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
+
+    const got = try capture(a, audioRoute, .{ a, "{\"response_format\":\"pcm\"}", e });
+    defer a.free(got);
+    const want = try capture(a, sendErr, .{ 500, "the model's audio is not a WAV" });
+    defer a.free(want);
+    try testing.expectEqualStrings(want, got);
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try metrics_mod.renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, buf[0..w.end], .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(usize, 0), parsed.value.object.get("usage").?.array.items.len);
+}
+
 test "plugin arm: a refused load keeps the plugin's own error name; a diarizer returns its speakers and probabilities" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -601,4 +797,78 @@ test "plugin arm: a refused load keeps the plugin's own error name; a diarizer r
     defer testing.allocator.free(r.probs);
     try testing.expectEqual(@as(u32, 2), r.speakers);
     try testing.expectEqualSlices(f32, &probs, r.probs);
+}
+
+test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and SSE, while unsupported and lost GPU do not" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.image, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+
+    // Pre-step too_large stays HTTP 400 (even with stream:true) and carries type: out_of_memory.
+    const too_large = try capture(a, imageRoute, .{ a, "{\"too_large\":1,\"stream\":true}", e });
+    defer a.free(too_large);
+    try testing.expect(std.mem.startsWith(u8, too_large, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.indexOf(u8, too_large, "\"type\":\"out_of_memory\"") != null);
+
+    // Unsupported stays untyped HTTP 400.
+    const unsupported = try capture(a, imageRoute, .{ a, "{\"bad\":1,\"stream\":true}", e });
+    defer a.free(unsupported);
+    try testing.expect(std.mem.startsWith(u8, unsupported, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.indexOf(u8, unsupported, "out_of_memory") == null);
+
+    // Runtime OOM (.busy): 503 JSON with type: out_of_memory when non-streaming, SSE code: out_of_memory when streaming.
+    const oom_http = try capture(a, imageRoute, .{ a, "{\"oom\":1}", e });
+    defer a.free(oom_http);
+    try testing.expect(std.mem.startsWith(u8, oom_http, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, oom_http, "\"type\":\"out_of_memory\"") != null);
+
+    const oom_sse = try capture(a, imageRoute, .{ a, "{\"oom\":1,\"stream\":true}", e });
+    defer a.free(oom_sse);
+    try testing.expect(std.mem.indexOf(u8, oom_sse, "Content-Type: text/event-stream") != null);
+    try testing.expect(std.mem.indexOf(u8, oom_sse, "\"type\":\"error\",\"code\":\"out_of_memory\"") != null);
+
+    // A lost GPU context is never classified as out_of_memory (unloading models cannot fix it).
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    defer mlx.resetGpuContextLostForTest();
+    mlx.latchErrorForTest("cudaGraphLaunch(graph_exec, stream_) failed: an illegal memory access was encountered");
+    _ = mlx.takeError(&stale);
+    const lost = try capture(a, imageRoute, .{ a, "{\"oom\":1}", e });
+    defer a.free(lost);
+    try testing.expect(std.mem.startsWith(u8, lost, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lost, "out_of_memory") == null);
+
+    // Busy LoRA set_loras answers 503 out_of_memory (untyped 503 when GPU is lost); other errors stay 400.
+    const LoraHook = struct {
+        var code: abi.Verdict.Code = .busy;
+        fn set(_: *anyopaque, _: abi.Span(abi.Lora)) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(code, "lora failure");
+        }
+    };
+    var lt = Fake.table(.image, false);
+    lt.set_loras = LoraHook.set;
+    const le = try fakeEngine(&tmp, &lt);
+    defer le.deinit();
+
+    // Still under gpuContextLost from above -> untyped 503.
+    LoraHook.code = .busy;
+    const lora_lost = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_lost);
+    try testing.expect(std.mem.startsWith(u8, lora_lost, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lora_lost, "out_of_memory") == null);
+
+    mlx.resetGpuContextLostForTest();
+    const lora_busy = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_busy);
+    try testing.expect(std.mem.startsWith(u8, lora_busy, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, lora_busy, "\"type\":\"out_of_memory\"") != null);
+
+    LoraHook.code = .unsupported;
+    const lora_bad = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
+    defer a.free(lora_bad);
+    try testing.expect(std.mem.startsWith(u8, lora_bad, "HTTP/1.1 400 "));
+    try testing.expect(std.mem.indexOf(u8, lora_bad, "out_of_memory") == null);
 }

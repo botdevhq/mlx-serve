@@ -1,8 +1,8 @@
 //! Batched-decode verdicts: which slots share a forward, padding waste, exclusivity, admission fit.
 
 const std = @import("std");
+const device = @import("../../../mlx/device.zig");
 const transformer_mod = @import("../transformer.zig");
-const mlx_stream_mod = @import("../modules/stream.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -106,17 +106,16 @@ pub fn groupCtxMax(caches: []const *const KVCache) u32 {
 /// Does the batched forward pad every slot's KV to the group's longest? GLM-5-Next attends per
 /// slot at any length, so it has no padding to cap.
 pub fn groupPadsKv(slot: *const Slot) bool {
-    if (slot.model.transformer) |t| if (t.mlx_stream_ext) |m| {
-        if (mlx_stream_mod.batchesDecode(m)) return false;
-    };
     const cfg = slot.model.config orelse return true;
     return cfg.caps().batch_pads_kv;
 }
 
-/// The per-slot attention arm serves every batched trunk but qwen4's QSA reads.
+/// The per-slot attention arm serves every batched trunk; on NAX with dense KV at S=1,
+/// qwen4's QSA decode also attends per slot without KV padding.
 pub fn groupAttendsPerSlot(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return true;
-    return !cfg.longCtxGated();
+    if (!cfg.longCtxGated()) return true;
+    return device.naxAvailable() and slot.cache.config.scheme != .affine and transformer_mod.qsaBatchedGatherOn(1);
 }
 
 /// The padding waste the whole group would pay; reported by the cap's log.
@@ -141,7 +140,11 @@ pub fn batchKvLenOfWith(cache: *const KVCache, cfg: ?*const model_mod.ModelConfi
     const c = cfg orelse return raw;
     if (!c.longCtxGated()) return raw;
     const gather_on = transformer_mod.qsaBatchedGatherOn(seq_len);
-    const min_kv: u32 = @intCast(transformer_mod.qsaBatchedGatherFloor(seq_len, cache.config.scheme == .affine));
+    const is_quant = cache.config.scheme == .affine;
+    const min_kv: u32 = if (seq_len <= 1 and !is_quant and gather_on and device.naxAvailable())
+        0
+    else
+        @intCast(transformer_mod.qsaBatchedGatherFloor(seq_len, is_quant));
     return c.batchedEffectiveKvLen(raw, gather_on, min_kv);
 }
 
@@ -182,11 +185,11 @@ pub fn modelBatchable(cfg: *const model_mod.ModelConfig) bool {
 /// admission bills the pack at 0, so a second slot's KV and transients would sit outside them.
 fn modelExclusiveDecode(model: *const model_registry_mod.LoadedModel) bool {
     const t = model.transformer orelse return false;
+    if (t.plugin) |b| if (b.dist_peer != null) return true;
     if (t.config.plugin) |p| {
         if (p.parsed.caps.streamed_weights) return true;
         if (p.parsed.caps.slot_state) return false;
     }
-    if (t.mlx_stream_ext) |m| return mlx_stream_mod.maxSlots(m) <= 1;
     return t.ownsModuleDecodeState();
 }
 
@@ -216,6 +219,12 @@ pub fn slotExclusiveDecode(slot: *const Slot) bool {
         slot.enable_mtp,
         if (slot.legacy_gen) |*g| g.mtpModuleHeadReleased() else false,
     );
+}
+
+/// The admission predicate: the slot's own exclusivity, or `--no-batched-decode`
+/// held every slot to one request decoding at a time per model.
+pub fn slotSingleFlight(single_flight: bool, slot: *const Slot) bool {
+    return single_flight or slotExclusiveDecode(slot);
 }
 
 /// A pending prefill that does not fit beside live requests waits for them to finish. Alone it
@@ -631,7 +640,7 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
     // a kernel that never modelled its state.
     {
         var moe = std.mem.zeroes(model_mod.ModelConfig);
-        moe.model_type = "hy_v3";
+        moe.model_type = "new_moe";
         moe.full_attention_interval = 4;
         moe.num_experts = 128;
         moe.num_experts_per_tok = 8;
@@ -674,6 +683,7 @@ test "a streamed bank's slot is exclusive on GLM and Ling; unstreamed, or a plug
     // Bar: the bank's rooms are billed for one live request, so a second waits in `pending`.
     const abi = @import("../../../abi/plugin.zig");
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
     var glm = @import("../admission/bills_test.zig").glm5TestConfig();
     glm.plugin = &binding;
@@ -687,8 +697,6 @@ test "a streamed bank's slot is exclusive on GLM and Ling; unstreamed, or a plug
     const xfm = try testing.allocator.create(transformer_mod.Transformer);
     defer testing.allocator.destroy(xfm);
     xfm.plugin = null;
-    xfm.mlx_stream_ext = null;
-    xfm.rht = null;
     const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
     defer testing.allocator.destroy(lm);
     lm.transformer = xfm;
@@ -713,12 +721,11 @@ test "a streamed bank's slot stays exclusive when its plugin also keeps per-slot
     // Bar: the streamed-bank rule is read before `slot_state`, which would otherwise interleave the slots.
     const abi = @import("../../../abi/plugin.zig");
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true, .slot_state = true } } };
     const xfm = try testing.allocator.create(transformer_mod.Transformer);
     defer testing.allocator.destroy(xfm);
     xfm.plugin = null;
-    xfm.mlx_stream_ext = null;
-    xfm.rht = null;
     xfm.config = .{ .plugin = &binding };
     const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
     defer testing.allocator.destroy(lm);
@@ -730,4 +737,112 @@ test "a streamed bank's slot stays exclusive when its plugin also keeps per-slot
     slot.enable_mtp = false;
     slot.legacy_gen = null;
     try testing.expect(slotExclusiveDecode(slot));
+}
+
+test "--no-batched-decode holds a plain slot single-flight, on and off the flag" {
+    // Bar: the flag is the deterministic option — every slot exclusive, whatever the
+    // model — and off it, a plain slot on a batchable model admits beside company.
+    const abi = @import("../../../abi/plugin.zig");
+    var table: abi.ModelTable = undefined;
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    const xfm = try testing.allocator.create(transformer_mod.Transformer);
+    defer testing.allocator.destroy(xfm);
+    xfm.plugin = null;
+    xfm.config = .{ .plugin = &binding };
+    const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
+    defer testing.allocator.destroy(lm);
+    lm.transformer = xfm;
+    lm.mtp = null;
+    const slot = try testing.allocator.create(Slot);
+    defer testing.allocator.destroy(slot);
+    slot.model = lm;
+    slot.enable_mtp = false;
+    slot.legacy_gen = null;
+    try testing.expect(slotSingleFlight(true, slot));
+    try testing.expect(!slotSingleFlight(false, slot));
+    // The admission gate reads it: under the flag a second same-model candidate waits.
+    const cand = [_]@import("../admission/pending.zig").AdmitCand{.{ .model = 7, .exclusive = slotSingleFlight(true, slot) }};
+    const live = [_]@import("../admission/pending.zig").AdmitCand{.{ .model = 7, .exclusive = true }};
+    var out: [4]usize = undefined;
+    try testing.expectEqual(@as(usize, 0), @import("../admission/pending.zig").admitPendingTick(&cand, &live, &out));
+}
+
+test "a pipeline rank-0 plugin stays exclusive via modelExclusiveDecode even with slot_state" {
+    const abi = @import("../../../abi/plugin.zig");
+    const plugin_driver = @import("../plugin/driver.zig");
+    var table: abi.ModelTable = undefined;
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .slot_state = false } } };
+    var dummy_model: u8 = 0;
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = &dummy_model,
+        .dist_peer = null,
+    };
+    const xfm = try testing.allocator.create(transformer_mod.Transformer);
+    defer testing.allocator.destroy(xfm);
+    xfm.plugin = &bound;
+    xfm.rht = null;
+    xfm.config = .{ .plugin = &binding };
+    const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
+    defer testing.allocator.destroy(lm);
+    lm.transformer = xfm;
+    lm.mtp = null;
+    const slot = try testing.allocator.create(Slot);
+    defer testing.allocator.destroy(slot);
+    slot.model = lm;
+    slot.enable_mtp = false;
+    slot.legacy_gen = null;
+
+    try testing.expect(!xfm.ownsModuleDecodeState());
+    try testing.expect(!slotExclusiveDecode(slot));
+
+    bound.dist_peer = @ptrFromInt(0x1000);
+    try testing.expect(xfm.ownsModuleDecodeState());
+    try testing.expect(slotExclusiveDecode(slot));
+
+    // Pipeline exclusivity must win even if a plugin declares `slot_state = true`.
+    binding.parsed.caps.slot_state = true;
+    try testing.expect(slotExclusiveDecode(slot));
+}
+
+test "NAX dense qwen4 S=1 bills sparse budget across the 8K boundary without pad-waste splits" {
+    const prev_b = transformer_mod.qsa_batched_gather_override;
+    const prev_g = transformer_mod.qsa_gather_override;
+    const prev_d = transformer_mod.qsa_decode_gather_override;
+    defer {
+        transformer_mod.qsa_batched_gather_override = prev_b;
+        transformer_mod.qsa_gather_override = prev_g;
+        transformer_mod.qsa_decode_gather_override = prev_d;
+    }
+    transformer_mod.qsa_batched_gather_override = true;
+    transformer_mod.qsa_gather_override = true;
+    transformer_mod.qsa_decode_gather_override = true;
+    var q4 = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .legacy = .{ .caps = .{ .long_ctx = true } },
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+    };
+    var c_below = try KVCache.init(testing.allocator, 32);
+    defer c_below.deinit();
+    c_below.entries[3].initialized = true;
+    c_below.entries[3].offset = 8192;
+    var c_above = try KVCache.init(testing.allocator, 32);
+    defer c_above.deinit();
+    c_above.entries[3].initialized = true;
+    c_above.entries[3].offset = 8193;
+    const ptrs = [_]*const KVCache{ &c_below, &c_above };
+    var billed: [2]u32 = undefined;
+    fillGroupPadWasteKvLens(&ptrs, &q4, 1, &billed);
+    if (device.naxAvailable()) {
+        try testing.expectEqual(@as(u32, 2052), billed[0]);
+        try testing.expectEqual(@as(u32, 2052), billed[1]);
+        try testing.expectEqual(@as(usize, 2), batchedKvKeepCount(&billed));
+    } else {
+        try testing.expectEqual(@as(u32, 8192), billed[0]);
+        try testing.expectEqual(@as(u32, 2052), billed[1]);
+    }
+    // Quantized KV still follows the non-dense floor even on NAX.
+    c_below.config = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+    try testing.expectEqual(@as(u32, 8192), batchKvLenOfWith(&c_below, &q4, 1));
 }

@@ -1,6 +1,7 @@
 //! The decode tick: grouping, single-slot ticks.
 
 const std = @import("std");
+const keep_awake = @import("runtime/keep_awake.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
@@ -35,7 +36,6 @@ const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
 const publishSpeculativeBlock = @import("spec/wiring.zig").publishSpeculativeBlock;
-const publishSpeculativeBlockOpt = @import("spec/wiring.zig").publishSpeculativeBlockOpt;
 const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
 
 var kv_skew_split_logged: bool = false; // one-shot log guard
@@ -53,6 +53,7 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
 }
 
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
+    keep_awake.tick(sch.io, active.len);
     if (active.len == 0) return;
 
     // Publish the in-flight generated-token aggregate for the gauge sampler.
@@ -150,7 +151,11 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         while (i < mtp_n) {
             var j = i + 1;
             while (j < mtp_n and mtp_buf[j].model == mtp_buf[i].model) j += 1;
-            if (j - i >= mtpCrowdThresholdFor(mtp_buf[i]) and batchable_n + (j - i) <= batchable_buf.len) {
+            var plain_same: usize = 0;
+            for (batchable_buf[0..batchable_n]) |bs| if (bs.model == mtp_buf[i].model) {
+                plain_same += 1;
+            };
+            if ((j - i) + plain_same >= mtpCrowdThresholdFor(mtp_buf[i]) and batchable_n + (j - i) <= batchable_buf.len) {
                 for (mtp_buf[i..j]) |slot| {
                     if (try guardSpentTick(sch, slot)) continue;
                     const gen = &slot.legacy_gen.?;
@@ -200,7 +205,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         // they need. Sort ascending by kv_len and let `batchedKvKeepCount` say
         // how many still fit; the tail decodes serially this tick.
         if (group.len >= 2 and groupPadsKv(group[0])) {
-            var kv_lens: [32]u32 = undefined;
+            var kv_lens: [MAX_BATCH_GROUP]u32 = undefined;
             var ctx_max: u32 = 0;
             {
                 var caches_buf: [MAX_BATCH_GROUP]*const KVCache = undefined;
@@ -223,7 +228,12 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
                     kv_lens[j] = len_i;
                 }
             }
-            const keep = groupKeepCount(kv_lens[0..group.len], groupAttendsPerSlot(group[0]), ctx_max);
+            var per_slot_capable = groupAttendsPerSlot(group[0]);
+            if (per_slot_capable) for (group[1..]) |g| if (!groupAttendsPerSlot(g)) {
+                per_slot_capable = false;
+                break;
+            };
+            const keep = groupKeepCount(kv_lens[0..group.len], per_slot_capable, ctx_max);
             if (keep < group.len) {
                 if (!kv_skew_split_logged) {
                     kv_skew_split_logged = true;
@@ -316,7 +326,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             return;
         }
         defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlockOpt(sch, slot, gen, result.?.tokens, result.?.skip_eos_check);
+        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
         return;
     }
     if (tick_mode == .mtp) {
@@ -415,6 +425,7 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     var model: model_registry_mod.LoadedModel = undefined;
     model.transformer = null;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.mtp_planner_owned = false;
     gen.speech = null;
     gen.generated_ids = .empty;
@@ -430,6 +441,15 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     gen.sampling = .{};
     gen.logprobs_n = 1;
     var slot: Slot = undefined;
+    // The tick's batch verdict reads `ctx.adapter_id`; a hand-built slot gives it the base model (0).
+    var moe_seq: usize = 0;
+    slot.ctx = .{
+        .cache = &slot.cache,
+        .moe_seq_offset = &moe_seq,
+        .ssm_entries = &.{},
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
     slot.io = testing.io;
     slot.allocator = testing.allocator;
     slot.out_mu = .init;
@@ -446,6 +466,7 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     slot.cancelled = std.atomic.Value(bool).init(false);
     slot.completion_tokens = 0;
     var sch: Scheduler = undefined;
+    sch.io = testing.io;
     sch.force_batched = false;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
     var active = [_]*Slot{&slot};
@@ -478,6 +499,7 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     // A reasoning budget already due: the guard's forced commit allocates first and fails.
     var bound: generate_mod.ThinkBound = .{ .budget = 0, .opener_id = null, .closer_id = 9, .forced = &.{ 7, 9 }, .in_think = true };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.mtp_planner_owned = false;
     gen.speech = null;
     gen.spec_disabled_runtime = true;
@@ -493,6 +515,15 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     gen.next_token_id = 0;
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     var slot: Slot = undefined;
+    // The tick's batch verdict reads `ctx.adapter_id`; a hand-built slot gives it the base model (0).
+    var moe_seq: usize = 0;
+    slot.ctx = .{
+        .cache = &slot.cache,
+        .moe_seq_offset = &moe_seq,
+        .ssm_entries = &.{},
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
     slot.allocator = failing.allocator();
     slot.io = testing.io;
     slot.model = &model;
@@ -510,6 +541,7 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     slot.out_cond = .init;
     slot.out_event = .unset;
     var sch: Scheduler = undefined;
+    sch.io = testing.io;
     sch.force_batched = true;
     sch.metrics = null;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
@@ -544,11 +576,13 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
     slots[0].model = &model;
     const n = mtpCrowdThresholdFor(&slots[0]);
     try testing.expect(n <= MAX_BATCH_GROUP);
-    for (slots[0..n], bounds[0..n], failing[0..n], active[0..n]) |*slot, *bound, *fa, *a| {
+    var moe_seqs: [MAX_BATCH_GROUP]usize = @splat(0);
+    for (slots[0..n], bounds[0..n], failing[0..n], active[0..n], 0..) |*slot, *bound, *fa, *a, i| {
         // A reasoning budget already due: the guard's forced commit allocates first and fails.
         bound.* = .{ .budget = 0, .opener_id = null, .closer_id = 9, .forced = &.{ 7, 9 }, .in_think = true };
         fa.* = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         var gen: Generator = undefined;
+        gen.penalty_counts = .{};
         gen.mtp_planner_owned = false;
         gen.speech = null;
         gen.spec_disabled_runtime = false;
@@ -594,9 +628,18 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         slot.out_cond = .init;
         slot.out_event = .unset;
         slot.cache.step = 0;
+        // Same reason as above: the tick's batch verdict reads `ctx.adapter_id`.
+        slot.ctx = .{
+            .cache = &slot.cache,
+            .moe_seq_offset = &moe_seqs[i],
+            .ssm_entries = &.{},
+            .capture_hidden = null,
+            .vision_embeddings = null,
+        };
         a.* = slot;
     }
     var sch: Scheduler = undefined;
+    sch.io = testing.io;
     sch.allocator = testing.allocator;
     sch.force_batched = false;
     sch.metrics = null;

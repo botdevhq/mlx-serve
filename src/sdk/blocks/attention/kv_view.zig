@@ -36,9 +36,18 @@ pub const DenseKVView = struct {
     /// a pointer to it.
     bits: u8 = 0,
     group_size: u32 = 0,
-    /// Axis-2 capacity of the triples' parent buffers (all six row-contiguous, grown in lockstep); 0 = unknown.
+    /// Axis-2 capacity of the parent KV buffers (dense or quant triples, grown in lockstep); 0 = unknown.
     /// The slot kernel strides by it: a lazy view reports contiguous strides until evaluated.
     kv_cap: c_int = 0,
+
+    /// Borrowed two-segment dense views (read-only shared prefix + private tail).
+    /// When `has_split_prefix == true`, QSA kernels read `prefix_k/v` for `pos < prefix_len`
+    /// and `tail_k/v` for `pos >= prefix_len`, while `k/v` carry a lazy concat fallback.
+    prefix_k: mlx.mlx_array = .{ .ctx = null },
+    prefix_v: mlx.mlx_array = .{ .ctx = null },
+    tail_k: mlx.mlx_array = .{ .ctx = null },
+    tail_v: mlx.mlx_array = .{ .ctx = null },
+    has_split_prefix: bool = false,
 
     pub fn deinit(self: *DenseKVView) void {
         if (self.owned) {

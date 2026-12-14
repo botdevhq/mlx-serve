@@ -19,6 +19,14 @@ pub const Calibration = spec_rounds.Calibration;
 pub const CopyStats = spec_rounds.CopyStats;
 
 /// GLM-5.3-Flash verify ladder on an M5 Ultra at 1k context (ms by rows, linear between).
+
+fn envF32(name: [*:0]const u8, def: f32) f32 {
+    if (std.c.getenv(name)) |v| {
+        if (std.fmt.parseFloat(f32, std.mem.span(v))) |f| return f else |_| {}
+    }
+    return def;
+}
+
 const LADDER = [_][2]f32{ .{ 1, 17.7 }, .{ 2, 25.5 }, .{ 3, 29.6 }, .{ 4, 33.6 }, .{ 5, 36.8 }, .{ 6, 42.4 }, .{ 7, 44.8 }, .{ 8, 47.9 }, .{ 9, 51.1 }, .{ 12, 60.5 }, .{ 16, 69.1 } };
 
 /// The ladder scaled so one row costs `plain_ms`: a faster or slower machine moves it whole.
@@ -35,7 +43,8 @@ pub fn priorCosts(plain_ms: f32) Costs {
                 break;
             }
         }
-        out[r] = ms * scale;
+        const extra_scale = envF32("MLX_DSPARK_LADDER_SLOPE", 1.0);
+        out[r] = plain_ms + (ms - LADDER[0][1]) * scale * extra_scale;
     }
     return out;
 }
@@ -81,7 +90,7 @@ pub fn copyRowsFor(copy: *const CopyStats, suffix: u32, avail: usize, plain_ms: 
 /// the plain rounds before the next, a probe that wins clears the debt.
 pub const Drafting = struct {
     /// Longest stretch of plain rounds between two probes.
-    const MAX_PERIOD: u32 = 32;
+    const MAX_PERIOD: u32 = 8;
     const ALPHA: f32 = 0.3;
 
     /// Averages over drafted rounds of the plain-round ms their tokens replaced and of the ms they took:
@@ -116,7 +125,7 @@ pub const Drafting = struct {
     /// A drafted round: `gain` = the ms of plain rounds its tokens would have cost, `took` = what it took. A stall (a
     /// kernel's first compile, a foreign GPU job) is not what a round costs, as for `PlainCost`.
     pub fn record(self: *Drafting, gain: f32, took: f32) void {
-        const wall = @min(took, STALL * if (self.wall > 0) self.wall else gain);
+        const wall = @min(took, STALL * if (self.wall > 0) self.wall else if (gain > 0) gain else PRIOR_PLAIN_MS);
         if (self.wall <= 0) {
             self.gain = gain;
             self.wall = wall;
@@ -132,10 +141,44 @@ pub const Drafting = struct {
             self.period = @min(self.period * 2, MAX_PERIOD);
         }
     }
+
+    /// A round another backoff decided (a DSpark group's) counted in this one's stats; its own debt is left as it was.
+    pub fn countFollowed(self: *Drafting, drafted: bool, probe: bool) void {
+        if (!drafted) self.skipped += 1 else if (probe) self.probes += 1;
+    }
+
+    /// Writes whether each slot stage-drafts this group round to `stage`: every eligible slot drafts on the same
+    /// rounds so the batched stage pass is paid once for all of them. `own[k]` is null for a slot without a policy,
+    /// which always drafts.
+    pub fn chooseGroup(self: *Drafting, own: []const ?*Drafting, eligible: []const bool, stage: []bool) void {
+        var consulted = false;
+        for (own, eligible) |d, e| consulted = consulted or (e and d != null);
+        const probes = self.probes;
+        const draft = !consulted or self.shouldDraft();
+        const probe = self.probes > probes;
+        for (own, eligible, stage) |d, e, *s| {
+            s.* = e and (d == null or draft);
+            if (e) if (d) |x| x.countFollowed(draft, probe);
+        }
+    }
+
+    /// Scores one DSpark group round on its totals: kept drafts across learning slots at the group's plain step per
+    /// token (`token_ms`) against the shared stage pass (`draft_ms`) plus verified draft rows (`row_ms` each).
+    pub fn recordGroup(self: *Drafting, own: []const ?*Drafting, learn: []const bool, rows: []const u32, accepted: []const u32, token_ms: f32, row_ms: f32, draft_ms: f32) void {
+        var kept: u32 = 0;
+        var bought: u32 = 0;
+        var taught = false;
+        for (own, learn, rows, accepted) |d, l, b, a| if (l) {
+            kept += a;
+            bought += b;
+            taught = taught or d != null;
+        };
+        if (taught) self.record(@as(f32, @floatFromInt(kept)) * token_ms, draft_ms + @as(f32, @floatFromInt(bought)) * row_ms);
+    }
 };
 
 /// Rows one DSpark group round verifies in all: the module batches its compiled stretches up to this many.
-pub const MAX_GROUP_ROWS: u32 = 16;
+pub const MAX_GROUP_ROWS: u32 = 48;
 
 pub const GroupCosts = [MAX_GROUP_ROWS + 1]f32;
 
@@ -144,19 +187,15 @@ pub const GroupCosts = [MAX_GROUP_ROWS + 1]f32;
 /// `r` likeliest drafts (a slot's in order), so the choice is the `r` with the best expected tokens per ms, the fewer
 /// rows on a near tie. Writes slot k's drafts to verify to `drafts[k]`; returns the expected tokens.
 pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts: []u32) f32 {
-    return chooseGroupRowsLimited(p, costs, drafts, MAX_GROUP_ROWS);
-}
-
-pub fn chooseGroupRowsLimited(p: []const []const f32, costs: *const GroupCosts, drafts: []u32, row_limit: usize) f32 {
     const n = p.len;
-    std.debug.assert(n >= 1 and n <= row_limit and row_limit <= MAX_GROUP_ROWS);
+    std.debug.assert(n >= 1 and n <= MAX_GROUP_ROWS);
     var alive: [MAX_GROUP_ROWS]f32 = @splat(1);
     var next: [MAX_GROUP_ROWS]u32 = @splat(0);
     var picks: [MAX_GROUP_ROWS]u8 = undefined;
     var tokens: [MAX_GROUP_ROWS + 1]f32 = undefined;
     tokens[n] = @floatFromInt(n);
     var r = n;
-    while (r < row_limit) {
+    while (r < MAX_GROUP_ROWS) {
         var pick: ?usize = null;
         var gain: f32 = 0;
         for (p, 0..) |pk, k| {
@@ -177,7 +216,8 @@ pub fn chooseGroupRowsLimited(p: []const []const f32, costs: *const GroupCosts, 
     var best: f32 = 0;
     for (n..r + 1) |rr| best = @max(best, tokens[rr] / costs[rr]);
     var chosen = n;
-    for (n..r + 1) |rr| if (tokens[rr] / costs[rr] >= best * (1 - spec_rounds.ROW_TIE)) {
+    const group_tie = envF32("MLX_DSPARK_GROUP_TIE", 0.0);
+    for (n..r + 1) |rr| if (tokens[rr] / costs[rr] >= best * (1 - group_tie)) {
         chosen = rr;
         break;
     };
@@ -190,38 +230,27 @@ pub fn chooseGroupRowsLimited(p: []const []const f32, costs: *const GroupCosts, 
 /// being the group's plain step. Fitted on an M5 Ultra (`DSV41_GROUP`), scaled by what this machine's rounds took: slowly,
 /// and by at most a quarter per sample (`PlainCost`'s rule).
 pub const GroupCost = struct {
-    const BASE: f32 = 12;
-    const PER_STATE: f32 = 4.6;
-    const PER_ROW: f32 = 4.4;
+    const BASE: f32 = 18.0;
+    const PER_STATE: f32 = 5.0;
+    const PER_ROW: f32 = 1.40;
 
     scale: f32 = 1,
-    row_scale: f32 = 1,
-    seen_plain: bool = false,
 
-    fn basePrior(states: usize) f32 {
-        return BASE + PER_STATE * @as(f32, @floatFromInt(states));
+    fn perRow() f32 {
+        return envF32("MLX_DSPARK_PER_ROW", PER_ROW);
     }
 
     fn prior(states: usize, rows: usize) f32 {
-        return basePrior(states) + PER_ROW * @as(f32, @floatFromInt(rows -| states));
-    }
-
-    /// Seed the plain-step scale once from a measured 1-row `plain_ms`, before any group plain step runs.
-    /// Per-row cost starts at 0.75 * scale (~3.3 ms/row at 16.5 ms plain, ~2.4 ms/row at 12.2 ms plain) and adapts online.
-    pub fn seedPlain(self: *GroupCost, plain_ms: f32) void {
-        if (self.seen_plain or !std.math.isFinite(plain_ms) or plain_ms <= 0) return;
-        self.scale = plain_ms / basePrior(1);
-        self.row_scale = self.scale * 0.75;
-        self.seen_plain = true;
+        return BASE + PER_STATE * @as(f32, @floatFromInt(states)) + perRow() * @as(f32, @floatFromInt(rows -| states));
     }
 
     pub fn ms(self: *const GroupCost, states: usize, rows: usize) f32 {
-        return self.scale * basePrior(states) + self.row_scale * PER_ROW * @as(f32, @floatFromInt(rows -| states));
+        return self.scale * prior(states, rows);
     }
 
     /// What one more verify row costs.
     pub fn rowMs(self: *const GroupCost) f32 {
-        return self.row_scale * PER_ROW;
+        return self.scale * perRow();
     }
 
     /// The verify's ms by rows for a group of `states` slots (index = rows, below `states` unused).
@@ -234,27 +263,8 @@ pub const GroupCost = struct {
     /// A verify of `rows` rows over `states` slots took `took` ms.
     pub fn sample(self: *GroupCost, states: usize, rows: usize, took: f32) void {
         if (!std.math.isFinite(took) or took <= 0) return;
-        // Ignore one-time Metal PSO compilation spikes once the machine's plain step is established.
-        if (self.seen_plain and took > self.ms(states, rows) * 2.5) return;
-        const extra = rows -| states;
-        if (extra == 0) {
-            const want = took / basePrior(states);
-            self.scale += 0.1 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
-            if (!self.seen_plain) self.row_scale = self.scale;
-            self.seen_plain = true;
-            return;
-        }
-        if (!self.seen_plain) {
-            const want = took / prior(states, rows);
-            self.scale += 0.1 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
-            self.row_scale = self.scale;
-            return;
-        }
-        const base_ms = self.scale * basePrior(states);
-        const rem = took - base_ms;
-        const raw_rs = if (rem > 0) rem / (PER_ROW * @as(f32, @floatFromInt(extra))) else 0.20 * self.scale;
-        const target_rs = std.math.clamp(raw_rs, 0.20 * self.scale, 1.5 * self.scale);
-        self.row_scale += 0.15 * (std.math.clamp(target_rs, self.row_scale * 0.8, self.row_scale * 1.25) - self.row_scale);
+        const want = took / prior(states, rows);
+        self.scale += 0.1 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
     }
 };
 
@@ -301,231 +311,6 @@ pub const PositionStats = struct {
         return w.buffered();
     }
 };
-
-/// DeepSeek-V4.1-Flash 512 GB M5 Ultra verify cost ladders (ms by verify rows R=1..8):
-/// - `DSV41_512_LADDER`: live post-tilefix (243a61d) measured verify ladder.
-/// - `DSV41_512_DPF_LADDER`: post `--dec-proj-fast` (5f7938f) verify ladder.
-/// Both eliminate GLM-5.3's artificial R=5->6 (+15.2%) cliff for DeepSeek-V4.1.
-pub const DSV41_512_LADDER = [8]f32{ 16.36, 20.56, 23.65, 27.40, 30.70, 35.23, 39.33, 42.31 };
-pub const DSV41_512_DPF_LADDER = [8]f32{ 16.34, 20.55, 23.54, 27.15, 29.61, 33.91, 37.48, 40.36 };
-pub const DSV41_512_DRAFT_RATIO: f32 = 3.31 / 16.36;
-pub const DSV41_512_DPF_DRAFT_RATIO: f32 = 3.25 / 16.34;
-/// Width-scaled 512 M5 Ultra `stagebw` draft latency model: `draft_ms(B) = 1.85 + 0.29 * B` ms at `plain_ms = 16.34`
-/// (`B=3 -> 2.72 ms`, `B=5 -> 3.30 ms`, `B=7 -> 3.88 ms`).
-pub const DSV41_512_DRAFT_BASE_MS: f32 = 1.85;
-pub const DSV41_512_DRAFT_PER_B_MS: f32 = 0.29;
-pub const DSV41_512_DRAFT_PLAIN_REF_MS: f32 = 16.34;
-
-/// Scale M5 Ultra `stagebw` draft latency by actual chosen draft width `B`, normalized to `plain_ms`.
-pub fn draftMsForBlock(block: usize, plain_ms: f32) f32 {
-    const b: f32 = @floatFromInt(@max(block, 1));
-    return (DSV41_512_DRAFT_BASE_MS + DSV41_512_DRAFT_PER_B_MS * b) / DSV41_512_DRAFT_PLAIN_REF_MS * plain_ms;
-}
-
-/// DeepSeek-512 verify ladder scaled so one row costs `plain_ms` (extrapolated linearly past R=8).
-pub fn dsv41Costs(plain_ms: f32, proj_fast: bool) Costs {
-    const base = if (proj_fast) DSV41_512_DPF_LADDER else DSV41_512_LADDER;
-    var out: Costs = undefined;
-    out[0] = 0;
-    const scale = plain_ms / base[0];
-    const slope = base[base.len - 1] - base[base.len - 2];
-    for (1..MAX_ROWS + 1) |r| {
-        const ms = if (r <= base.len) base[r - 1] else base[base.len - 1] + slope * @as(f32, @floatFromInt(r - base.len));
-        out[r] = ms * scale;
-    }
-    return out;
-}
-
-/// Bitmask for `MLX_SERVE_DSPARK_GROW_POLICY` (`--dspark-grow-policy` / `--dspark-grow-policy-parts`):
-/// bit 0 = `grow` (EMA-gated --dspark-grow: ema >= 2.5 || acc >= 4),
-/// bit 1 = `stagebw` (widen stagebw MXFP4 up/down to B=7..8, <= 24 picks, bit-identical to stagefp4),
-/// bit 2 = `policy` (Dinkelbach true-round stopping with DeepSeek-512 verify cost ladder).
-pub const grow_policy_grow_bit: u8 = 1;
-pub const grow_policy_stagebw_bit: u8 = 2;
-pub const grow_policy_policy_bit: u8 = 4;
-pub const grow_policy_all_bits: u8 = grow_policy_grow_bit | grow_policy_stagebw_bit | grow_policy_policy_bit;
-
-pub fn parseGrowPolicyParts(raw: []const u8) error{InvalidDsparkGrowPolicy}!u8 {
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "0") or std.mem.eql(u8, trimmed, "off") or std.mem.eql(u8, trimmed, "none")) return 0;
-    var mask: u8 = 0;
-    var count: usize = 0;
-    var it = std.mem.tokenizeAny(u8, trimmed, ",+ ");
-    while (it.next()) |p| {
-        count += 1;
-        if (std.mem.eql(u8, p, "1") or std.mem.eql(u8, p, "on") or std.mem.eql(u8, p, "all")) {
-            mask |= grow_policy_all_bits;
-        } else if (std.mem.eql(u8, p, "grow")) {
-            mask |= grow_policy_grow_bit;
-        } else if (std.mem.eql(u8, p, "stagebw")) {
-            mask |= grow_policy_stagebw_bit;
-        } else if (std.mem.eql(u8, p, "policy")) {
-            mask |= grow_policy_policy_bit;
-        } else {
-            return error.InvalidDsparkGrowPolicy;
-        }
-    }
-    return if (count == 0) error.InvalidDsparkGrowPolicy else mask;
-}
-
-pub fn growPolicyMaskOf(raw: ?[]const u8) u8 {
-    const v = raw orelse return 0;
-    return parseGrowPolicyParts(v) catch 0;
-}
-
-/// Online renewal-reward (Dinkelbach) throughput tracker in plain-step units (`tok / (round_ms / plain_ms)`):
-/// invariant to `plain_ms` shifts, unbiased across early rounds via exponential forgetting (`KEEP = 0.95`),
-/// and floored at plain-step rate (`1.0 tok / plain_step`) so extra rows are never bought slower than plain decode.
-pub const Dinkelbach = struct {
-    pub const KEEP: f32 = 0.95;
-
-    ema_tok: f32 = 0,
-    ema_units: f32 = 0,
-
-    /// Current shadow price `lambda` in tok/ms, or null before any stage round has been observed.
-    pub fn lambda(self: *const Dinkelbach, plain_ms: f32) ?f32 {
-        if (self.ema_units <= 0 or !std.math.isFinite(plain_ms) or plain_ms <= 0) return null;
-        const rate_plain = @max(@as(f32, 1.0), self.ema_tok / self.ema_units);
-        if (!std.math.isFinite(rate_plain)) return null;
-        return rate_plain / plain_ms;
-    }
-
-    /// Record a completed stage round emitting `tokens` (= 1 + accepted) at modeled true round cost `round_ms`.
-    pub fn observe(self: *Dinkelbach, tokens: u32, round_ms: f32, plain_ms: f32) void {
-        if (!std.math.isFinite(round_ms) or round_ms <= 0 or !std.math.isFinite(plain_ms) or plain_ms <= 0) return;
-        const units = round_ms / plain_ms;
-        if (!std.math.isFinite(units) or units <= 0) return;
-        self.ema_tok = self.ema_tok * KEEP + @as(f32, @floatFromInt(tokens));
-        self.ema_units = self.ema_units * KEEP + units;
-    }
-};
-
-/// Dinkelbach true-round stopping over `T(R) = draft_ms + costs[R]` (no artificial `ROW_TIE` cutoff):
-/// - Before `lam` is established (round 0, `lam == null`), maximizes true-round rate `E[tok(R)] / (draft_ms + costs[R])`.
-/// - Once `lam` (tok/ms) is tracked, maximizes renewal-reward surplus `E[tok(R)] - lam * (draft_ms + costs[R])`.
-/// Strict tie margin (`1e-6`) favors fewer verify rows only on exact ties.
-pub fn chooseRowsDinkelbach(p: []const f32, costs: *const Costs, draft_ms: f32, lam: ?f32) Choice {
-    const n: usize = @min(p.len, MAX_DRAFTS);
-    var tokens: [MAX_ROWS + 1]f32 = undefined;
-    tokens[1] = 1;
-    var alive: f32 = 1;
-    for (p[0..n], 0..) |pk, k| {
-        alive *= if (pk >= 0) @min(pk, 1) else 0; // a NaN is no acceptance
-        tokens[k + 2] = tokens[k + 1] + alive;
-    }
-    const d_ms: f32 = if (std.math.isFinite(draft_ms) and draft_ms >= 0) draft_ms else 0;
-    var best_r: usize = 1;
-    if (lam) |l| {
-        if (!std.math.isFinite(l) or l <= 0) return .{ .rows = 1, .tokens = 1, .ms = costs[1] };
-        var best_val: f32 = -std.math.inf(f32);
-        for (1..n + 2) |r| {
-            const t = d_ms + costs[r];
-            if (!std.math.isFinite(t) or t <= 0) continue;
-            const val = tokens[r] - l * t;
-            if (val > best_val + 1e-6) {
-                best_val = val;
-                best_r = r;
-            }
-        }
-    } else {
-        var best_rate: f32 = -std.math.inf(f32);
-        for (1..n + 2) |r| {
-            const t = d_ms + costs[r];
-            if (!std.math.isFinite(t) or t <= 0) continue;
-            const rate = tokens[r] / t;
-            if (rate > best_rate + 1e-6) {
-                best_rate = rate;
-                best_r = r;
-            }
-        }
-    }
-    return .{ .rows = @intCast(best_r), .tokens = tokens[best_r], .ms = costs[best_r] };
-}
-
-/// EMA-gated dynamic draft width (`B in {3, 5, 7}`) & `--dspark-grow` trigger:
-/// - High-accept regime (`ema_acc >= 2.5 || accepted >= 4`): grow to `grow` (`B = 7`).
-/// - Low-accept prose regime (`allow_shrink` and `ema_rows <= 2.6`): shrink to `SHRINK_BLOCK` (`B = 3`, ~2.72 ms draft).
-/// - Mid regime (or round 0 before observations): stay at `base` (`B = 5`).
-/// Uses exponential forgetting (`KEEP = 0.75`, steady-state alpha = 0.25) so early rounds are unbiased.
-pub const GrowGate = struct {
-    pub const KEEP: f32 = 0.75;
-    pub const EMA_THRESHOLD: f32 = 2.5;
-    pub const ACC_THRESHOLD: u32 = 4;
-    pub const SHRINK_BLOCK: usize = 3;
-    pub const SHRINK_ROWS_THRESHOLD: f32 = 2.6;
-
-    ema_sum: f32 = 0,
-    rows_sum: f32 = 0,
-    ema_weight: f32 = 0,
-
-    pub fn ema(self: *const GrowGate) f32 {
-        return if (self.ema_weight > 0) self.ema_sum / self.ema_weight else 0;
-    }
-
-    pub fn emaRows(self: *const GrowGate) f32 {
-        return if (self.ema_weight > 0) self.rows_sum / self.ema_weight else 0;
-    }
-
-    pub fn chooseBlock(
-        ema_rows: f32,
-        ema_acc: f32,
-        accepted: u32,
-        has_obs: bool,
-        base: usize,
-        grow: usize,
-        allow_shrink: bool,
-    ) usize {
-        if (grow > base and ((has_obs and ema_acc >= EMA_THRESHOLD) or accepted >= ACC_THRESHOLD)) return grow;
-        if (allow_shrink and has_obs and base > SHRINK_BLOCK and ema_rows <= SHRINK_ROWS_THRESHOLD) return SHRINK_BLOCK;
-        return base;
-    }
-
-    /// Pure prediction of whether observing `accepted` would trigger grow (for `--dspark-queue` `next_block`).
-    pub fn peekNext(self: *const GrowGate, accepted: u32) bool {
-        const next_sum = self.ema_sum * KEEP + @as(f32, @floatFromInt(accepted));
-        const next_weight = self.ema_weight * KEEP + 1;
-        return (next_sum / next_weight) >= EMA_THRESHOLD or accepted >= ACC_THRESHOLD;
-    }
-
-    /// Pure prediction of the next draft block `B in {3, 5, 7}` if this round verifies `verified_rows` and accepts `accepted`.
-    pub fn peekNextBlock(
-        self: *const GrowGate,
-        verified_rows: u32,
-        accepted: u32,
-        base: usize,
-        grow: usize,
-        allow_shrink: bool,
-    ) usize {
-        const next_sum = self.ema_sum * KEEP + @as(f32, @floatFromInt(accepted));
-        const next_rows = self.rows_sum * KEEP + @as(f32, @floatFromInt(verified_rows));
-        const next_weight = self.ema_weight * KEEP + 1;
-        return chooseBlock(next_rows / next_weight, next_sum / next_weight, accepted, true, base, grow, allow_shrink);
-    }
-
-    /// Record a stage round's accepted drafts and return whether the next round should draft the grown block.
-    pub fn observe(self: *GrowGate, accepted: u32) bool {
-        self.ema_sum = self.ema_sum * KEEP + @as(f32, @floatFromInt(accepted));
-        self.rows_sum = self.rows_sum * KEEP + @as(f32, @floatFromInt(accepted + 1));
-        self.ema_weight = self.ema_weight * KEEP + 1;
-        return self.ema() >= EMA_THRESHOLD or accepted >= ACC_THRESHOLD;
-    }
-
-    /// Record a stage round's verified rows (`d.len + 1`) and accepted drafts; return the next draft block `B in {3, 5, 7}`.
-    pub fn observeRound(
-        self: *GrowGate,
-        verified_rows: u32,
-        accepted: u32,
-        base: usize,
-        grow: usize,
-        allow_shrink: bool,
-    ) usize {
-        self.ema_sum = self.ema_sum * KEEP + @as(f32, @floatFromInt(accepted));
-        self.rows_sum = self.rows_sum * KEEP + @as(f32, @floatFromInt(verified_rows));
-        self.ema_weight = self.ema_weight * KEEP + 1;
-        return chooseBlock(self.emaRows(), self.ema(), accepted, true, base, grow, allow_shrink);
-    }
-};
-
 
 const testing = std.testing;
 
@@ -681,12 +466,12 @@ test "Drafting: a losing draft owes plain rounds, doubling to a cap; a winning p
         d.record(5, 10);
         var owed: u32 = 0;
         while (!d.shouldDraft()) owed += 1;
-        try testing.expect(owed <= 32);
+        try testing.expect(owed <= Drafting.MAX_PERIOD);
     }
     d.record(5, 10);
     var owed: u32 = 0;
     while (!d.shouldDraft()) owed += 1;
-    try testing.expectEqual(@as(u32, 32), owed);
+    try testing.expectEqual(@as(u32, Drafting.MAX_PERIOD), owed);
     // A probe that pays clears the debt.
     d.record(60, 10);
     try testing.expect(d.shouldDraft());
@@ -746,7 +531,7 @@ test "chooseGroupRows: rows go to the likeliest drafts across slots, none when t
     var drafts: [2]u32 = undefined;
     // A sure copy and an unsure stage draft: the sure slot takes the rows.
     const sure: [8]f32 = @splat(0.97);
-    const weak = [_]f32{ 0.2, 0.2, 0.2, 0.2, 0.2 };
+    const weak = [_]f32{ 0.05, 0.05, 0.05, 0.05, 0.05 };
     _ = chooseGroupRows(&.{ &sure, &weak }, &c2, &drafts);
     try testing.expect(drafts[0] >= 6);
     try testing.expectEqual(@as(u32, 0), drafts[1]);
@@ -808,164 +593,106 @@ test "GroupCost: rows and states cost more, and a slower machine's rounds scale 
     cost.sample(2, 4, std.math.nan(f32));
     cost.sample(2, 4, 1e9);
     try testing.expect(cost.scale <= 2.5);
-
-    // Once seeded with the machine's plain step, extra-row rounds adapt rowMs independently and ignore compile spikes.
-    var fp4: GroupCost = .{};
-    fp4.seedPlain(14.5);
-    const base2 = fp4.ms(2, 2);
-    for (0..80) |_| fp4.sample(2, 10, base2 + 8 * 2.0);
-    const before_spike = fp4.rowMs();
-    try testing.expectApproxEqAbs(@as(f32, 2.0), before_spike, 0.15);
-    try testing.expectApproxEqAbs(base2, fp4.ms(2, 2), 1e-4);
-    fp4.sample(3, 12, 650.0); // cold shader compile spike must not shift rowMs
-    try testing.expectEqual(before_spike, fp4.rowMs());
 }
 
-test "dsv41Costs: live 512 and dec-proj-fast verify ladders scale monotonically with plain_ms" {
-    const cur = dsv41Costs(16.36, false);
-    try testing.expectApproxEqAbs(@as(f32, 16.36), cur[1], 1e-4);
-    try testing.expectApproxEqAbs(@as(f32, 30.70), cur[5], 1e-3);
-    try testing.expectApproxEqAbs(@as(f32, 35.23), cur[6], 1e-3);
-    try testing.expectApproxEqAbs(@as(f32, 39.33), cur[7], 1e-3);
-    try testing.expectApproxEqAbs(@as(f32, 42.31), cur[8], 1e-3);
-    const dpf = dsv41Costs(16.34, true);
-    try testing.expectApproxEqAbs(@as(f32, 16.34), dpf[1], 1e-4);
-    try testing.expectApproxEqAbs(@as(f32, 40.36), dpf[8], 1e-3);
-    // Past R=8 extrapolates linearly by R=7..8 slope, never cheaper for more rows.
-    for (2..MAX_ROWS + 1) |r| {
-        try testing.expect(cur[r] > cur[r - 1]);
-        try testing.expect(dpf[r] > dpf[r - 1]);
+const WARM: f32 = 10;
+
+fn simulateGroup(group: *Drafting, own: *[4]Drafting, ticks: usize, rows: u32, kept: u32) [4]u32 {
+    const cost: GroupCost = .{};
+    const token_ms = cost.ms(4, 4) / 4;
+    var ptrs: [4]?*Drafting = undefined;
+    for (own, &ptrs) |*d, *p| p.* = d;
+    const eligible: [4]bool = @splat(true);
+    var drafted: [4]u32 = @splat(0);
+    for (0..ticks) |_| {
+        var stage: [4]bool = undefined;
+        group.chooseGroup(&ptrs, &eligible, &stage);
+        var b: [4]u32 = @splat(0);
+        var a: [4]u32 = @splat(0);
+        for (stage, &b, &a, &drafted) |s, *bk, *ak, *dk| if (s) {
+            bk.* = rows;
+            ak.* = kept;
+            dk.* += 1;
+        };
+        group.recordGroup(&ptrs, &stage, &b, &a, token_ms, cost.rowMs(), 8);
     }
-    try testing.expectApproxEqAbs(@as(f32, 42.31 + (42.31 - 39.33)), cur[9], 1e-3);
-    // Scaling to half plain_ms halves the entire ladder.
-    const half = dsv41Costs(8.18, false);
-    try testing.expectApproxEqAbs(cur[8] / 2, half[8], 1e-3);
+    return drafted;
 }
 
-test "chooseRowsDinkelbach: replaces GLM R=5->6 cliff and ROW_TIE, tracks online lambda, handles poison" {
-    const c512 = dsv41Costs(16.36, false);
-    const glm = priorCosts(16.36);
-    const d_ms = DSV41_512_DRAFT_RATIO * 16.36;
-    // Code-like round where draft #5 is confident (0.82) after 4 good drafts:
-    // GLM priorCosts + ROW_TIE=0.02 cuts at R=5 (dropping draft #5); Dinkelbach on 512 ladder keeps R=6.
-    const p_cut = [_]f32{ 0.94, 0.94, 0.94, 0.92, 0.82 };
-    try testing.expectEqual(@as(u32, 5), chooseRows(&p_cut, &glm).rows);
-    const r0 = chooseRowsDinkelbach(&p_cut, &c512, d_ms, null);
-    try testing.expectEqual(@as(u32, 6), r0.rows);
-    // With online lambda at code rate (~135 tok/s = 0.135 tok/ms):
-    // 5th draft marginal survival = 0.94^3*0.92*0.82 = 0.626 > 0.135 * 4.53 = 0.612 -> buys R=6!
-    const r_code = chooseRowsDinkelbach(&p_cut, &c512, d_ms, 0.135);
-    try testing.expectEqual(@as(u32, 6), r_code.rows);
-    // Same round at ultra-fast lambda (0.160 tok/ms): marginal 0.626 < 0.160 * 4.53 = 0.725 -> stops at R=5.
-    const r_fast = chooseRowsDinkelbach(&p_cut, &c512, d_ms, 0.160);
-    try testing.expectEqual(@as(u32, 5), r_fast.rows);
-    // Weak round: buys R=1 (t1 alone) at high lambda, or R=2 if marginal beats plain lambda.
-    const weak = [_]f32{ 0.30, 0.20, 0.10, 0.10, 0.10 };
-    try testing.expectEqual(@as(u32, 1), chooseRowsDinkelbach(&weak, &c512, d_ms, 0.10).rows);
-    // Grown 7-draft confident chain buys all 8 rows.
-    const sure7 = [_]f32{ 0.96, 0.96, 0.96, 0.95, 0.94, 0.88, 0.84 };
-    try testing.expectEqual(@as(u32, 8), chooseRowsDinkelbach(&sure7, &c512, d_ms, 0.135).rows);
-    // NaN probability or infinite costs never crash or produce out-of-range rows.
-    const bad = [_]f32{ std.math.nan(f32), 0.95, 0.95 };
-    try testing.expectEqual(@as(u32, 1), chooseRowsDinkelbach(&bad, &c512, d_ms, 0.10).rows);
-    var inf_c = c512;
-    inf_c[7] = std.math.inf(f32);
-    inf_c[8] = std.math.inf(f32);
-    try testing.expect(chooseRowsDinkelbach(&sure7, &inf_c, d_ms, 0.135).rows <= 6);
+test "dspark group backoff: four staggered slots keeping their drafts draft every round together" {
+    var own: [4]Drafting = undefined;
+    for (&own, 0..) |*d, k| d.* = .{ .owed = @intCast(k), .period = 4 };
+    var group: Drafting = .{};
+    try testing.expectEqual([4]u32{ 64, 64, 64, 64 }, simulateGroup(&group, &own, 64, 4, 3));
+    try testing.expect(group.period <= 2 and group.owed == 0);
+    for (own, 0..) |d, k| try testing.expect(d.owed == k and d.period == 4);
 }
 
-test "Dinkelbach tracker: unbiased early average, plain-step floor, plain_ms scale-invariance, regime adaptation" {
-    var d = Dinkelbach{};
-    try testing.expect(d.lambda(16.36) == null);
-    // Observe a losing prose round (1 tok in 20 ms vs 16.36 ms plain): floored at plain rate 1 / 16.36.
-    d.observe(1, 20.0, 16.36);
-    try testing.expectApproxEqAbs(@as(f32, 1.0 / 16.36), d.lambda(16.36).?, 1e-5);
-    // Shift into code regime (5 tok in 34 ms = 2.406x plain): adapts cleanly and scales inversely with plain_ms.
-    for (0..60) |_| d.observe(5, 34.0, 16.36);
-    const l1 = d.lambda(16.36).?;
-    const l2 = d.lambda(8.18).?;
-    try testing.expectApproxEqAbs(@as(f32, 5.0 / 34.0), l1, 0.01);
-    try testing.expectApproxEqAbs(l1 * 2.0, l2, 1e-4);
-    // Poison inputs ignored.
-    d.observe(5, std.math.nan(f32), 16.36);
-    d.observe(5, -1.0, 16.36);
-    try testing.expectApproxEqAbs(l1, d.lambda(16.36).?, 1e-5);
+test "dspark group backoff: a group whose drafts buy no row, or keep too few, backs off to the longest wait" {
+    var own: [4]Drafting = @splat(.{});
+    var group: Drafting = .{ .gain = WARM, .wall = WARM };
+    const max_probes: u32 = 200 / (Drafting.MAX_PERIOD + 1) + 6;
+    for (simulateGroup(&group, &own, 200, 0, 0)) |n| try testing.expect(n <= max_probes);
+    try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
+    for (own) |d| try testing.expect(d.skipped == group.skipped and d.probes == group.probes and d.skipped > 150);
+    var poor: Drafting = .{ .gain = WARM, .wall = WARM };
+    for (simulateGroup(&poor, &own, 200, 8, 1)) |n| try testing.expect(n <= max_probes + 12);
+    try testing.expectEqual(Drafting.MAX_PERIOD, poor.period);
 }
 
-test "GrowGate: triggers on ema >= 2.5 or acc >= 4, stays quiet on prose, peekNext matches observe" {
-    var g = GrowGate{};
-    // Prose-like rounds (0, 1, 2, 1, 0): never triggers grow.
-    for ([_]u32{ 0, 1, 2, 1, 0, 2, 1 }) |acc| {
-        const pred = g.peekNext(acc);
-        const got = g.observe(acc);
-        try testing.expectEqual(pred, got);
-        try testing.expect(!got);
-    }
-    // Single acc == 4 round immediately triggers grow even while ema < 2.5.
-    try testing.expect(g.peekNext(4));
-    try testing.expect(g.observe(4));
-    try testing.expect(g.ema() < 2.5);
-    // Sustained 3-accept code rounds pull ema >= 2.5 and stay grown even on an acc == 2 hiccup.
-    var g2 = GrowGate{};
-    for (0..4) |_| try testing.expect(g2.observe(3));
-    try testing.expect(g2.ema() >= 2.5);
-    // A single acc == 2 round still keeps ema >= 2.5 -> stays grown!
-    try testing.expect(g2.peekNext(2));
-    try testing.expect(g2.observe(2));
-    // Sustained prose shift (acc == 0, 1) cools ema below 2.5 and stops growing.
-    for (0..6) |_| _ = g2.observe(1);
-    try testing.expect(!g2.observe(1));
+test "dspark group backoff: a slot bought no row adds no loss to the group's round and leaves slot debt untouched" {
+    var group: Drafting = .{};
+    var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
+    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
+    const stage = [_]bool{ true, true };
+    group.recordGroup(&ptrs, &stage, &.{ 2, 0 }, &.{ 2, 0 }, 10, 4, 6);
+    try testing.expectApproxEqAbs(@as(f32, 20), group.gain, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 14), group.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 0), group.owed);
+    try testing.expect(own[0].wall == WARM and own[1].wall == WARM);
 }
 
-test "dspark-grow-policy: dynamic B in {3, 5, 7} and width-scaled draftMsForBlock" {
-    try testing.expectApproxEqAbs(@as(f32, 2.72), draftMsForBlock(3, 16.34), 1e-4);
-    try testing.expectApproxEqAbs(@as(f32, 3.30), draftMsForBlock(5, 16.34), 1e-4);
-    try testing.expectApproxEqAbs(@as(f32, 3.88), draftMsForBlock(7, 16.34), 1e-4);
-    try testing.expectApproxEqAbs(@as(f32, 1.36), draftMsForBlock(3, 8.17), 1e-4);
-
-    // Round 0 (no observations) starts at base=5 even with allow_shrink=true.
-    try testing.expectEqual(@as(usize, 5), GrowGate.chooseBlock(0, 0, 0, false, 5, 7, true));
-
-    // Low-accept prose (verified_rows=2, acc=1 -> ema_rows=2.0 <= 2.6) shrinks to B=3 when allow_shrink=true,
-    // but stays at B=5 when allow_shrink=false (stock behavior preserved!).
-    var g = GrowGate{};
-    try testing.expectEqual(@as(usize, 5), g.peekNextBlock(2, 1, 5, 7, false));
-    try testing.expectEqual(@as(usize, 3), g.peekNextBlock(2, 1, 5, 7, true));
-    try testing.expectEqual(@as(usize, 3), g.observeRound(2, 1, 5, 7, true));
-    for (0..4) |_| {
-        try testing.expectEqual(@as(usize, 3), g.observeRound(2, 0, 5, 7, true));
-    }
-    try testing.expect(g.emaRows() <= GrowGate.SHRINK_ROWS_THRESHOLD);
-
-    // Transition from prose (B=3) to code (verified_rows=4, acc=3): quickly wakes up to B=5, then B=7!
-    var woke_to_5 = false;
-    for (0..4) |_| {
-        const pred = g.peekNextBlock(4, 3, 5, 7, true);
-        const got = g.observeRound(4, 3, 5, 7, true);
-        try testing.expectEqual(pred, got);
-        if (got == 5) woke_to_5 = true;
-    }
-    try testing.expect(woke_to_5);
-    // Once at B=5, accepting 4 drafts (or pushing ema_acc >= 2.5) immediately promotes to B=7.
-    try testing.expectEqual(@as(usize, 7), g.peekNextBlock(5, 4, 5, 7, true));
-    try testing.expectEqual(@as(usize, 7), g.observeRound(5, 4, 5, 7, true));
-    // Mid regime (verified_rows=3, acc=2) stays at B=5 (neither <= 2.6 rows nor >= 2.5 acc).
-    var gmid = GrowGate{};
-    for (0..5) |_| {
-        try testing.expectEqual(@as(usize, 5), gmid.observeRound(3, 2, 5, 7, true));
-    }
+test "dspark group backoff: a full verify leaving no learning slots records nothing" {
+    var group: Drafting = .{};
+    var own: [2]Drafting = @splat(.{ .gain = WARM, .wall = WARM });
+    const ptrs = [_]?*Drafting{ &own[0], &own[1] };
+    group.recordGroup(&ptrs, &[_]bool{ false, false }, &.{ 0, 0 }, &.{ 0, 0 }, 10, 4, 6);
+    try testing.expect(group.wall == 0 and group.gain == 0 and group.owed == 0);
 }
 
-test "exact-group-verify reserves every anchor and prices only the remaining rows" {
-    const high: [7]f32 = @splat(1);
-    const low: [7]f32 = @splat(0.02);
-    const p = [_][]const f32{ &low, &high, &low, &low };
-    const costs: GroupCosts = @splat(1);
-    var drafts: [4]u32 = undefined;
-    for (2..5) |n| {
-        for (n..9) |limit| {
-            _ = chooseGroupRowsLimited(p[0..n], &costs, drafts[0..n], limit);
-            for (drafts[0..n], 0..) |d, k| try testing.expectEqual(if (k == 1) limit - n else 0, d);
-        }
-    }
+test "dspark group backoff: one decision for every eligible slot, counted in each one's stats; a slot without a policy always drafts" {
+    var group: Drafting = .{ .owed = 1 };
+    var own: [3]Drafting = @splat(.{});
+    const ptrs = [_]?*Drafting{ &own[0], null, &own[1], &own[2] };
+    const eligible = [_]bool{ true, true, true, false };
+    var stage: [4]bool = undefined;
+    group.chooseGroup(&ptrs, &eligible, &stage);
+    try testing.expectEqual([4]bool{ false, true, false, false }, stage);
+    try testing.expect(own[0].skipped == 1 and own[1].skipped == 1 and own[2].skipped == 0);
+    group.chooseGroup(&ptrs, &eligible, &stage);
+    try testing.expectEqual([4]bool{ true, true, true, false }, stage);
+    try testing.expect(group.probes == 1 and own[0].probes == 1 and own[1].probes == 1 and own[2].probes == 0);
+    group.owed = 2;
+    group.chooseGroup(&ptrs, &[_]bool{ false, true, false, false }, &stage);
+    try testing.expectEqual([4]bool{ false, true, false, false }, stage);
+    try testing.expectEqual(@as(u32, 2), group.owed);
 }
+
+test "dspark group backoff: cold start keeping zero drafts on round 0 backs off immediately" {
+    var d: Drafting = .{};
+    d.record(0, 8);
+    try testing.expectApproxEqAbs(@as(f32, 8), d.wall, 1e-4);
+    try testing.expectEqual(@as(u32, 1), d.owed);
+    try testing.expectEqual(@as(u32, 2), d.period);
+
+    var own_g: [4]Drafting = @splat(.{});
+    var group: Drafting = .{};
+    const max_probes: u32 = 200 / (Drafting.MAX_PERIOD + 1) + 6;
+    for (simulateGroup(&group, &own_g, 200, 0, 0)) |n| try testing.expect(n <= max_probes);
+    try testing.expectEqual(Drafting.MAX_PERIOD, group.period);
+
+    var zero_accept: Drafting = .{};
+    for (simulateGroup(&zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= max_probes);
+    try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
+}
+

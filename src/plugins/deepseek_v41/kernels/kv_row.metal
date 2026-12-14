@@ -19,7 +19,8 @@ const int head = D - RD;
 if (d >= head) {
   const int p = (d - head) / 2, b = d - (d - head) % 2;
   const float x1 = t_y[b], x2 = t_y[b + 1];
-  const float theta = float(l + off) * (1.0f / periods[p]);
+  const int pos_i = PER_ROW ? off[l] : (l + off[0]);
+  const float theta = float(pos_i) * (1.0f / periods[p]);
   const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
   r = float(T((d - head) % 2 == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
 }

@@ -39,6 +39,7 @@ const sendEnsureLoadedError = @import("../http/errors.zig").sendEnsureLoadedErro
 const countRejected = @import("../http/errors.zig").countRejected;
 const contextOverflowMessage = @import("../http/errors.zig").contextOverflowMessage;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
+const sendWrongModel = @import("../http/errors.zig").sendWrongModel;
 const MediaItem = @import("../media/placeholders.zig").MediaItem;
 const prepareMultimodalItems = @import("../media/encode.zig").prepareMultimodalItems;
 const multimodalFailure = @import("../media/encode.zig").multimodalFailure;
@@ -67,7 +68,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     const hears = mlx_engine.facts(lm).hears;
     if (!hears) {
         log.warn("POST /v1/audio/transcriptions -> 400 (no audio tower)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This model does not transcribe audio: target a Qwen3-ASR model (and do not run it with --no-vision, which drops its audio tower)", 400);
+        try sendWrongModel(allocator, stream, "This model does not transcribe audio: target a Qwen3-ASR model (and do not run it with --no-vision, which drops its audio tower)", 400);
         return;
     }
     const form = transcription_mod.parseForm(body, content_type) catch |err| {
@@ -214,7 +215,7 @@ fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel,
     const effective_ctx = getEffectiveContextLength(config);
     if (prompt_ids.len > effective_ctx) {
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../http/errors.zig").OverflowBuf = undefined;
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return null;
     }
@@ -283,7 +284,7 @@ pub fn handleSpeech(allocator: std.mem.Allocator, stream: *Conn, body: []const u
     const effective_ctx = getEffectiveContextLength(config);
     if (prompt_ids.len > effective_ctx) {
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../http/errors.zig").OverflowBuf = undefined;
         return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
     }
     const max_tokens = clampMaxTokens(SPEECH_MAX_FRAMES, prompt_ids.len, effective_ctx);

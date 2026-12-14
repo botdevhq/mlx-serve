@@ -1,6 +1,6 @@
 ---
 name: mlx-serve
-description: Hook an app, game or script up to the local mlx-serve server for LLM chat, embeddings, image, speech, music, sound effect, video and 3D generation, and Laya/Kev/Clef typed decisions, or make a whole film or music video on this Mac. Use when code should call mlx-serve or the user wants a video, song, pictures or game assets made locally.
+description: Hook an app, game or script up to the local mlx-serve server for LLM chat, embeddings, image, speech, music, sound effect, video and 3D generation, and d1/Clef typed decisions, or make a whole film or music video on this Mac. Use when code should call mlx-serve or the user wants a video, song, pictures or game assets made locally.
 ---
 
 # mlx-serve
@@ -51,12 +51,26 @@ names another 3D model. If no listed `3d` model is Idol, stop and tell the user 
 Models > Media > 3D, or `mlx-serve pull ddalcu/Idol-MLX-Serve-8bit` and then `POST /v1/models/rescan`);
 do not substitute another 3D model.
 
+## Recall (`--recall`, optional)
+
+Some servers run with `--recall`: a persistent record of the token ids of what
+the server has read and written, so re-sent prompts, regenerated replies and
+re-copied boilerplate decode faster. THE RECORD STORES EVERY PROMPT AND REPLY
+— token ids decode back into their exact text, so treat it like the
+conversations themselves. If the user asks about it: `GET /v1/recall` reports
+each record (ids held, landing rates, whether it is writing or read-only);
+`DELETE /v1/recall` empties the records (a record another server holds, or a
+`--recall-read-only` server, refuses). With an API key active the record
+serves loopback requests only, unless the operator passed `--recall-shared`.
+It is OFF unless the operator started the server with the flag.
+
 ## Loading and memory
 
 - Any request names its model with `"model": "<id>"`. An unloaded model loads on
   the first request, which can take seconds to minutes.
   `POST /v1/load-model {"model": "<id>"}` pre-warms one;
-  `POST /v1/unload-model {"model": "<id>"}` frees it. While a load runs,
+  `POST /v1/unload-model {"model": "<id>"}` frees it (pass `"if_idle": true`
+  to get 409 `model_busy` instead of unloading a busy or loading model). While a load runs,
   `GET /v1/load-progress` lists each loading model's `phase`, `done`/`total`
   and `eta_s`.
 - Everything runs on ONE machine and ONE GPU: the chat model you are running on,

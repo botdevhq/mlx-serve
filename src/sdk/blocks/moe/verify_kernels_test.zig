@@ -215,10 +215,10 @@ test "verify expert reduction preserves unsort multiply and sum" {
 }
 
 test "prefill expert reduction is bit-identical to unsort multiply and sum" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5EED_3A11);
-    // (top_k, hidden): Qwen3-30B-A3B (8, 2048), Qwen3.6-35B (10, 2560), and MiMo-V2.6 (8, 4096) geometries.
+    // (top_k, hidden): Qwen3-30B-A3B (8, 2048), Qwen3.6-35B (10, 2560) and MiMo-V2.6 (8, 4096) geometries.
     for ([_][2]c_int{ .{ 8, 2048 }, .{ 10, 2560 }, .{ 8, 4096 } }) |kh| for ([_][2]c_int{ .{ 1, 33 }, .{ 1, 2048 }, .{ 2, 1024 }, .{ 1, 8192 } }) |shape| {
         const count = shape[0] * shape[1] * kh[0];
         const down = try testRandWeightBf16(prng.random(), &.{ count, kh[1] }, s);
@@ -322,7 +322,7 @@ test "verify route packing preserves stable order and row indices" {
 }
 
 test "prefill route packing equals the stable argsort, its inverse and the row indices" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x50A7);
     for ([_]c_int{ 33, 1000, 8192 }) |tokens| for (0..3) |pattern| {
@@ -432,5 +432,57 @@ test "verify indexed expert inputs preserve projections without activation copie
             try testing.expect((try verifyIndexedExpertInput(s, x, signed, 64)) == null);
             try testing.expect((try verifyIndexedExpertInput(s, view, lhs, 64)) == null);
         }
+    }
+}
+
+test "moeBatchedRoutePack and moePrefillExpertReduce serve NAX batched decode with stable expert tiles" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xBA7C_1632);
+    const rnd = prng.random();
+    for ([_]c_int{ 16, 29, 32, 33, 64 }) |batch| {
+        const count = batch * 8;
+        const ids_buf = try testing.allocator.alloc(u32, @intCast(count));
+        defer testing.allocator.free(ids_buf);
+        for (ids_buf, 0..) |*v, i| v.* = if (batch == 64 and i % 8 == 0) 255 else rnd.intRangeLessThan(u32, 0, 256);
+        const input = mlx.mlx_array_new_data(ids_buf.ptr, &.{count}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(input);
+
+        var got = (try verify_kernels.moeBatchedRoutePack(s, input, 8, 256)) orelse return error.BatchedRoutePackDeclined;
+        defer got.deinit();
+        var order = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(order);
+        var inverse = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inverse);
+        var sorted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sorted);
+        var lhs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lhs);
+        try mlx.check(mlx.mlx_argsort_axis(&order, input, 0, s));
+        try mlx.check(mlx.mlx_argsort_axis(&inverse, order, 0, s));
+        try mlx.check(mlx.mlx_take_axis(&sorted, input, order, 0, s));
+        try mlx.check(mlx.mlx_floor_divide(&lhs, order, cachedScalarInt(8), s));
+        try testing.expect(try qsaArraysAllEqual(got.inverse, inverse, s));
+        try testing.expect(try qsaArraysAllEqual(got.sorted, sorted, s));
+        try testing.expect(try qsaArraysAllEqual(got.lhs, lhs, s));
+
+        const tiles = got.tiles orelse return error.MissingExpertTiles;
+        const reference = try @import("gather_qmm_nax.zig").scanTiles(sorted, count, 256, 32, s);
+        defer reference.deinit();
+        try testing.expect(try qsaArraysAllEqual(tiles.count, reference.count, s));
+        try mlx.check(mlx.mlx_array_eval(tiles.tiles));
+        try mlx.check(mlx.mlx_array_eval(reference.tiles));
+        const n = (mlx.mlx_array_data_uint32(tiles.count) orelse return error.MissingCount)[0] * 4;
+        try testing.expectEqualSlices(u32, mlx.mlx_array_data_uint32(reference.tiles).?[0..n], mlx.mlx_array_data_uint32(tiles.tiles).?[0..n]);
+
+        const down = try attn256RandBf16(rnd, &.{ count, 2048 }, s);
+        defer _ = mlx.mlx_array_free(down);
+        const scores = try attn256RandBf16(rnd, &.{ batch, 1, 8 }, s);
+        defer _ = mlx.mlx_array_free(scores);
+        const reduced = (try moePrefillExpertReduce(s, down, got.inverse, scores)) orelse return error.BatchedExpertReduceDeclined;
+        defer _ = mlx.mlx_array_free(reduced);
+        const ref = try expertReduceReference(s, down, got.inverse, scores);
+        defer _ = mlx.mlx_array_free(ref);
+        try testing.expect(try qsaArraysAllEqual(reduced, ref, s));
     }
 }

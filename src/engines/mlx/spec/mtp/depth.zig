@@ -114,11 +114,8 @@ pub fn mtpDraftSampling(self: *const Generator, step: u32) SamplingParams {
     );
 }
 
-/// Full Leviathan acceptance ratio; q clamped so a sampled draft (q > 0
-/// by construction) can never divide by an underflowed zero.
-pub fn specAcceptProb(p: f32, q_draft: f32) f32 {
-    return @min(1.0, p / @max(q_draft, 1e-12));
-}
+/// Full Leviathan acceptance ratio, delegating to the canonical guarded implementation.
+pub const specAcceptProb = @import("../../../../sdk/spec/mtp_acceptance.zig").specAcceptProb;
 
 /// Pure depth-policy step. `rate` is the windowed per-draft acceptance
 /// probability. Returns the new depth; 0 means "disable speculation".
@@ -403,6 +400,7 @@ test "mtpDraftGreedyAt: the greedy tail samples depth 0 only; a greedy request d
 
 test "greedy tail: an argmax draft consumes no draw index (mtpSamplingDraw)" {
     var g: Generator = undefined;
+    g.penalty_counts = .{};
     g.sampling = .{ .temperature = 1.0, .seed = 3, .draw = 5 };
     const greedy = g.mtpSamplingDraw(.{ .temperature = 0.0, .seed = 3 });
     try testing.expectEqual(@as(u64, 0), greedy.draw);

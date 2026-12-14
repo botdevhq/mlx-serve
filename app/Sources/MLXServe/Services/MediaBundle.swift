@@ -200,43 +200,6 @@ extension MediaBundle {
         )
     }
 
-    /// Laya typed decisions (`POST /v1/decisions`): one small repo, no root
-    /// config.json. Markers are the two configs discovery keys on plus the
-    /// weights and the tokenizer the encoder cannot run without.
-    static func laya(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
-        MediaBundle(
-            id: "laya:\(repo)",
-            displayName: displayName,
-            components: [
-                MediaComponent(
-                    repo: repo,
-                    selection: FileSelection(recursive: true),
-                    readyMarkers: ["rl_agent_config.json", "encoder/config.json", "model.safetensors", "tokenizer/tokenizer.json"]
-                ),
-            ],
-            sizeEstimateGB: sizeGB
-        )
-    }
-
-    /// Kev typed decisions: a Qwen3.5 trunk plus the pointer head. Markers
-    /// are the head, its config, the trunk's config and weight index, and the
-    /// tokenizer; the weights index covers both one-file and sharded packs.
-    static func kev(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
-        MediaBundle(
-            id: "kev:\(repo)",
-            displayName: displayName,
-            components: [
-                MediaComponent(
-                    repo: repo,
-                    selection: FileSelection(recursive: true),
-                    readyMarkers: ["kev_config.json", "kev_head.safetensors", "config.json",
-                                   "model.safetensors.index.json", "tokenizer.json"]
-                ),
-            ],
-            sizeEstimateGB: sizeGB
-        )
-    }
-
     static func clef(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
         MediaBundle(
             id: "clef:\(repo)",
@@ -386,7 +349,8 @@ extension MediaBundle {
     /// gated base repo); ready when the transformer file + three subdirs + config
     /// are present. Unlike FLUX the transformer is a top-level FILE, not a
     /// `transformer/` subdir — hence its own readyMarkers.
-    static func krea(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+    static func krea(repo: String, displayName: String, sizeGB: Double,
+                     transformer: String = "transformer_mixed_4_8.safetensors") -> MediaBundle {
         MediaBundle(
             id: "krea:\(repo)",
             displayName: displayName,
@@ -394,7 +358,7 @@ extension MediaBundle {
                 MediaComponent(
                     repo: repo,
                     selection: FileSelection(recursive: true),
-                    readyMarkers: ["config.json", "transformer_mixed_4_8.safetensors", "vae", "text_encoder", "tokenizer"]
+                    readyMarkers: ["config.json", transformer, "vae", "text_encoder", "tokenizer"]
                 ),
             ],
             sizeEstimateGB: sizeGB
@@ -582,6 +546,52 @@ extension MediaBundle {
         )
     }
 
+    /// HeartMuLa: a flat converted dir — the LM (`model.safetensors`) and the
+    /// HeartCodec decoder (`codec.safetensors`, the completeness marker the
+    /// converter writes last) beside config.json and the Llama-3 tokenizer.
+    static func heartmula(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "heartmula:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: [
+                        "model.safetensors", "codec.safetensors",
+                    ]),
+                    readyMarkers: ["config.json", "model.safetensors", "codec.safetensors", "tokenizer.json"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// ACE-Music-V1-Flash, ACE Music's repo as published: `lm/` (bf16, quantized
+    /// at load), `dit/`, `decoder/`, the `drafter/` the LM drafts music with, and
+    /// the root config.json the server claims it by. The repo's other LM exports
+    /// and the card's pictures stay behind. `dit/weights.safetensors` is the
+    /// server's completion marker, so a pack without the drafter still loads.
+    static func acemusic(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "acemusic:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, excludeSubstrings: [
+                        "lm-fp8/", "lm-int4/", "lm-int8/", "lm-mxfp8/", "assets/",
+                    ]),
+                    readyMarkers: [
+                        "config.json", "lm/model.safetensors", "lm/loop/weights.safetensors",
+                        "lm/tokenizer.json", "dit/weights.safetensors", "dit/tokenizer/tokenizer.json",
+                        "decoder/weights.safetensors",
+                    ]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     /// Stable Audio 3, Stability's own repo as published: `model_config.json`
     /// (no `config.json`), `model.safetensors`, and T5Gemma in a subdir that
     /// is also the server's completion marker. The thumbnail stays behind.
@@ -658,6 +668,22 @@ extension MediaBundle {
         )
     }
 
+    /// Ming-Image: the release's component tree (`assets/` stays on the hub).
+    static func mingImage(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "mingimage:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, excludeSubstrings: ["assets/"]),
+                    readyMarkers: ["config.json", "mllm", "connector", "mlp", "transformer", "vae", "scheduler"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     /// A MiniMax-H3-Image pack: the three weight files at the root beside config + tokenizer (`assets/` stays on the hub).
     static func minimaxH3Image(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
         MediaBundle(
@@ -702,6 +728,9 @@ extension ImageModelPreset {
         switch variant {
         case .krea2Turbo:
             return .krea(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
+        case .krea2Raw:
+            // A Raw pack is Krea's bf16 DiT beside a Turbo pack's encoder, VAE and tokenizer.
+            return .krea(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB), transformer: "transformer_bf16.safetensors")
         case .mageFlowTurbo, .mageFlowEditTurbo:
             return .mageFlow(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
         case .qwenImage21, .qwenImage21Turbo:
@@ -710,6 +739,8 @@ extension ImageModelPreset {
             return .mossImage(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
         case .minimaxH3Image:
             return .minimaxH3Image(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
+        case .mingImage:
+            return .mingImage(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
         case .flux2Klein9B, .flux2Klein9BBase:
             // The MLX conversions of klein 9B — distilled and base alike —
             // ship no root config.json.
@@ -763,6 +794,8 @@ extension MusicModelPreset {
         case .acestep: return .music(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .minimaxMusic3: return .music3(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .yue2: return .yue2(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .heartmula: return .heartmula(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .acemusic: return .acemusic(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         }
     }
 }
@@ -811,3 +844,16 @@ extension VideoModelPreset: MediaModelPreset {}
 extension MusicModelPreset: MediaModelPreset {}
 extension SoundModelPreset: MediaModelPreset {}
 extension Model3DModelPreset: MediaModelPreset {}
+
+/// ACE-Music's `drafter/`, part of the bundle since the server learned to draft
+/// with it; older installs fetch it on demand.
+enum AceMusicDrafter {
+    static func gem(repo: String) -> DrafterGem {
+        DrafterGem(kind: .packDrafter, repo: repo, subfolder: "drafter", sizeGB: 3.1)
+    }
+
+    /// The weights are what the server checks for; they land last.
+    static func missing(packDir: String) -> Bool {
+        !FileManager.default.fileExists(atPath: (packDir as NSString).appendingPathComponent("drafter/model.safetensors"))
+    }
+}

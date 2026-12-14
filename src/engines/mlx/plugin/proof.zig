@@ -15,6 +15,7 @@ const KVCache = @import("../kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const LogprobResult = @import("../sampling/logprobs.zig").LogprobResult;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const CaptureLayers = @import("../forward_ctx.zig").CaptureLayers;
 const Transformer = @import("../transformer.zig").Transformer;
 const abi = @import("../../../abi/plugin.zig");
 const quant_abi = @import("../../../abi/quant.zig");
@@ -202,7 +203,7 @@ fn expectGenericFieldsEqual(served: *const model.ModelConfig, legacy: *const mod
             const y = @field(legacy, name);
             const same = switch (@typeInfo(@FieldType(model.ModelConfig, name))) {
                 .pointer => std.mem.eql(u8, x, y),
-                .optional => |o| if (@typeInfo(o.child) == .pointer) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
+                .optional => |o| if (@typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .slice) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
                 else => std.meta.eql(x, y),
             };
             if (!same) {
@@ -276,9 +277,9 @@ test "plugin config: a shape its plugin declines is refused by name; a drafter s
         var path_buf: [512]u8 = undefined;
         const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
         if (c.refused) {
-            try testing.expectError(error.PluginDeclinedNoLegacy, plugin_config.parseServed(io, a, dir, c.json));
+            try testing.expectError(error.PluginDeclinedNoLegacy, plugin_config.parseServed(io, a, dir, c.json, null));
         } else {
-            var got = (try plugin_config.parseServed(io, a, dir, c.json)) orelse return error.TestExpectedPluginParse;
+            var got = (try plugin_config.parseServed(io, a, dir, c.json, null)) orelse return error.TestExpectedPluginParse;
             got.deinit(a);
         }
     }
@@ -290,7 +291,7 @@ test "plugin config: a shape its plugin declines is refused by name; a drafter s
     // The overrides reach the plugin's parse as they reach the legacy one.
     model.setConfigOverrides("{\"max_position_embeddings\":8192}");
     defer model.setConfigOverrides(null);
-    var got = (try plugin_config.parseServed(io, a, dir, q4)) orelse return error.TestExpectedPluginParse;
+    var got = (try plugin_config.parseServed(io, a, dir, q4, null)) orelse return error.TestExpectedPluginParse;
     defer got.deinit(a);
     try testing.expectEqual(@as(u32, 8192), got.max_position_embeddings);
     // A served load (an outside plugin's too: both bind in `resolve`) reads its bill's terms once, where it binds.
@@ -396,6 +397,47 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
     try testing.expectEqual(@as(?bool, false), T.lent);
 }
 
+test "plugin driver: a load is handed the kind of the stream it loads on (LoadCtx.stream_kind), GPU and CPU" {
+    const T = struct {
+        var kind: ?abi.StreamKind = null;
+        fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
+            return false;
+        }
+        fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+            kind = ctx.streamKind();
+            out.* = abi.Verdict.refuse(.failed, "the fixture reads only its load context");
+            return null;
+        }
+        const hooks: abi.WeightHooks = .{ .keep_key = &keepNone };
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.weights = &hooks;
+            t.load = &load;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5c1d);
+    defer b.close();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try b.tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"model.norm.weight\":\"model.safetensors\"}}" });
+    const llama_table = b.cfg.plugin.?.table;
+    b.cfg.plugin.?.table = &T.table;
+    defer b.cfg.plugin.?.table = llama_table;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, cpu));
+    try testing.expectEqual(@as(?abi.StreamKind, .cpu), T.kind);
+    // The GPU half needs a GPU stream that runs Metal kernels.
+    if (mlx.noGpuBackend()) return;
+    const gpu = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(gpu);
+    if (!mlx.streamIsGpu(gpu)) return;
+    T.kind = null;
+    try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, gpu));
+    try testing.expectEqual(@as(?abi.StreamKind, .gpu), T.kind);
+}
+
 test "plugin cache: a module-owned state's resume point and resident bytes come from the table" {
     const T = struct {
         var media_seen = false;
@@ -462,6 +504,144 @@ test "plugin forward: a module-owned model's prompt reads only the last row's lo
     try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(got));
     try ops.expectBitEqual(got, try g.sliceAxis(want, 1, 4, 5));
     try testing.expectEqual(@as(usize, 5), s[1].kv.step);
+}
+
+test "plugin forward_group: rows carry the solo Forward and settle as solo forwards do" {
+    const T = struct {
+        const Seen = struct { mode: abi.Mode, logits: abi.Logits, rows: u32, pos: u32, eval_every: u32, adapter: u64, prefill: bool, abl_strengths: usize, abl_first: f32 };
+        var seen: [4]Seen = undefined;
+        var n_seen: usize = 0;
+        var fail_group: bool = false;
+        fn record(f: *const abi.Forward) void {
+            const abl_strengths: usize = if (f.ablation) |a| a.strengths.len else 0;
+            seen[n_seen] = .{
+                .mode = f.mode,
+                .logits = f.logits,
+                .rows = f.rows,
+                .pos = f.positions.slice()[0],
+                .eval_every = f.eval_every,
+                .adapter = f.adapter_id,
+                .prefill = f.prefill,
+                .abl_strengths = abl_strengths,
+                .abl_first = if (abl_strengths > 0) f.ablation.?.strengths.slice()[0] else 0,
+            };
+            n_seen += 1;
+        }
+        /// The module keeps its own state: forward on a scratch cache, never the slot's
+        /// (as a real `owns_decode_state` plugin does), so the slot's step moves only in settle.
+        fn serve(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
+            var scratch = KVCache.init(testing.allocator, 2) catch return abi.Verdict.refuse(.failed, "scratch");
+            defer scratch.deinit();
+            var slot: cache_ops.Slot = .{ .kv = &scratch };
+            const handles = [_]abi.Handle{slot.handle()};
+            var g = f.*;
+            g.caches = .of(&handles);
+            g.positions = .of(&[_]u32{0});
+            return llama.table.forward(m, &g, out);
+        }
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            record(f);
+            return serve(m, f, out);
+        }
+        fn forwardGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            if (fail_group) return abi.Verdict.refuse(.failed, "boom");
+            for (fs[0..n]) |*f| record(f);
+            for (fs[0..n], 0..) |*f, k| {
+                const v = serve(m, f, &outs[k]);
+                if (!v.isOk()) return v;
+            }
+            return abi.Verdict.ok;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.forward = &forward;
+            t.forward_group = &forwardGroup;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{ .quantized = true }, 0x61d2);
+    defer b.close();
+    b.xfm.plugin.?.table = &T.table;
+    b.xfm.config.plugin.?.parsed.caps.owns_decode_state = true;
+    var s: [4]Slot = undefined;
+    for (&s) |*x| try x.init(b.layers);
+    defer for (&s) |*x| x.deinit();
+    var g = ops.Graph.init(testing.allocator, fixture.stream());
+    defer g.deinit();
+    const ids0 = try fixture.tokens(&g, &.{ 7, 8, 9, 10, 11 });
+    const ids1 = try fixture.tokens(&g, &.{ 3, 1, 4, 1, 5, 9, 2, 6 });
+    // Solo baselines on slots 0 and 3 (their builds are recorded), then the same spans as
+    // group rows 0 and 1 on slots 1 and 2. The solo logits are kept: the group rows must
+    // match them value for value, not just in shape.
+    const solo0 = try g.adopt(try b.xfm.forwardWith(&s[0].ctx, ids0));
+    const solo1 = try g.adopt(try b.xfm.forwardWith(&s[3].ctx, ids1));
+    const solo_seen = T.seen[0];
+    T.n_seen = 0;
+    var cap0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cap0);
+    s[1].ctx.capture_hidden = &cap0;
+    var outs: [2]Array = undefined;
+    try driver.forwardPrefillGroup(&b.xfm, &.{ &s[1].ctx, &s[2].ctx }, &.{ ids0, ids1 }, &outs);
+    defer for (outs) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(@as(usize, 2), T.n_seen);
+    // Row 0's Forward is the solo Forward for the same ctx start, field for field.
+    try testing.expectEqual(solo_seen.mode, T.seen[0].mode);
+    try testing.expectEqual(solo_seen.logits, T.seen[0].logits);
+    try testing.expectEqual(solo_seen.rows, T.seen[0].rows);
+    try testing.expectEqual(solo_seen.pos, T.seen[0].pos);
+    try testing.expectEqual(solo_seen.eval_every, T.seen[0].eval_every);
+    try testing.expectEqual(solo_seen.adapter, T.seen[0].adapter);
+    try testing.expectEqual(solo_seen.prefill, T.seen[0].prefill);
+    try testing.expectEqual(@as(u32, 8), T.seen[1].rows);
+    // Settle: last-row logits under owns_decode_state, steps advanced by the rows, capture filled.
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[0]));
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 256 }, ops.shape(outs[1]));
+    // Values: a swapped logits_out[k] would pass the shape checks above. The solo baseline
+    // is already last-row shaped ([1, 1, vocab] under owns_decode_state), so compare directly.
+    try ops.expectBitEqual(outs[0], solo0);
+    try ops.expectBitEqual(outs[1], solo1);
+    try testing.expectEqual(@as(usize, 5), s[1].off);
+    try testing.expectEqual(@as(usize, 8), s[2].off);
+    // Own-state rows forward on scratch caches (see `serve`), so each slot's step moves
+    // only by its settle: the row count, and nothing the fake table appended to the slot.
+    try testing.expectEqual(@as(usize, 5), s[1].kv.step);
+    try testing.expectEqual(@as(usize, 8), s[2].kv.step);
+    try testing.expect(cap0.ctx != null);
+    // Ablation: an ablated row carries a one-row table with its own strength; the plain row none.
+    b.xfm.config.plugin.?.parsed.caps.ablation = true;
+    var dir: [128]f32 = @splat(0);
+    dir[0] = 1;
+    s[1].ctx.ablation = .{ .direction = &dir, .strength = 0.25, .key = 7 };
+    T.n_seen = 0;
+    var outs2: [2]Array = undefined;
+    try driver.forwardPrefillGroup(&b.xfm, &.{ &s[1].ctx, &s[2].ctx }, &.{ ids0, ids1 }, &outs2);
+    defer for (outs2) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try testing.expectEqual(@as(usize, 1), T.seen[0].abl_strengths);
+    try testing.expectEqual(@as(f32, 0.25), T.seen[0].abl_first);
+    try testing.expectEqual(@as(usize, 0), T.seen[1].abl_strengths);
+    s[1].ctx.ablation = null;
+    // Failure path: a refusing group errors cleanly with an ablated row in flight (the
+    // function-scope defer frees every row's table; a double free would crash here).
+    s[0].ctx.ablation = .{ .direction = &dir, .strength = 0.5, .key = 9 };
+    T.fail_group = true;
+    var outs3: [2]Array = undefined;
+    try testing.expectError(error.PluginForwardFailed, driver.forwardPrefillGroup(&b.xfm, &.{ &s[0].ctx, &s[2].ctx }, &.{ ids0, ids1 }, &outs3));
+    T.fail_group = false;
+    s[0].ctx.ablation = null;
+    // A capture_layers request is refused before any row is built (the group call cannot
+    // carry layer captures; the solo path serves them).
+    var cap_out = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    defer _ = mlx.mlx_array_free(cap_out[0]);
+    var cl: CaptureLayers = .{ .ids = &.{0}, .out = &cap_out };
+    s[0].ctx.capture_layers = &cl;
+    defer s[0].ctx.capture_layers = null;
+    var outs4: [1]Array = undefined;
+    try testing.expectError(error.PluginForwardUnsupported, driver.forwardPrefillGroup(&b.xfm, &.{&s[0].ctx}, &.{ids0}, &outs4));
 }
 
 test "plugin forward: the host asks a prompt_last_row model for one row of a prompt read only there, and every row of a verify, a capture, an all-rows read or a model without the cap" {
@@ -767,6 +947,78 @@ test "plugin forward: a whole-prompt prefill's spans reach the plugin, and its g
     try testing.expect(gen.ctx.cp_sink == null);
 }
 
+// Bar: a model that folds its prompt tail (`Caps.folds_prompt_tail`) forwards the chunk loop's last chunk and the final
+// span as one forward on NAX; without the cap, or off NAX, the final span is a forward of its own.
+test "plugin forward: a model that folds its prompt tail forwards the last chunk and the final span as one forward" {
+    const T = struct {
+        var rows: [8]u32 = @splat(0);
+        var n: usize = 0;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (n < rows.len) rows[n] = f.rows;
+            n += 1;
+            return llama.table.forward(m, f, out);
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.forward = &forward;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a19);
+    defer b.close();
+    b.xfm.plugin.?.table = &T.table;
+    var tok: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    for ([_]bool{ false, true }) |fold| {
+        b.xfm.config.plugin.?.parsed.caps.folds_prompt_tail = fold;
+        // The engine honours the cap only on NAX (`dispatch.foldsPromptTail`); elsewhere it runs its own span.
+        const folds = fold and @import("../transformer.zig").verifyQmmNaxAvailable();
+        try testing.expectEqual(folds, b.xfm.foldsPromptTail());
+        try b.xfm.resetCache();
+        T.n = 0;
+        var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &b.xfm, &tok, &prompt, 2, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
+        defer gen.deinit(testing.allocator);
+        const want: []const u32 = if (folds) &.{prompt.len} else &.{ prompt.len - 1, 1 };
+        try testing.expectEqualSlices(u32, want, T.rows[0..T.n]);
+    }
+}
+
+// Bar: the load tells a model with a ready hook once (`driver.ready`), with its own model pointer; a table built before
+// the hook, or without one, is never called.
+test "plugin load: the ready hook reaches the model once, and a table without it is skipped" {
+    const T = struct {
+        var calls: u32 = 0;
+        var seen: ?*anyopaque = null;
+        fn ready(m: *anyopaque) callconv(.c) void {
+            calls += 1;
+            seen = m;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.ready = &ready;
+            break :blk t;
+        };
+        const older: abi.ModelTable = blk: {
+            var t = table;
+            t.size = abi.ModelTable.min_size;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a1b);
+    defer b.close();
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 0), T.calls);
+    b.xfm.plugin.?.table = &T.table;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+    try testing.expect(T.seen.? == b.xfm.plugin.?.model);
+    b.xfm.plugin.?.table = &T.older;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+}
+
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {
     const T = struct {
         var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32 } = null;
@@ -786,8 +1038,13 @@ test "plugin forward: an ablated request hands every forward and draft round its
             note(f);
             return llama.table.forward(m, f, out);
         }
-        fn step(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        fn step(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             note(f);
+            // `t1` alone, forwarded on the slot's cache: the round commits the one row it appended.
+            var o: abi.ForwardOut = .{};
+            const v = llama.table.forward(m, f, &o);
+            if (o.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+            if (!v.isOk()) return v;
             out.round = .{ .n = 1, .rows = 1, .position = f.positions.slice()[0] + 1 };
             out.round.tokens[0] = f.tokens.slice()[0];
             return .ok;
@@ -866,5 +1123,6 @@ test {
     _ = @import("media.zig");
     _ = @import("intree.zig");
     _ = plugin_config;
+    _ = driver;
 }
 

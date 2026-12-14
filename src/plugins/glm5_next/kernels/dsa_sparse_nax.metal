@@ -2,11 +2,6 @@
 #ifdef MSV_DSA_ROPE
     constexpr int DR = 64;
 #endif
-#ifdef MSV_DSA_64H
-    constexpr int HG = 4;
-#else
-    constexpr int HG = 2;
-#endif
     constexpr int BK = 128;
     const int L = params[0];
     const int Kn = params[1];
@@ -21,7 +16,7 @@
     const int hg = int(sg) / 4;
     const int j4 = int(sg) % 4;   // QK + softmax: key quarter; PV: dim quarter
     const int q_abs = q_off + qi;
-    const int head0 = hh * (HG * 16) + hg * 16;
+    const int head0 = hh * 32 + hg * 16;
 
     const short qid = short(lane >> 2);
     const short fm = short((qid & 4) | ((lane >> 1) & 3));
@@ -32,13 +27,13 @@
 
     threadgroup int sel[2][BK];
     threadgroup int live[2][BK / 32];
-    threadgroup float red_max[HG][4][16];
-    threadgroup float red_sum[HG][4][16];
+    threadgroup float red_max[2][4][16];
+    threadgroup float red_sum[2][4][16];
     // P pieces per (head group, 16-key step, lane): the 8 values of the
     // lane's fragment slots (rows fm, fm + 8 x keys fn .. fn + 3).
-    threadgroup half p_hi[HG][BK / 16][32 * 8];
+    threadgroup half p_hi[2][BK / 16][32 * 8];
 #ifdef MSV_DSA_TWO_P
-    threadgroup half p_lo[HG][BK / 16][32 * 8];
+    threadgroup half p_lo[2][BK / 16][32 * 8];
 #endif
 
     constexpr auto qk_desc = matmul2d_descriptor(
@@ -131,17 +126,14 @@
             }
             _Pragma("clang loop unroll_count(4)")
             for (short kk = 0; kk < D; kk += 16) {
-                const vec<T, 4> qv0 = *(const device vec<T, 4>*)(qr0 + kk);
-                const vec<T, 4> qv1 = *(const device vec<T, 4>*)(qr1 + kk);
                 for (short j = 0; j < 4; ++j) {
-                    qa[j] = qv0[j];
-                    qa[4 + j] = qv1[j];
+                    qa[j] = qr0[kk + j];
+                    qa[4 + j] = qr1[kk + j];
                 }
                 for (short tn = 0; tn < 2; ++tn) {
                     for (short i = 0; i < 2; ++i) {
-                        const vec<T, 4> kv4 = *(const device vec<T, 4>*)(kr[tn][i] + kk);
                         for (short j = 0; j < 4; ++j) {
-                            kb[tn * 8 + i * 4 + j] = kv4[j];
+                            kb[tn * 8 + i * 4 + j] = kr[tn][i][kk + j];
                         }
                     }
                 }
@@ -157,17 +149,14 @@
                 }
             }
             for (short kk = 0; kk < DR; kk += 16) {
-                const vec<T, 4> qv0 = *(const device vec<T, 4>*)(qp0 + kk);
-                const vec<T, 4> qv1 = *(const device vec<T, 4>*)(qp1 + kk);
                 for (short j = 0; j < 4; ++j) {
-                    qa[j] = qv0[j];
-                    qa[4 + j] = qv1[j];
+                    qa[j] = qp0[kk + j];
+                    qa[4 + j] = qp1[kk + j];
                 }
                 for (short tn = 0; tn < 2; ++tn) {
                     for (short i = 0; i < 2; ++i) {
-                        const vec<T, 4> pv4 = *(const device vec<T, 4>*)(pr[tn][i] + kk);
                         for (short j = 0; j < 4; ++j) {
-                            kb[tn * 8 + i * 4 + j] = pv4[j];
+                            kb[tn * 8 + i * 4 + j] = pr[tn][i][kk + j];
                         }
                     }
                 }
@@ -287,11 +276,9 @@
             const device T* v1 = kv + ulong(max(kp1, 0)) * D + j4 * 128 + fn;
             for (short np = 0; np < 4; ++np) {
                 for (short tn = 0; tn < 2; ++tn) {
-                    const vec<T, 4> vv0 = *(const device vec<T, 4>*)(v0 + np * 32 + tn * 16);
-                    const vec<T, 4> vv1 = *(const device vec<T, 4>*)(v1 + np * 32 + tn * 16);
                     for (short j = 0; j < 4; ++j) {
-                        pb[tn * 8 + j] = vv0[j];
-                        pb[tn * 8 + 4 + j] = vv1[j];
+                        pb[tn * 8 + j] = v0[np * 32 + tn * 16 + j];
+                        pb[tn * 8 + 4 + j] = v1[np * 32 + tn * 16 + j];
                     }
                 }
                 if (np == 0) {
@@ -323,17 +310,12 @@
         device T* orow = out + (ulong(head0 + fm + i * 8) * L + qi) * D + j4 * 128 + fn;
         const float denom = l_run[i] > 0.0f ? l_run[i] : 1.0f;
         for (short tn = 0; tn < 2; ++tn) {
-            vec<T, 4> ov0, ov1, ov2, ov3;
             for (short j = 0; j < 4; ++j) {
                 const short e = tn * 8 + i * 4 + j;
-                ov0[j] = T(o0[e] / denom);
-                ov1[j] = T(o1[e] / denom);
-                ov2[j] = T(o2[e] / denom);
-                ov3[j] = T(o3[e] / denom);
+                orow[tn * 16 + j] = T(o0[e] / denom);
+                orow[32 + tn * 16 + j] = T(o1[e] / denom);
+                orow[64 + tn * 16 + j] = T(o2[e] / denom);
+                orow[96 + tn * 16 + j] = T(o3[e] / denom);
             }
-            *(device vec<T, 4>*)(orow + tn * 16) = ov0;
-            *(device vec<T, 4>*)(orow + 32 + tn * 16) = ov1;
-            *(device vec<T, 4>*)(orow + 64 + tn * 16) = ov2;
-            *(device vec<T, 4>*)(orow + 96 + tn * 16) = ov3;
         }
     }

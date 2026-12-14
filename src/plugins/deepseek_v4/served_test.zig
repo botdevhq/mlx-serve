@@ -22,6 +22,7 @@ const prefix_cache = @import("../../engines/mlx/cache/prefix_cache.zig");
 const verdict = @import("../../engines/mlx/batching/verdict.zig");
 const env = @import("../../env.zig");
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
+const test_clock = @import("../../sdk/testing/clock.zig");
 const SamplingParams = @import("../../engines/mlx/sampling/params.zig").SamplingParams;
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Tape = @import("../../engines/mlx/plugin/tape.zig").Tape;
@@ -330,6 +331,8 @@ const Requests = struct {
         h.sch.offloaded = .empty;
         h.sch.vision_queue = .empty;
         h.sch.embed_queue = .empty;
+        h.sch.cache_export_queue = .empty;
+        h.sch.cache_import_queue = .empty;
         h.sch.max_concurrent = 4;
         h.sch.boundary_depth = 0;
         h.sch.boundary_outer = null;
@@ -521,7 +524,7 @@ test "deepseek_v41 served: peak refusal precedes tensor loading and preserves th
     const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
     const old = limits.*;
     defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
+    limits.* = .{ .static_ceiling = 1, .device_working_set = 1, .wired_limit_mb = 0 };
     const s = try h.prefill(&prompt);
     defer s.deinit();
     try testing.expectEqual(@as(u32, 0), s.cached_tokens);
@@ -554,7 +557,7 @@ test "deepseek_v41 served: idle staging pressure cancels its source before mater
     const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
     const old = limits.*;
     defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
+    limits.* = .{ .static_ceiling = 1, .device_working_set = 1, .wired_limit_mb = 0 };
     try testing.expectEqual(.done, @import("../../engines/mlx/cache/budget.zig").flushOwedDiskSlices(&h.sch));
     try testing.expectEqual(@as(u64, 0), hc.disk.?.bytes_persisted);
     try testing.expectEqual(@as(u64, 0), hc.residentBytes());
@@ -1090,16 +1093,22 @@ fn sameValues(g: *ops.Graph, x: Array, y: Array) !bool {
 }
 
 /// DSpark rounds through the generator (the fixture's peaked head makes drafts agree: rounds accept none, some and
-/// all): each round's tokens, accepted drafts, next token and position equal the legacy shell's (the tape); at least
-/// `min_accepted` drafts accepted over the run.
-fn expectDspark(comptime P: type, files: []const sdk.fixture.File, sampling: SamplingParams, min_accepted: u64, tape: []const u8) !void {
+/// all) on `machine`: each round's tokens, accepted drafts, next token and position equal the legacy shell's (the
+/// tape); at least `min_accepted` drafts accepted over the run.
+fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.File, sampling: SamplingParams, min_accepted: u64, tape: []const u8) !void {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const clock = test_clock.Frozen.init(machine);
+    const io = clock.io();
     const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
     defer ds.restore();
     const p = try Served.open(&P.table, files, tape);
     defer p.close();
+    // The tapes' rounds ran the MoE through the generic gather; the fused mxfp4 kernels have proofs of their own.
+    if (intree.dsv41(&p.xfm)) |m| if (m.dec.moe_fp4) |k| {
+        k.deinit();
+        m.dec.moe_fp4 = null;
+    };
     var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
     defer g.deinit();
     try testing.expectEqual(@as(usize, 2), p.xfm.dsparkStages());
@@ -1134,8 +1143,9 @@ test "deepseek_v4 served: DSpark rounds (greedy, then seeded sampling) equal the
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const files = try fixture.v4DsparkFiles(arena.allocator(), 11);
-    try expectDspark(@import("plugin.zig"), files, .{ .temperature = 0 }, 4, @embedFile("fixtures/dspark-greedy.tape"));
-    try expectDspark(@import("plugin.zig"), files, .{ .temperature = 0.8, .top_p = 0.95, .seed = 0xd5 }, 4, @embedFile("fixtures/dspark-sampled.tape"));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try expectDspark(@import("plugin.zig"), io, files, .{ .temperature = 0 }, 4, @embedFile("fixtures/dspark-greedy.tape"));
+    try expectDspark(@import("plugin.zig"), io, files, .{ .temperature = 0.8, .top_p = 0.95, .seed = 0xd5 }, 4, @embedFile("fixtures/dspark-sampled.tape"));
 }
 
 test "deepseek_v41 served: DSpark rounds (greedy, then seeded sampling) equal the legacy shell's" {
@@ -1144,8 +1154,20 @@ test "deepseek_v41 served: DSpark rounds (greedy, then seeded sampling) equal th
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
-    try expectDspark(@import("../deepseek_v41/plugin.zig"), files, .{ .temperature = 0 }, 4, @embedFile("../deepseek_v41/fixtures/dspark-greedy.tape"));
-    try expectDspark(@import("../deepseek_v41/plugin.zig"), files, .{ .temperature = 0.8, .top_p = 0.95, .seed = 4 }, 4, @embedFile("../deepseek_v41/fixtures/dspark-sampled.tape"));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try expectDspark(@import("../deepseek_v41/plugin.zig"), io, files, .{ .temperature = 0 }, 4, @embedFile("../deepseek_v41/fixtures/dspark-greedy.tape"));
+    try expectDspark(@import("../deepseek_v41/plugin.zig"), io, files, .{ .temperature = 0.8, .top_p = 0.95, .seed = 4 }, 4, @embedFile("../deepseek_v41/fixtures/dspark-sampled.tape"));
+}
+
+test "deepseek_v41 served: DSpark rounds equal the legacy shell's on a machine a thousand times slower" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41DsparkFiles(arena.allocator(), 7);
+    const slow = test_clock.Scaled(1000).init(std.Io.Threaded.global_single_threaded.io());
+    try expectDspark(@import("../deepseek_v41/plugin.zig"), slow.io(), files, .{ .temperature = 0 }, 4, @embedFile("../deepseek_v41/fixtures/dspark-greedy.tape"));
+    try expectDspark(@import("../deepseek_v41/plugin.zig"), slow.io(), files, .{ .temperature = 0.8, .top_p = 0.95, .seed = 4 }, 4, @embedFile("../deepseek_v41/fixtures/dspark-sampled.tape"));
 }
 
 test "deepseek_v41 served: a pack that quantized its DSpark heads drafts from them dequantized" {
@@ -1256,53 +1278,109 @@ test "deepseek_v41 served: a batched verify gives each state its solo verify's r
     }
 }
 
-/// Greedy DSpark group rounds for `prompts`, one slot each on one model, until each slot has `out[k].len` tokens.
-fn groupRounds(files: []const sdk.fixture.File, prompts: []const []const u32, out: [][24]u32) !void {
-    const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
-    const a = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var tok: Tokenizer = undefined;
-    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
-    defer p.close();
-    try testing.expect(dspark_group.groupable(&p.xfm));
-    var slots: [2]Slot = undefined;
-    var gens: [2]Generator = undefined;
-    var made: usize = 0;
-    defer for (slots[0..made], gens[0..made]) |*s, *gen| {
-        gen.deinit(a);
-        s.kv.deinit();
-    };
-    for (prompts, slots[0..prompts.len], gens[0..prompts.len]) |prompt, *s, *gen| {
-        try s.init();
-        gen.* = Generator.initWithOptions(io, a, &p.xfm, &tok, prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = prompt }) catch |e| {
+/// Two DSpark slots on one served DeepSeek-V4.1 model, ready for `moduleGroupRound`.
+const Group2 = struct {
+    p: *Served,
+    tok: Tokenizer = undefined,
+    slots: [2]Slot = undefined,
+    gens: [2]Generator = undefined,
+    made: usize = 0,
+
+    fn open(g: *Group2, io: std.Io, files: []const sdk.fixture.File, prompts: []const []const u32) !void {
+        std.debug.assert(prompts.len == 2);
+        const a = testing.allocator;
+        g.tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+        errdefer g.tok.deinit();
+        g.p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
+        errdefer g.p.close();
+        const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
+        try testing.expect(dspark_group.groupable(&g.p.xfm));
+        g.made = 0;
+        errdefer for (g.slots[0..g.made], g.gens[0..g.made]) |*s, *gen| {
+            gen.deinit(a);
             s.kv.deinit();
-            return e;
         };
-        made += 1;
-        try testing.expect(gen.dspark_enabled and gen.dspark_pol.?.calib.head);
+        for (prompts, &g.slots, &g.gens) |prompt, *s, *gen| {
+            try s.init();
+            gen.* = Generator.initWithOptions(io, a, &g.p.xfm, &g.tok, prompt, 64, .{ .temperature = 0 }, &.{}, .{ .ctx = s.ctx, .mtp_enabled = true, .skip_lazy_preforward = true, .lookup_prompt = prompt }) catch |e| {
+                s.kv.deinit();
+                return e;
+            };
+            g.made += 1;
+            try testing.expect(gen.dspark_enabled and gen.dspark_pol.?.calib.head);
+        }
     }
-    const ptrs = [_]*Generator{ &gens[0], &gens[1] };
-    const allocs = [_]std.mem.Allocator{ a, a };
-    var n: [2]usize = .{ 0, 0 };
-    while (n[0] < out[0].len or n[1] < out[1].len) {
+
+    fn close(g: *Group2) void {
+        for (g.slots[0..g.made], g.gens[0..g.made]) |*s, *gen| {
+            gen.deinit(testing.allocator);
+            s.kv.deinit();
+        }
+        g.p.close();
+        g.tok.deinit();
+    }
+
+    fn step(g: *Group2) ![2]@import("../../engines/mlx/spec/drafter.zig").DrafterStepResult {
+        const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
+        const ptrs = [_]*Generator{ &g.gens[0], &g.gens[1] };
+        const allocs = [_]std.mem.Allocator{ testing.allocator, testing.allocator };
         var res: [2]@import("../../engines/mlx/spec/drafter.zig").DrafterStepResult = undefined;
         try dspark_group.moduleGroupRound(&ptrs, &allocs, &res);
+        return res;
+    }
+};
+
+/// Greedy DSpark group rounds for `prompts` on `machine`, one slot each on one model, until each slot has `out[k].len`
+/// tokens. Returns the rounds that verified drafts.
+fn groupRounds(machine: std.Io, files: []const sdk.fixture.File, prompts: []const []const u32, out: [][24]u32) !u64 {
+    const clock = test_clock.Frozen.init(machine);
+    var g: Group2 = undefined;
+    try g.open(clock.io(), files, prompts);
+    defer g.close();
+    var n: [2]usize = .{ 0, 0 };
+    while (n[0] < out[0].len or n[1] < out[1].len) {
+        const res = try g.step();
         for (res, 0..) |r, k| {
-            defer a.free(r.tokens);
+            defer testing.allocator.free(r.tokens);
             for (r.tokens) |t| if (n[k] < out[k].len) {
                 out[k][n[k]] = t;
                 n[k] += 1;
             };
-            try testing.expectEqual(prompts[k].len + gens[k].generated_ids.items.len, gens[k].ctx.cache.step);
+            try testing.expectEqual(prompts[k].len + g.gens[k].generated_ids.items.len, g.gens[k].ctx.cache.step);
         }
     }
-    // ENGAGEMENT: every round a group round, and some verified drafts.
     var drafted: u64 = 0;
-    for (gens) |gen| {
+    for (g.gens) |gen| {
         try testing.expect(gen.dspark_group_rounds >= 4 and gen.dspark_group_rounds == gen.dspark_attempted);
         drafted += gen.dspark_group_rounds - gen.dspark_stats.rows[1];
     }
     try testing.expect(drafted > 0);
+    return drafted;
+}
+
+test "deepseek_v41 served: under the group backoff, priced-out drafts teach the group's backoff and leave each slot's own debt" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
+    defer ds.restore();
+    var g: Group2 = undefined;
+    try g.open(std.Io.Threaded.global_single_threaded.io(), try fixture.v41DsparkFiles(arena.allocator(), 7), &.{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4, 6 } });
+    defer g.close();
+    for (&g.gens) |*gen| {
+        gen.dspark_pol.?.calib.seen = @splat(1e6);
+        gen.dspark_pol.?.calib.hit = @splat(0);
+    }
+    for (try g.step()) |r| testing.allocator.free(r.tokens);
+    var staged: usize = 0;
+    for (g.gens) |gen| {
+        if (gen.dspark_copies > 0) continue;
+        staged += 1;
+        try testing.expect(gen.dspark_pol.?.drafting.owed == 0 and gen.dspark_pol.?.drafting.wall == 0);
+    }
+    try testing.expect(staged > 0);
+    try testing.expect(g.p.xfm.dspark_group_drafting.owed >= 1);
 }
 
 test "deepseek_v41 served: a slot's greedy DSpark group rounds emit the same tokens whichever slot shares them" {
@@ -1320,189 +1398,14 @@ test "deepseek_v41 served: a slot's greedy DSpark group rounds emit the same tok
     // partner changes which drafts are verified, never the greedy tokens.
     var x: [2][24]u32 = undefined;
     var y: [2][24]u32 = undefined;
-    try groupRounds(files, &.{ &a_ids, &b_ids }, &x);
-    try groupRounds(files, &.{ &c_ids, &a_ids }, &y);
-    try testing.expectEqualSlices(u32, &x[0], &y[1]);
-}
-
-test "exact-group-verify group-streams mixed copy and stage slots join and leave with solo tokens and keyed draws" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const dsv41 = @import("../deepseek_v41/deepseek_v41.zig");
-    const a = testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
-    defer ds.restore();
-    const ced = env.override(.MLX_SERVE_DSV41_CED, "0");
-    defer ced.restore();
-    const af16 = env.override(.MLX_SERVE_DSV41_ATTN_F16, "0");
-    defer af16.restore();
-    const h8 = env.override(.MLX_SERVE_DSV41_HEAD8, "1");
-    defer h8.restore();
-    const bw = env.override(.MLX_SERVE_DSV41_DEC_BW, "1");
-    defer bw.restore();
-    const fu = env.override(.MLX_SERVE_DSV41_FUSION, "commitlate,routers6,engramcast,onehotc");
-    defer fu.restore();
-    const keyed = env.override(.MLX_SERVE_KEYED_SAMPLING, "1");
-    defer keyed.restore();
-    const egv = env.override(.MLX_SERVE_DSV41_EXACT_GROUP_VERIFY, "1");
-    defer egv.restore();
-    const dr = env.override(.MLX_SERVE_DSV41_DEC_ROWS, "8");
-    defer dr.restore();
-    const cr = env.override(.MLX_SERVE_DSPARK_COPY_ROWS, "8");
-    defer cr.restore();
-    const prev_vx = dsv41.verify_exact.override;
-    dsv41.verify_exact.override = dsv41.verify_exact.servedFusedBits();
-    defer dsv41.verify_exact.override = prev_vx;
-    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41DsparkFiles(arena.allocator(), 7), "");
-    defer p.close();
-    try exactGroupTicks(p);
-    for ([_]bool{ false, true }) |sampled| try runExactGroupStreams(p, sampled);
-}
-
-fn exactGroupTicks(p: *Served) !void {
-    const group = @import("../../engines/mlx/spec/dspark_group.zig");
-    const h = try Requests.open(p);
-    defer h.close();
-    h.sch.force_batched = false;
-    var peers: [4]*RequestSlot = undefined;
-    var made: usize = 0;
-    defer for (peers[0..made]) |peer| {
-        finish_request.releasePluginSlot(peer);
-        peer.deinit();
-    };
-    for (&peers, 0..) |*ptr, k| {
-        const prompt = [_]u32{ @intCast(k + 1), 9, 13, 5, 7 };
-        ptr.* = try RequestSlot.init(testing.allocator, h.sch.io, &p.cfg, .{
-            .model = h.entry, .prompt_ids = &prompt, .sampling = .{ .temperature = 0 },
-            .eos_token_ids = &.{}, .max_tokens = 128, .enable_mtp = true,
-        }, KVQuantConfig.dense);
-        made += 1;
-        try prefill_request.runPrefill(&h.sch, ptr.*);
-        try testing.expect(group.slotGroupable(ptr.*));
-    }
-    for ([_][]*RequestSlot{ peers[0..2], peers[0..3], &peers, peers[1..3] }) |active| {
-        for (0..3) |_| {
-            @import("../../engines/mlx/prefill_interleave.zig").specYieldTick(active);
-            const before = active[0].legacy_gen.?.dspark_group_rounds;
-            try @import("../../engines/mlx/decode.zig").runDecodeTick(&h.sch, active);
-            try testing.expectEqual(before + 1, active[0].legacy_gen.?.dspark_group_rounds);
-            for (active) |peer| try testing.expect(!peer.legacy_gen.?.spec_disabled_runtime and peer.company_ticks == 0);
-        }
-    }
-}
-
-fn runExactGroupStreams(p: *Served, sampled: bool) !void {
-    const group = @import("../../engines/mlx/spec/dspark_group.zig");
-    const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const limits = [_]usize{ 17, 19, 15, 13 };
-    var tok: Tokenizer = undefined;
-    var prompts: [4][16]u32 = undefined;
-    var refs: [4][19]u32 = undefined;
-    var slots: [4]Slot = undefined;
-    var gens: [4]Generator = undefined;
-    var init: usize = 0;
-    defer for (gens[0..init], slots[0..init]) |*g, *s| {
-        g.deinit(a);
-        s.kv.deinit();
-    };
-    try testing.expect(group.groupable(&p.xfm));
-    for (&slots, &gens, limits, 0..) |*sl, *g, limit, k| {
-        const sp: SamplingParams = .{ .temperature = if (sampled) 0.8 else 0, .seed = @intCast(7 + k * 11), .top_p = 0.9 };
-        for (&prompts[k], 0..) |*t, i| t.* = @intCast(1 + (i * 19 + k * 13) % 61);
-        const prompt = prompts[k][0 .. 16 - k];
-        const ref = refs[k][0..limit];
-        for ([_]bool{ false, true }) |draft| {
-            // The seeded oracle is plain, one draw per emitted token. The
-            // greedy contract additionally compares the independently drafted solo.
-            if (sampled and draft) continue;
-            var solo: Slot = undefined;
-            try solo.init();
-            defer solo.kv.deinit();
-            var gen = try Generator.initWithOptions(io, a, &p.xfm, &tok, prompt, @intCast(limit), sp, &.{}, .{
-                .ctx = solo.ctx, .mtp_enabled = draft, .skip_lazy_preforward = true,
-            });
-            defer gen.deinit(a);
-            if (!draft) {
-                for (ref) |*id| id.* = (try gen.next(a)) orelse return error.ShortReference;
-            } else {
-                while (gen.completion_tokens < limit) {
-                    const res = (try gen.nextDspark(a)) orelse return error.ShortSoloDraft;
-                    defer a.free(res.tokens);
-                    const end = gen.completion_tokens;
-                    const expected = ref[end - res.tokens.len .. end];
-                    try testing.expectEqualSlices(u32, expected, res.tokens);
-                }
-            }
-        }
-        try sl.init();
-        g.* = Generator.initWithOptions(io, a, &p.xfm, &tok, prompt, @intCast(limit), sp, &.{}, .{
-            .ctx = sl.ctx, .mtp_enabled = true, .skip_lazy_preforward = true,
-        }) catch |e| {
-            sl.kv.deinit();
-            return e;
-        };
-        init += 1;
-        if (k % 2 == 0) {
-            // A previous edit copied these tokens. The other slots have no such continuation.
-            const idx = try g.mtpLookupIndex(a);
-            try idx.extend(ref);
-            try idx.extend(prompt);
-        }
-    }
-    const Result = @import("../../engines/mlx/spec/drafter.zig").DrafterStepResult;
-    const allocs: [4]std.mem.Allocator = @splat(a);
-    if (sampled) {
-        // The ordinary stochastic sampler spends draws per round. Decline before
-        // drafting or consuming either slot's RNG when a slot is not keyed.
-        const saved = gens[0].sampling;
-        gens[0].sampling.keyed = false;
-        const before = .{ gens[0].prng, gens[1].prng };
-        var results: [2]Result = undefined;
-        try testing.expectError(error.Dsv41BatchUnsupported, group.moduleGroupRound(&.{ &gens[0], &gens[1] }, allocs[0..2], &results));
-        try testing.expectEqual(saved.draw, gens[0].sampling.draw);
-        try testing.expectEqualDeep(before, .{ gens[0].prng, gens[1].prng });
-        gens[0].sampling = saved;
-    }
-    var seen: [5]bool = @splat(false);
-    var tick: usize = 0;
-    while (true) : (tick += 1) {
-        var ptrs: [4]*Generator = undefined;
-        var indices: [4]usize = undefined;
-        var n: usize = 0;
-        for (0..4) |j| {
-            const k = (tick + j) % 4;
-            if (k >= tick + 2 or gens[k].completion_tokens == limits[k]) continue;
-            ptrs[n] = &gens[k];
-            indices[n] = k;
-            n += 1;
-        }
-        if (n == 0) break;
-        seen[n] = true;
-        var results: [4]Result = undefined;
-        if (n == 1) {
-            results[0] = (try ptrs[0].nextDspark(a)) orelse return error.ShortTail;
-        } else try group.moduleGroupRound(ptrs[0..n], allocs[0..n], results[0..n]);
-        defer for (results[0..n]) |res| a.free(res.tokens);
-        var kept: usize = 0;
-        for (results[0..n], indices[0..n]) |res, k| {
-            kept += res.tokens.len;
-            const end = gens[k].completion_tokens;
-            try testing.expect(end <= limits[k]);
-            const expected = refs[k][end - res.tokens.len .. end];
-            try testing.expectEqualSlices(u32, expected, res.tokens);
-            if (sampled and n > 1) try testing.expectEqual(end + 1, gens[k].sampling.draw);
-            if (n > 1 and end < limits[k] and refs[k][end] != gens[k].next_token_id) return error.GroupNextTokenDiffers;
-        }
-        if (n > 1) try testing.expect(kept <= @import("../deepseek_v41/deepseek_v41.zig").exactGroupRows());
-    }
-    for (seen[2..5]) |yes| try testing.expect(yes);
-    try testing.expect(gens[0].dspark_copies > 0 and gens[0].dspark_copy_accepted > 0);
-    for (&gens, limits) |*g, limit| {
-        try testing.expectEqual(limit, g.completion_tokens);
-        try testing.expect(g.dspark_group_rounds > 0);
-    }
+    const drafted = try groupRounds(io, files, &.{ &a_ids, &b_ids }, &x);
+    _ = try groupRounds(io, files, &.{ &c_ids, &a_ids }, &y);
+    try testing.expectEqualSlices(u32, &x[0], &y[1]);
+    // On a machine a thousand times slower the same rounds verify drafts.
+    const slow = test_clock.Scaled(1000).init(io);
+    try testing.expectEqual(drafted, try groupRounds(slow.io(), files, &.{ &a_ids, &b_ids }, &y));
+    try testing.expectEqualSlices(u32, &x[0], &y[0]);
 }
 
 test "deepseek_v4 served: mlx-community's withdrawn preview pack is refused by the legacy parse and, at load, by name" {

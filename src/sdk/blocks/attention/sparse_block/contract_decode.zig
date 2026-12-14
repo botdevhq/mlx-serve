@@ -33,10 +33,22 @@ const SPARE = 64;
 
 const parts_launch: metal.Launch = .{
     .name = "msv_qsa_dec_parts",
-    .inputs = &.{ "q", "scl", "blocks", "k", "v" },
+    .inputs = &.{ "q", "scl", "blocks", "k", "v", "dk", "dv", "place" },
     .outputs = &.{ "pacc", "pml" },
     .source = qsa_decode.PARTS_SOURCE,
     .header = qsa_decode.HEADER,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const parts_2seg_launch: metal.Launch = .{
+    .name = "msv_qsa_dec_parts_2seg",
+    .inputs = &.{ "q", "scl", "blocks", "pk", "pv", "k", "v", "dk", "dv", "place" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = qsa_decode.PARTS_SOURCE,
+    .header = qsa_decode.TWO_SEG_HEADER,
     .contiguous = false,
     .tg_bytes = 0,
     .m1 = 1024,
@@ -65,14 +77,20 @@ fn splits(kb: usize) usize {
 const Operands = struct {
     hq: usize = 0,
     kv: usize = 0,
+    placed: bool = false,
+    draft_len: usize = 0,
+    live_end: usize = 0,
+    dead_end: usize = 0,
     q: []f64 = &.{},
     k: []f64 = &.{},
     v: []f64 = &.{},
+    dk: []f64 = &.{},
+    dv: []f64 = &.{},
     picks: []f64 = &.{},
-    views: [2]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null } },
+    views: [4]mlx.mlx_array = @splat(.{ .ctx = null }),
 
     fn deinit(o: *Operands, a: std.mem.Allocator) void {
-        for ([_][]f64{ o.q, o.k, o.v, o.picks }) |x| a.free(x);
+        for ([_][]f64{ o.q, o.k, o.v, o.dk, o.dv, o.picks }) |x| a.free(x);
         o.dropViews();
         o.* = .{};
     }
@@ -91,19 +109,29 @@ const Operands = struct {
     /// Random bf16 operands; under `.nonfinite` head 0's q holds a NaN, one visible key of kv head 1 a +Inf and one
     /// value of kv head 0 a -Inf. `.stress`: q 1 and K 0 (every score exactly 0, every weight 1), V mirrored integers
     /// down each split's 32 keys (big values a split's partial sums carry past fp16 and off bf16's grid).
-    fn fill(o: *Operands, a: std.mem.Allocator, hq: usize, kv: usize, fill_kind: spec.Fill, seed: u64) !void {
+    fn fill(o: *Operands, a: std.mem.Allocator, hq: usize, kv: usize, placed: bool, draft_len: usize, fill_kind: spec.Fill, seed: u64) !void {
         o.deinit(a);
         o.hq = hq;
         o.kv = kv;
+        o.placed = placed;
+        o.draft_len = draft_len;
+        o.live_end = if (placed) kv - 6 else kv;
+        o.dead_end = if (placed and draft_len == 0) kv - 2 else if (placed) 0 else kv;
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         o.q = try a.alloc(f64, hq * BD);
         o.k = try a.alloc(f64, HK * o.cap() * BD);
         o.v = try a.alloc(f64, HK * o.cap() * BD);
+        if (draft_len > 0) {
+            o.dk = try a.alloc(f64, HK * draft_len * BD);
+            o.dv = try a.alloc(f64, HK * draft_len * BD);
+            for (o.dk) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+            for (o.dv) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        }
         for (o.q) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
         for (o.k) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
         for (o.v) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
-        const nb = kv / RATIO;
+        const nb = o.live_end / RATIO;
         const pool = try a.alloc(usize, nb);
         defer a.free(pool);
         for (pool, 0..) |*p, i| p.* = i;
@@ -114,18 +142,25 @@ const Operands = struct {
         if (fill_kind == .stress) {
             @memset(o.q, 1);
             @memset(o.k, 0);
+            if (draft_len > 0) @memset(o.dk, 0);
             const L = o.visible();
+            var live_js: [CH]usize = undefined;
             for (0..HK) |g| for (0..BD) |d| {
                 var j: usize = 0;
                 while (j < L) : (j += CH) {
-                    const n: usize = if (L - j < CH) L - j else CH;
+                    const hi = @min(j + CH, L);
+                    var n: usize = 0;
+                    for (j..hi) |jj| if (!o.isDead(jj)) {
+                        live_js[n] = jj;
+                        n += 1;
+                    };
                     for (0..n / 2) |i| {
                         // Sixteen of these overflow fp16 together; they and an offset of 32 are on bf16's grid.
                         const big: f64 = @floatFromInt(32 * (128 + rng.uintLessThan(u32, 128)));
-                        o.v[(g * o.cap() + o.pos(j + i)) * BD + d] = big;
-                        o.v[(g * o.cap() + o.pos(j + n / 2 + i)) * BD + d] = -big + @as(f64, if (i % 5 == 0) 32 else 0);
+                        o.vSlot(g, live_js[i], d).* = big;
+                        o.vSlot(g, live_js[n / 2 + i], d).* = -big + @as(f64, if (i % 5 == 0) 32 else 0);
                     }
-                    if (n % 2 == 1) o.v[(g * o.cap() + o.pos(j + n - 1)) * BD + d] = 3;
+                    if (n % 2 == 1) o.vSlot(g, live_js[n - 1], d).* = 3;
                 }
             };
         }
@@ -137,42 +172,122 @@ const Operands = struct {
     }
 
     fn selLen(o: *const Operands) usize {
-        const nb: usize = o.kv / RATIO;
+        const nb: usize = o.live_end / RATIO;
         return (if (nb < KB) nb else KB) * RATIO;
     }
 
-    /// Visible keys: the picks' blocks, then the incomplete tail.
-    fn visible(o: *const Operands) usize {
-        return o.selLen() + (o.kv - o.kv / RATIO * RATIO);
+    fn tailStart(o: *const Operands) usize {
+        return (o.live_end / RATIO) * RATIO;
     }
 
-    /// The cache row of visible key `j`.
+    /// Visible keys: the picks' blocks, then the live tail + draft rows (or full tail when draft_len == 0).
+    fn visible(o: *const Operands) usize {
+        if (o.placed and o.draft_len > 0) return o.selLen() + (o.live_end - o.tailStart()) + o.draft_len;
+        return o.selLen() + (o.kv - o.tailStart());
+    }
+
+    fn draftIdx(o: *const Operands, j: usize) ?usize {
+        if (!o.placed or o.draft_len == 0) return null;
+        const base = o.selLen() + (o.live_end - o.tailStart());
+        if (j >= base) return j - base;
+        return null;
+    }
+
+    /// The cache row of key slot `j` (for non-draft slots).
     fn pos(o: *const Operands, j: usize) usize {
         const sl = o.selLen();
         if (j < sl) return @as(usize, @intFromFloat(o.picks[j / RATIO])) * RATIO + j % RATIO;
-        return o.kv / RATIO * RATIO + (j - sl);
+        return o.tailStart() + (j - sl);
     }
 
-    /// q, scl, blocks, K and V as `attend` binds them, the caches sliced to kv rows of their capacity.
-    fn bind(o: *Operands, rig: *metal.Rig) ![5]mlx.mlx_array {
+    fn vSlot(o: *Operands, g: usize, j: usize, d: usize) *f64 {
+        if (o.draftIdx(j)) |dp| return &o.dv[(g * o.draft_len + dp) * BD + d];
+        return &o.v[(g * o.cap() + o.pos(j)) * BD + d];
+    }
+
+    fn vRow(o: *const Operands, g: usize, j: usize) []const f64 {
+        if (o.draftIdx(j)) |dp| return o.dv[(g * o.draft_len + dp) * BD ..][0..BD];
+        return o.v[(g * o.cap() + o.pos(j)) * BD ..][0..BD];
+    }
+
+    fn isDead(o: *const Operands, j: usize) bool {
+        if (!o.placed or o.draft_len > 0 or j < o.selLen()) return false;
+        const p = o.pos(j);
+        return p >= o.live_end and p < o.dead_end;
+    }
+
+    /// q, scl, blocks, K, V, dk, dv and place as `attend` binds them, the caches sliced to kv rows of their capacity.
+    fn bind(o: *Operands, rig: *metal.Rig) ![8]mlx.mlx_array {
         o.dropViews();
         const s = rig.stream();
         const q = try rig.input(.bfloat16, &.{ 1, @intCast(o.hq), 1, BD }, o.q);
         const scl = try rig.input(.float32, &.{1}, &.{SCALE});
         const blocks = try rig.input(.int32, &.{ 1, 1, KB }, o.picks);
+        const place_vals = [2]f64{
+            if (o.placed) @floatFromInt(o.live_end) else 0,
+            if (o.placed and o.draft_len == 0) @floatFromInt(o.dead_end) else 0,
+        };
+        const place = try rig.input(.int32, &.{2}, &place_vals);
         const full = [2]mlx.mlx_array{ try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.cap()), BD }, o.k), try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.cap()), BD }, o.v) };
-        for (&o.views, full) |*view, f| {
+        for (o.views[0..2], full) |*view, f| {
             view.* = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(o.kv), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
         }
-        return .{ q, scl, blocks, o.views[0], o.views[1] };
+        const dk = if (o.draft_len > 0) try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.draft_len), BD }, o.dk) else o.views[0];
+        const dv = if (o.draft_len > 0) try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.draft_len), BD }, o.dv) else o.views[1];
+        return .{ q, scl, blocks, o.views[0], o.views[1], dk, dv, place };
+    }
+
+    fn splitPrefixLen(kv: usize) usize {
+        return kv - @max(@as(usize, 17), @min(kv / 4, 67));
+    }
+
+    fn bindTwoSeg(o: *Operands, a: std.mem.Allocator, rig: *metal.Rig) ![10]mlx.mlx_array {
+        o.dropViews();
+        const s = rig.stream();
+        const q = try rig.input(.bfloat16, &.{ 1, @intCast(o.hq), 1, BD }, o.q);
+        const scl = try rig.input(.float32, &.{1}, &.{SCALE});
+        const blocks = try rig.input(.int32, &.{ 1, 1, KB }, o.picks);
+        const place_vals = [2]f64{
+            if (o.placed) @floatFromInt(o.live_end) else 0,
+            if (o.placed and o.draft_len == 0) @floatFromInt(o.dead_end) else 0,
+        };
+        const place = try rig.input(.int32, &.{2}, &place_vals);
+        const pl = splitPrefixLen(o.kv);
+        const tl = o.kv - pl;
+        const pcap = pl + SPARE;
+        const tcap = tl + SPARE;
+        const pbuf = try a.alloc(f64, HK * pcap * BD);
+        defer a.free(pbuf);
+        const tbuf = try a.alloc(f64, HK * tcap * BD);
+        defer a.free(tbuf);
+        for ([_][]const f64{ o.k, o.v }, 0..) |src, ki| {
+            @memset(pbuf, 0);
+            @memset(tbuf, 0);
+            for (0..HK) |g| {
+                @memcpy(pbuf[g * pcap * BD ..][0 .. pl * BD], src[g * o.cap() * BD ..][0 .. pl * BD]);
+                @memcpy(tbuf[g * tcap * BD ..][0 .. tl * BD], src[(g * o.cap() + pl) * BD ..][0 .. tl * BD]);
+            }
+            const pf = try rig.input(.bfloat16, &.{ 1, HK, @intCast(pcap), BD }, pbuf);
+            const tf = try rig.input(.bfloat16, &.{ 1, HK, @intCast(tcap), BD }, tbuf);
+            o.views[ki] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&o.views[ki], pf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(pl), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+            o.views[2 + ki] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&o.views[2 + ki], tf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(tl), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        }
+        const dk = if (o.draft_len > 0) try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.draft_len), BD }, o.dk) else o.views[2];
+        const dv = if (o.draft_len > 0) try rig.input(.bfloat16, &.{ 1, HK, @intCast(o.draft_len), BD }, o.dv) else o.views[3];
+        return .{ q, scl, blocks, o.views[0], o.views[1], o.views[2], o.views[3], dk, dv, place };
     }
 
     /// Head `h`'s score of visible key `j` (log2 units) and its bound.
     fn score(o: *const Operands, h: usize, j: usize) [2]f64 {
         const g = h / (o.hq / HK);
-        const row = (g * o.cap() + o.pos(j)) * BD;
-        const d = host.dot(o.q[h * BD ..][0..BD], o.k[row..][0..BD]);
+        const krow = if (o.draftIdx(j)) |dp|
+            o.dk[(g * o.draft_len + dp) * BD ..][0..BD]
+        else
+            o.k[(g * o.cap() + o.pos(j)) * BD ..][0..BD];
+        const d = host.dot(o.q[h * BD ..][0..BD], krow);
         const c = @as(f64, SCALE) * LOG2E;
         return .{ d[0] * c, spec.gamma(SCORE_DEPTH, 0x1p-24) * d[1] * c };
     }
@@ -181,13 +296,44 @@ const Operands = struct {
 pub const Parts = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &parts_launch,
+    placed: bool = false,
+    draft_len: usize = 0,
+    two_seg: bool = false,
+    /// Planted control: launches `PLACED=0` against the placed reference so gate `.shapes` must fail.
+    control_drop_placed: bool = false,
     ops: Operands = .{},
     shape: Shape = undefined,
-    args: [5]mlx.mlx_array = undefined,
+    args: [10]mlx.mlx_array = undefined,
+    n_args: usize = 8,
     msg: [256]u8 = undefined,
 
     fn init(a: std.mem.Allocator) Parts {
         return .{ .rig = metal.Rig.init(a) };
+    }
+
+    fn initPlaced(a: std.mem.Allocator) Parts {
+        return .{ .rig = metal.Rig.init(a), .placed = true };
+    }
+
+    fn initPlacedDraft(a: std.mem.Allocator) Parts {
+        return .{ .rig = metal.Rig.init(a), .placed = true, .draft_len = 3 };
+    }
+
+    fn initTwoSeg(a: std.mem.Allocator, placed: bool) Parts {
+        return .{ .rig = metal.Rig.init(a), .launch = &parts_2seg_launch, .placed = placed, .two_seg = true };
+    }
+
+    fn initPlacedControl(a: std.mem.Allocator) Parts {
+        return .{ .rig = metal.Rig.init(a), .placed = true, .control_drop_placed = true };
+    }
+
+    fn initPlacedDraftControl(a: std.mem.Allocator) Parts {
+        return .{ .rig = metal.Rig.init(a), .placed = true, .draft_len = 3, .control_drop_placed = true };
+    }
+
+    fn splitCount(self: *const Parts) usize {
+        if (self.placed and self.draft_len > 0) return @intCast(qsa_decode.placedSplits(KB, RATIO, 0));
+        return if (self.placed) @intCast(qsa_decode.placedSplits(KB, RATIO, 8)) else splits(KB);
     }
 
     pub fn deinit(self: *Parts) void {
@@ -195,10 +341,11 @@ pub const Parts = struct {
         self.rig.deinit();
     }
 
-    pub fn geometry(_: *const Parts, shape: Shape) ?metal.Geometry {
-        if (shape.rows < 1 or shape.rows > 32 or shape.k != BD or shape.n / RATIO < KB) return null;
+    pub fn geometry(self: *const Parts, shape: Shape) ?metal.Geometry {
+        const live_end = if (self.placed) shape.n -| 6 else shape.n;
+        if (shape.rows < 1 or shape.rows > 32 or shape.k != BD or live_end / RATIO < KB) return null;
         const gqa: c_int = @intCast(shape.rows);
-        const ns: c_int = @intCast(splits(KB));
+        const ns: c_int = @intCast(self.splitCount());
         const hq = gqa * HK;
         var g = metal.Geometry{ .grid = .{ ns * gqa * 32, HK, 1 }, .tg = .{ gqa * 32, 1, 1 } };
         g.out(&.{ hq, ns, BD }, .float32);
@@ -209,6 +356,7 @@ pub const Parts = struct {
         g.int("RATIO", RATIO);
         g.int("CH", CH);
         g.int("NS", ns);
+        g.int("PLACED", @intFromBool(self.placed and !self.control_drop_placed));
         return g;
     }
 
@@ -216,17 +364,23 @@ pub const Parts = struct {
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         self.rig.reset();
-        try self.ops.fill(self.rig.a, shape.rows * HK, shape.n, fill, seed);
-        self.args = try self.ops.bind(&self.rig);
+        try self.ops.fill(self.rig.a, shape.rows * HK, shape.n, self.placed, self.draft_len, fill, seed);
+        if (self.two_seg) {
+            self.args = try self.ops.bindTwoSeg(self.rig.a, &self.rig);
+            self.n_args = 10;
+        } else {
+            self.args[0..8].* = try self.ops.bind(&self.rig);
+            self.n_args = 8;
+        }
         return true;
     }
 
     pub fn run(self: *Parts) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
     }
 
     pub fn count(self: *const Parts) usize {
-        return self.ops.hq * splits(KB) * (BD + 2);
+        return self.ops.hq * self.splitCount() * (BD + 2);
     }
 
     /// The outputs with each split's max taken exactly and its sums run in `acc` (null: float64): gate 4, whose
@@ -234,30 +388,37 @@ pub const Parts = struct {
     fn exact(self: *Parts, acc: ?spec.Accum, order: spec.Order, out: []f64) !void {
         const a = self.rig.a;
         const o = &self.ops;
-        const ns = splits(KB);
+        const ns = self.splitCount();
         const n_acc = o.hq * ns * BD;
         const L = o.visible();
         const t = try a.alloc(f64, CH);
         defer a.free(t);
         const p = try a.alloc(f64, CH);
         defer a.free(p);
+        var live_js: [CH]usize = undefined;
         for (0..o.hq) |h| for (0..ns) |s| {
             const row = h * ns + s;
             const lo = s * CH;
             const hi = @min(lo + CH, L);
-            if (lo >= hi) {
+            var terms: usize = 0;
+            if (lo < hi) {
+                for (lo..hi) |j| if (!o.isDead(j)) {
+                    live_js[terms] = j;
+                    terms += 1;
+                };
+            }
+            if (terms == 0) {
                 @memset(out[row * BD ..][0..BD], 0);
                 out[n_acc + 2 * row] = EMPTY_M;
                 out[n_acc + 2 * row + 1] = 0;
                 continue;
             }
-            const terms = hi - lo;
             var m: f64 = -std.math.inf(f64);
-            for (lo..hi) |j| m = @max(m, o.score(h, j)[0]);
-            for (p[0..terms], lo..hi) |*x, j| x.* = std.math.exp2(o.score(h, j)[0] - m);
-            const g = (h / (o.hq / HK)) * o.cap();
+            for (live_js[0..terms]) |j| m = @max(m, o.score(h, j)[0]);
+            for (p[0..terms], live_js[0..terms]) |*x, j| x.* = std.math.exp2(o.score(h, j)[0] - m);
+            const g = h / (o.hq / HK);
             for (0..BD) |d| {
-                for (t[0..terms], p[0..terms], lo..hi) |*x, w, j| x.* = w * o.v[(g + o.pos(j)) * BD + d];
+                for (t[0..terms], p[0..terms], live_js[0..terms]) |*x, w, j| x.* = w * o.vRow(g, j)[d];
                 out[row * BD + d] = if (acc) |ac| spec.sumIn(ac, order, t[0..terms]) else host.sum(t[0..terms]);
             }
             out[n_acc + 2 * row] = m;
@@ -279,7 +440,7 @@ pub const Parts = struct {
     pub fn check(self: *Parts, at: spec.Gate) !?[]const u8 {
         const a = self.rig.a;
         const o = &self.ops;
-        const ns = splits(KB);
+        const ns = self.splitCount();
         const out = self.rig.outputBytes();
         const n_acc = o.hq * ns * BD;
         const L = o.visible();
@@ -289,6 +450,7 @@ pub const Parts = struct {
         defer a.free(want);
         const sc = try a.alloc(f64, 2 * CH);
         defer a.free(sc);
+        var live_js: [CH]usize = undefined;
         var planted: usize = 0;
         for (0..o.hq) |h| for (0..ns) |s| {
             const row = h * ns + s;
@@ -297,10 +459,17 @@ pub const Parts = struct {
             got[BD + 1] = spec.read(.f32, out, n_acc + 2 * row + 1);
             const lo = s * CH;
             const hi = @min(lo + CH, L);
+            var terms: usize = 0;
+            if (lo < hi) {
+                for (lo..hi) |j| if (!o.isDead(j)) {
+                    live_js[terms] = j;
+                    terms += 1;
+                };
+            }
             const w = want[0 .. BD + 2];
             const allow = want[BD + 2 .. 2 * (BD + 2)];
-            if (lo >= hi) {
-                // An empty split: no key, the skip flag.
+            if (terms == 0) {
+                // An empty split: no live key, the skip flag.
                 @memset(w, 0);
                 w[BD] = EMPTY_M;
                 @memset(allow, 0);
@@ -308,7 +477,7 @@ pub const Parts = struct {
                 var m: f64 = -std.math.inf(f64);
                 var dm: f64 = 0;
                 var nan = false;
-                for (lo..hi, 0..) |j, i| {
+                for (live_js[0..terms], 0..) |j, i| {
                     const x = o.score(h, j);
                     sc[2 * i] = x[0];
                     sc[2 * i + 1] = x[1];
@@ -318,8 +487,7 @@ pub const Parts = struct {
                 w[BD] = if (nan) std.math.nan(f64) else m;
                 allow[BD] = dm;
                 const mk = got[BD];
-                const g = (h / (o.hq / HK)) * o.cap();
-                const terms = hi - lo;
+                const g = h / (o.hq / HK);
                 var l: f64 = 0;
                 var lm: f64 = 0;
                 for (0..terms) |i| {
@@ -335,7 +503,7 @@ pub const Parts = struct {
                     var mag: f64 = 0;
                     for (0..terms) |i| {
                         const p = std.math.exp2(sc[2 * i] - mk);
-                        const v = o.v[(g + o.pos(lo + i)) * BD + d];
+                        const v = o.vRow(g, live_js[i])[d];
                         acc += p * v;
                         am += @abs(p * v) * (std.math.exp2(sc[2 * i + 1]) - 1 + 6 * EXP2_ERR);
                         mag += @abs(p * v);
@@ -369,7 +537,10 @@ pub const Parts = struct {
         try self.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = self.ops.hq, .n = BD, .k = splits(KB) }).?, &.{ pa, pm });
         const ours = try a.dupe(u8, self.rig.outputBytes());
         errdefer a.free(ours);
-        const y = (try qsa_decode.attend(self.rig.stream(), self.args[0], self.args[3], self.args[4], self.args[2], RATIO, SCALE)) orelse return error.Declined;
+        const y = if (self.two_seg)
+            (try qsa_decode.attendTwoSeg(self.rig.stream(), self.args[0], self.args[3], self.args[4], self.args[5], self.args[6], self.args[2], RATIO, SCALE)) orelse return error.Declined
+        else
+            (try qsa_decode.attend(self.rig.stream(), self.args[0], self.args[3], self.args[4], self.args[2], RATIO, SCALE)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return .{ ours, try self.rig.bytesOf(&.{y}) };
     }
@@ -550,6 +721,58 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 12, .n = 2052, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD }, .{ .rows = 12, .n = 11000, .k = BD } },
         .known = nan_split,
     }, null);
+    try set.add(Parts, .initPlaced(set.a), .{
+        .name = "qsa_decode parts placed (one token, 512 picks of 4 keys, dead tail)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{ .{ .rows = 12, .n = 2060, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD }, .{ .rows = 12, .n = 11000, .k = BD } },
+        .known = nan_split,
+    }, null);
+    try set.add(Parts, .initPlacedDraft(set.a), .{
+        .name = "qsa_decode parts placed draft-scratch (one token, 512 picks of 4 keys, 3 draft rows)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{ .{ .rows = 12, .n = 2060, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD }, .{ .rows = 12, .n = 11000, .k = BD } },
+        .known = nan_split,
+    }, null);
+    try set.add(Parts, .initTwoSeg(set.a, false), .{
+        .name = "qsa_decode parts 2seg (one token, shared prefix + private tail)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{ .{ .rows = 8, .n = 2052, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD } },
+        .known = nan_split,
+    }, null);
+    try set.add(Parts, .initTwoSeg(set.a, true), .{
+        .name = "qsa_decode parts 2seg placed (one token, shared prefix + private tail, dead tail)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{ .{ .rows = 8, .n = 2060, .k = BD }, .{ .rows = 12, .n = 8079, .k = BD } },
+        .known = nan_split,
+    }, null);
+    try set.add(Parts, .initPlacedControl(set.a), .{
+        .name = "control: qsa_decode placed ignoring dead tail",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{.{ .rows = 12, .n = 8079, .k = BD }},
+    }, .shapes);
+    try set.add(Parts, .initPlacedDraftControl(set.a), .{
+        .name = "control: qsa_decode placed draft-scratch ignoring draft rows",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .nan = .propagate,
+        .served = &.{.{ .rows = 12, .n = 8079, .k = BD }},
+    }, .shapes);
     try set.add(Merge, .init(set.a), .{
         .name = "qsa_decode merge (65 splits, one empty)",
         .accum = .f32,
@@ -563,7 +786,7 @@ pub fn register(set: *kc.Set) !void {
 // ── tests ──
 
 test "kernel contract sparse_block: the qsa_decode launches, chained over a strided cache view, are attend's bytes" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var p = Parts.init(a);
     defer p.deinit();
@@ -573,4 +796,101 @@ test "kernel contract sparse_block: the qsa_decode launches, chained over a stri
         defer a.free(got[0]);
         try std.testing.expectEqualSlices(u8, got[1], got[0]);
     }
+}
+
+test "kernel contract sparse_block: the qsa_decode placed launch matches attendPlaced byte-for-byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var p = Parts.init(a);
+    defer p.deinit();
+    const kv: usize = 8079;
+    try std.testing.expect(try p.prepare(.{ .rows = 12, .n = kv, .k = BD }, .random, 9001));
+    const live_end: c_int = @intCast(kv - 6);
+    const dead_end: c_int = @intCast(kv - 2);
+    const ns_p: c_int = qsa_decode.placedSplits(KB, RATIO, 8);
+    const gqa: c_int = 12;
+    const hq = gqa * HK;
+    var g = metal.Geometry{ .grid = .{ ns_p * gqa * 32, HK, 1 }, .tg = .{ gqa * 32, 1, 1 } };
+    g.out(&.{ hq, ns_p, BD }, .float32);
+    g.out(&.{ hq, ns_p, 2 }, .float32);
+    g.dtype("T", .bfloat16);
+    g.int("GQA", gqa);
+    g.int("KB", KB);
+    g.int("RATIO", RATIO);
+    g.int("CH", CH);
+    g.int("NS", ns_p);
+    g.int("PLACED", 1);
+    const place_vals = [_]i32{ @intCast(live_end), @intCast(dead_end) };
+    const place_arr = mlx.mlx_array_new_data(&place_vals, &[_]c_int{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(place_arr);
+    var args = p.args[0..8].*;
+    args[7] = place_arr;
+    try p.rig.launch(&parts_launch, g, &args);
+    var pa = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pa);
+    var pm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pm);
+    try mlx.check(mlx.mlx_array_set(&pa, p.rig.output(0)));
+    try mlx.check(mlx.mlx_array_set(&pm, p.rig.output(1)));
+    try p.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = p.ops.hq, .n = BD, .k = @intCast(ns_p) }).?, &.{ pa, pm });
+    const ours = try a.dupe(u8, p.rig.outputBytes());
+    defer a.free(ours);
+    const le = mlx.mlx_array_new_int(live_end);
+    defer _ = mlx.mlx_array_free(le);
+    const y = (try qsa_decode.attendPlaced(p.rig.stream(), args[0], args[3], args[4], args[2], RATIO, SCALE, le, dead_end, 8)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(y);
+    const want = try p.rig.bytesOf(&.{y});
+    try std.testing.expectEqualSlices(u8, want, ours);
+}
+
+test "kernel contract sparse_block: the qsa_decode placed draft-scratch launch matches attendPlacedDraft byte-for-byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var p = Parts.initPlacedDraft(a);
+    defer p.deinit();
+    const kv: usize = 8079;
+    try std.testing.expect(try p.prepare(.{ .rows = 12, .n = kv, .k = BD }, .random, 9002));
+    const ns_p = p.splitCount();
+    try p.rig.launch(&parts_launch, p.geometry(p.shape).?, p.args[0..p.n_args]);
+    var pa = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pa);
+    var pm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pm);
+    try mlx.check(mlx.mlx_array_set(&pa, p.rig.output(0)));
+    try mlx.check(mlx.mlx_array_set(&pm, p.rig.output(1)));
+    try p.rig.launch(&merge_launch, Merge.geometryAt(.{ .rows = p.ops.hq, .n = BD, .k = ns_p }).?, &.{ pa, pm });
+    const ours = try a.dupe(u8, p.rig.outputBytes());
+    defer a.free(ours);
+    const le = mlx.mlx_array_new_int(@intCast(p.ops.live_end));
+    defer _ = mlx.mlx_array_free(le);
+    const y = (try qsa_decode.attendPlacedDraft(p.rig.stream(), p.args[0], p.args[3], p.args[4], p.args[5], p.args[6], p.args[2], RATIO, SCALE, le)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(y);
+    const want = try p.rig.bytesOf(&.{y});
+    try std.testing.expectEqualSlices(u8, want, ours);
+}
+
+test "kernel contract sparse_block: qsa_decode 2seg matches its wrapper byte-for-byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var p = Parts.initTwoSeg(a, false);
+    defer p.deinit();
+    for ([_]usize{ 2052, 8079 }) |kv| {
+        try std.testing.expect(try p.prepare(.{ .rows = 8, .n = kv, .k = BD }, .random, kv));
+        const got = try p.chained();
+        defer a.free(got[0]);
+        try std.testing.expectEqualSlices(u8, got[1], got[0]);
+    }
+}
+
+test "kernel contract sparse_block: qsa_decode placed passes all 4 device gates and its planted control fails" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var tally = kc.gates.Tally{};
+    try kc.gates.runAll(a, set.kernels.items, 0xD3C0DE, &tally);
+    try std.testing.expectEqual(@as(usize, 0), tally.failed);
+    try std.testing.expectEqual(tally.controls, tally.caught);
+    try std.testing.expect(tally.controls >= 1);
 }

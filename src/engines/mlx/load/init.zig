@@ -6,13 +6,12 @@ const log = @import("../../../sdk/util/log.zig");
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 const Weights = @import("../../../sdk/config/model.zig").Weights;
 const weightsHaveDenseAttnProj = @import("../../../sdk/blocks/attention/decode_attn_quant.zig").weightsHaveDenseAttnProj;
-const initMlxStream = @import("../modules/mlx_stream.zig").initMlxStream;
 const Transformer = @import("../transformer.zig").Transformer;
 
-/// An mlx-stream pack's shell; any other pack no plugin serves is refused by name.
+/// A pack no plugin serves, refused by name.
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: ModelConfig) !Transformer {
-    const s = mlx.gpuStream();
-    if (config.mlxStream()) return initMlxStream(io, allocator, config, s);
+    _ = io;
+    _ = allocator;
     log.err("[load] {s}: no plugin serves this pack\n", .{config.model_type});
     return error.PluginDeclinedNoLegacy;
 }

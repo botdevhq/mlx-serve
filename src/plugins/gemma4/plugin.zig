@@ -20,6 +20,7 @@ const ops = @import("../../mlx/ops.zig");
 const quantParamsFromGeometry = @import("../../sdk/quant/params.zig").quantParamsFromGeometry;
 pub const config = @import("config.zig");
 pub const decoder = @import("decoder.zig");
+const gemma_lora = @import("lora.zig");
 
 pub const plugin = config.plugin;
 
@@ -144,6 +145,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     }
     m.base.weights = w;
     if (gemma.ternaryCandidate(c)) try load_mod.armTernary(.{ &m.layers, &m.base.weights.head.head, &m.base.weights.ple_table, &m.base.weights.ple_proj }, null, load_mod.gatherOnly(&m.base.weights.head.head, embed), s);
+    try gemma_lora.attach(m, ctx.model_dir.slice());
     return m;
 }
 
@@ -265,9 +267,6 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
 
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    // Packs with experts decode serial: their parse declares no batched rows.
-    if (f.mode == .batched_rows and m.layers.len > 0 and m.layers[0].moe != null)
-        return Verdict.refuse(.unsupported, "forward mode not declared");
     return run_mod.tableForward(decoder, &m.base, f, out);
 }
 
@@ -342,5 +341,6 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+    _ = gemma_lora;
     _ = @import("contract.zig");
 }

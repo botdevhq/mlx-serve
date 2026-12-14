@@ -13,8 +13,23 @@ const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonStrin
 /// Qwen3.8's effort vocabulary (xhigh|medium|low); `qwen38EffortFor` maps an
 /// absent effort to low on this family.
 pub fn isQwen38EffortTemplate(tpl: []const u8) bool {
-    // Kolibri's effort list also spells 'xhigh' but has its own vocabulary.
-    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and !isKolibriEffortTemplate(tpl);
+    // Kolibri's and Qwen4's effort lists also spell 'xhigh' but have their own vocabularies.
+    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and !isKolibriEffortTemplate(tpl) and !isQwen4EffortTemplate(tpl);
+}
+
+/// Qwen4's effort vocabulary (xhigh|high|low|off): its accepted list spells 'off', Qwen3.8's never does.
+fn isQwen4EffortTemplate(tpl: []const u8) bool {
+    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and std.mem.indexOf(u8, tpl, "'off'") != null and !isKolibriEffortTemplate(tpl);
+}
+
+/// OpenAI's effort vocabulary -> Qwen4's xhigh|high|low|off. The template raises on any other word, on `off` beside
+/// thinking-on and on any other word beside thinking-off; an absent effort keeps its default, high.
+fn qwen4EffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "off";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "xhigh";
+    if (std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "none")) return "low";
+    return "high";
 }
 
 /// Kolibri-1's template: the one place that names its private effort variable.
@@ -43,18 +58,12 @@ fn dsv41EffortFor(effort: ?[]const u8) []const u8 {
     return "high";
 }
 
-/// OpenAI's effort vocabulary -> GLM-5.3 / GLM-5-Next's low|high|max.
-/// The checkpoint template defaults absent effort to `max`, which causes
-/// runaway thinking loops on routine agent turns; absent and unknown efforts
-/// default to `high` instead (matching dsv41/kolibri/inkling), thinking-off
-/// drops to `low` so `Reasoning Effort: Max` never leaks into non-thinking
-/// prompts, and `max` requires an explicit `xhigh` / `max` / `ultra`.
-fn glm5EffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
-    if (!enable_thinking) return "low";
-    const e = effort orelse return "high";
+/// OpenAI's effort vocabulary -> GLM-5-Next's low|high|max (the template's default is max).
+fn glm5EffortFor(effort: ?[]const u8) []const u8 {
+    const e = effort orelse return "max";
     if (std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low")) return "low";
-    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "max";
-    return "high";
+    if (std.mem.eql(u8, e, "medium") or std.mem.eql(u8, e, "high")) return "high";
+    return "max";
 }
 
 /// OpenAI's effort vocabulary -> Qwen3.8's xhigh|medium|low. The template
@@ -219,13 +228,17 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, if (v41) dsv41EffortFor(effort) else dsv4EffortFor(effort));
         try buf.append(allocator, '"');
+    } else if (isQwen4EffortTemplate(chat_config.chat_template)) {
+        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+        try buf.appendSlice(allocator, qwen4EffortFor(effort, enable_thinking));
+        try buf.append(allocator, '"');
     } else if (qwen38_style) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, qwen38EffortFor(effort, enable_thinking));
         try buf.append(allocator, '"');
     } else if (std.mem.indexOf(u8, chat_config.chat_template, "reasoning_effort in ['low', 'high']") != null) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, glm5EffortFor(effort, enable_thinking));
+        try buf.appendSlice(allocator, glm5EffortFor(effort));
         try buf.append(allocator, '"');
     } else if (isKolibriEffortTemplate(chat_config.chat_template)) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
@@ -324,10 +337,8 @@ test "serializeExtraContext with thinking disabled" {
     try testing.expect(std.mem.indexOf(u8, result, "\"enable_thinking\":false") != null);
 }
 
-test "serializeExtraContext: glm5_next maps effort onto low|high|max (default high, off -> low)" {
-    // The template reads low|high and renders anything else as Max; we default
-    // absent/unknown effort to high and thinking-off to low so Max requires
-    // explicit opt-in.
+test "serializeExtraContext: glm5_next maps effort onto low|high|max" {
+    // The template reads low|high and renders anything else as Max.
     const allocator = testing.allocator;
     var glm = ChatConfig{
         .chat_template = @embedFile("../../fixtures/glm5_next_chat_template.jinja"),
@@ -336,23 +347,18 @@ test "serializeExtraContext: glm5_next maps effort onto low|high|max (default hi
         .add_bos_token = false,
         .allocator = allocator,
     };
-    const cases = [_]struct { thinking: bool, in: ?[]const u8, out: []const u8 }{
-        .{ .thinking = true, .in = null, .out = "high" },
-        .{ .thinking = true, .in = "banana", .out = "high" },
-        .{ .thinking = true, .in = "none", .out = "low" },
-        .{ .thinking = true, .in = "minimal", .out = "low" },
-        .{ .thinking = true, .in = "low", .out = "low" },
-        .{ .thinking = true, .in = "medium", .out = "high" },
-        .{ .thinking = true, .in = "high", .out = "high" },
-        .{ .thinking = true, .in = "xhigh", .out = "max" },
-        .{ .thinking = true, .in = "max", .out = "max" },
-        .{ .thinking = true, .in = "ultra", .out = "max" },
-        .{ .thinking = false, .in = null, .out = "low" },
-        .{ .thinking = false, .in = "high", .out = "low" },
-        .{ .thinking = false, .in = "max", .out = "low" },
+    const cases = [_]struct { in: ?[]const u8, out: []const u8 }{
+        .{ .in = null, .out = "max" },
+        .{ .in = "none", .out = "low" },
+        .{ .in = "minimal", .out = "low" },
+        .{ .in = "low", .out = "low" },
+        .{ .in = "medium", .out = "high" },
+        .{ .in = "high", .out = "high" },
+        .{ .in = "xhigh", .out = "max" },
+        .{ .in = "max", .out = "max" },
     };
     for (cases) |c| {
-        const r = try serializeExtraContext(allocator, &glm, c.thinking, c.in);
+        const r = try serializeExtraContext(allocator, &glm, true, c.in);
         defer allocator.free(r);
         var want: [64]u8 = undefined;
         try testing.expect(std.mem.indexOf(u8, r, try std.fmt.bufPrint(&want, "\"reasoning_effort\":\"{s}\"", .{c.out})) != null);

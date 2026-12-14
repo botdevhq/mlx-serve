@@ -20,6 +20,10 @@ enum InterfacePrefKey {
     /// "#RRGGBB" ground painted under the default terminal theme; "" = the
     /// theme's own.
     static let terminalBackground = "terminalBackground"
+    /// OSC 52 clipboard writes from terminal output; unset reads false, so a
+    /// program printing in a pane (a sandbox guest's included) cannot replace
+    /// the host clipboard until the user opts in.
+    static let terminalClipboard = "terminalClipboard"
     /// A `Bundle.main.localizations` code, or anything else = follow the Mac.
     static let language = "interfaceLanguage"
     /// The last `AppleLanguages` override this app wrote — the companion that
@@ -111,8 +115,8 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable {
         }
     }
     /// The AppKit twin, for windows whose chrome SwiftUI does not own (the
-    /// Quick Launcher's NSPanel + its NSVisualEffectView material — forced-dark
-    /// content over a system-light vibrancy reads as a broken half-theme).
+    /// Quick Launcher's NSPanel + its glass — forced-dark content over a
+    /// system-light glass reads as a broken half-theme).
     var nsAppearance: NSAppearance? {
         switch self {
         case .system: return nil

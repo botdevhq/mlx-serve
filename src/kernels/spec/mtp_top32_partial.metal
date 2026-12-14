@@ -2,77 +2,55 @@ constexpr uint REAL_COUNT = (uint)RC;
 constexpr uint TG_SIZE    = 256;
 constexpr uint STRIDE     = 64u * 256u;
 constexpr uint PER_THREAD = (REAL_COUNT + STRIDE - 1u) / STRIDE;
-constexpr uint TOPK       = 32;
-constexpr uint SIMD_SIZE  = 32;
-constexpr uint NSIMD      = TG_SIZE / SIMD_SIZE;
-constexpr uint PB         = (NSIMD * TOPK) / SIMD_SIZE;
-static_assert(PER_THREAD <= 32, "PER_THREAD exceeds taken-bitmask width");
-static_assert(PB <= 32, "PB exceeds tk2-bitmask width");
+constexpr uint TOPK       = (uint)KV;
+
+static_assert(TOPK >= 1u && TOPK <= 32u, "TOPK out of range");
 
 uint tile = threadgroup_position_in_grid.x;
+uint row  = threadgroup_position_in_grid.y;
 uint tid  = thread_position_in_threadgroup.x;
 uint lane = thread_index_in_simdgroup;
 uint sg   = simdgroup_index_in_threadgroup;
 
+size_t row_off  = size_t(row) * REAL_COUNT;
+size_t cand_off = size_t(row) * (64u * TOPK);
+
 uint ord[PER_THREAD];
-uint idx[PER_THREAD];
-for (uint t = 0; t < PER_THREAD; ++t) { ord[t] = 0u; idx[t] = 0u; }
-uint n = 0;
-for (uint i = tile * TG_SIZE + tid; i < REAL_COUNT; i += STRIDE) {
-    ord[n] = msv_top32_ordinal(float(logits[i]));
-    idx[n] = i;
-    n++;
+#pragma unroll
+for (uint t = 0; t < PER_THREAD; ++t) {
+    uint i = tile * TG_SIZE + tid + t * STRIDE;
+    // Zero marks an empty slot. Masked values keep their index tie-break below every finite score.
+    uint score = 0;
+    if (i < REAL_COUNT) {
+        float v = float(logits[row_off + i]);
+        score = SKIP_NAN ? max(1u, msv_top32_ordinal_nonan(v)) : msv_top32_ordinal(v);
+    }
+    ord[t] = score;
 }
 
-threadgroup uint sc_ord[NSIMD * TOPK];
-threadgroup uint sc_idx[NSIMD * TOPK];
-
-uint taken = 0u;
+uint2 a = uint2(0);
 for (uint r = 0; r < TOPK; ++r) {
-    uint bo = 0u, bi = 0u, bs = 0xFFFFFFFFu;
+    uint best = 0;
+    #pragma unroll
+    for (uint t = 0; t < PER_THREAD; ++t) best = max(best, ord[t]);
+    uint mo = simd_max(best);
+    // Greedy argmax prefers the first occurrence. Shortlists prefer later ids.
+    constexpr bool FIRST = TOPK == 1 && !SKIP_NAN;
+    uint pos = 0;
+    #pragma unroll
     for (uint t = 0; t < PER_THREAD; ++t) {
-        if ((taken & (1u << t)) != 0u) { continue; }
-        if (ord[t] > bo || (ord[t] == bo && idx[t] > bi)) {
-            bo = ord[t]; bi = idx[t]; bs = t;
-        }
+        uint idx = FIRST ? PER_THREAD - 1u - t : t;
+        if (ord[idx] == mo) pos = idx;
     }
-    uint mo = simd_max(bo);
-    uint mi = simd_max((bo == mo) ? bi : 0u);
-    if (bs != 0xFFFFFFFFu && bo == mo && bi == mi) {
-        taken |= (1u << bs);
-    }
-    if (lane == 0) {
-        sc_ord[sg * TOPK + r] = mo;
-        sc_idx[sg * TOPK + r] = mi;
-    }
+    uint id = tile * TG_SIZE + tid + pos * STRIDE;
+    uint mi = simd_max(best == mo ? (FIRST ? ~id : id) : 0u);
+    #pragma unroll
+    for (uint t = 0; t < PER_THREAD; ++t) if (TOPK > 1 && mi == tile * TG_SIZE + tid + t * STRIDE) ord[t] = 0;
+    if (lane == r) a = uint2(mo == 1 ? 0u : mo, mi);
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-
-if (sg == 0) {
-    uint o2[PB];
-    uint i2[PB];
-    for (uint t = 0; t < PB; ++t) {
-        uint p = t * SIMD_SIZE + lane;
-        o2[t] = sc_ord[p];
-        i2[t] = sc_idx[p];
-    }
-    uint tk2 = 0u;
-    for (uint r = 0; r < TOPK; ++r) {
-        uint bo = 0u, bi = 0u, bs = 0xFFFFFFFFu;
-        for (uint t = 0; t < PB; ++t) {
-            if ((tk2 & (1u << t)) != 0u) { continue; }
-            if (o2[t] > bo || (o2[t] == bo && i2[t] > bi)) {
-                bo = o2[t]; bi = i2[t]; bs = t;
-            }
-        }
-        uint mo = simd_max(bo);
-        uint mi = simd_max((bo == mo) ? bi : 0u);
-        if (bs != 0xFFFFFFFFu && bo == mo && bi == mi) {
-            tk2 |= (1u << bs);
-        }
-        if (lane == 0) {
-            cand_ord[tile * TOPK + r] = mo;
-            cand_idx[tile * TOPK + r] = mi;
-        }
-    }
+threadgroup uint2 lists[256];
+a = msv_top_finish<TOPK>(a, lists, sg, lane);
+if (sg == 0 && lane < TOPK) {
+    cand_ord[cand_off + tile * TOPK + lane] = a.x;
+    cand_idx[cand_off + tile * TOPK + lane] = a.y;
 }

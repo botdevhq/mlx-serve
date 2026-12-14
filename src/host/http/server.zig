@@ -68,8 +68,14 @@ pub var g_api_key: ?[]const u8 = null;
 /// unless `--api-key` is set.
 pub var g_api_key_strict: bool = false;
 
+/// `--strict-model-ids`: a `model` that names nothing registered is a 404 instead of the default model's answer.
+pub var g_strict_model_ids: bool = false;
+
 /// `--ablation-profiles` + `--ablation-key-file` (`api/ablation.zig`), set once before serving; null = off.
 pub var g_ablation: ?@import("../api/ablation.zig").Set = null;
+
+/// `--cache-transfer` / `--cache-transfer-key-file` (`http/auth.zig`), set once before serving; disabled by default.
+pub var g_cache_transfer: @import("auth.zig").CacheTransferConfig = .disabled;
 
 /// Tool-call ARGUMENT auto-correct. When true (default), parsed tool-call
 /// arguments are coerced to the types the request's tool schema declares
@@ -156,6 +162,7 @@ pub const handleConnectionThread = @import("request.zig").handleConnectionThread
 pub const WIRED_LIMIT_MARGIN_BYTES = @import("../registry/memory_ceiling.zig").WIRED_LIMIT_MARGIN_BYTES;
 pub const parseWiredMarginGib = @import("../registry/memory_ceiling.zig").parseWiredMarginGib;
 pub const applyMlxCacheLimit = @import("../../mlx/state.zig").applyMlxCacheLimit;
+pub const applyMlxInt8Pin = @import("../../mlx/state.zig").applyMlxInt8Pin;
 pub const staticGpuMemoryCeiling = @import("../registry/memory_ceiling.zig").staticGpuMemoryCeiling;
 pub const applyGpuCeilingEnv = @import("../registry/memory_ceiling.zig").applyGpuCeilingEnv;
 pub const peerIsLoopback = @import("auth.zig").peerIsLoopback;
@@ -196,6 +203,7 @@ pub const ServerConfig = struct {
     /// hardcoded fallback. Request fields and generation-defaults rules outrank
     /// them (`resolveSampling`).
     default_temperature: ?f32 = null,
+    default_thinking_temperature: ?f32 = null,
     default_top_p: ?f32 = null,
     default_top_k: ?u32 = null,
     /// Default `max_tokens` for a request that omits the field (`--max-tokens N` in serve mode;
@@ -213,6 +221,8 @@ const ServerState = struct {
     server_config: ServerConfig = .{},
     /// `--wired-margin-gib` in bytes: what stays unplanned under a raised wired limit.
     wired_limit_margin_bytes: u64 = WIRED_LIMIT_MARGIN_BYTES,
+    cache_transfer_inbound_reserved: std.atomic.Value(u64) = .init(0),
+    cache_transfer_outbound_reserved: std.atomic.Value(u64) = .init(0),
 };
 /// The launch settings the engine's admission code reads beside the host, one copy for every compile unit (`Shared`).
 pub const Launch = struct {
@@ -223,19 +233,55 @@ pub const Launch = struct {
     prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT,
     prefix_cache_mem_explicit: bool = false,
     prefix_cache_disk_bytes: u64 = 0,
-    /// `--prefix-cache-disk-dir`: the SSD tier's root (checked by `disk_tier.baseDir`); null: ~/.mlx-serve/kv-cache.
-    prefix_cache_disk_dir: ?[:0]const u8 = null,
     ssm_checkpoint_stride: u32 = 256,
     ssm_checkpoint_max: u32 = 16,
+    /// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine.
+    ane: bool = false,
 };
-pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{});
+pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{}, @This());
 pub inline fn launch() *Launch {
     return launch_shared.get();
 }
 
-pub const serverState_shared = @import("../../sdk/util/shared.zig").Shared(ServerState, "server_config", .{});
+pub const serverState_shared = @import("../../sdk/util/shared.zig").Shared(ServerState, "server_config", .{}, @This());
 pub inline fn serverState() *ServerState {
     return serverState_shared.get();
+}
+
+pub const CACHE_TRANSFER_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn reserveCacheTransferBytes(counter: *std.atomic.Value(u64), amount: u64) bool {
+    var current = counter.load(.acquire);
+    while (true) {
+        const next = current +| amount;
+        if (next > CACHE_TRANSFER_BUDGET_BYTES) return false;
+        if (counter.cmpxchgWeak(current, next, .acq_rel, .acquire)) |observed| {
+            current = observed;
+        } else {
+            return true;
+        }
+    }
+}
+
+pub fn reserveCacheImportBytes(amount: u64) bool {
+    return reserveCacheTransferBytes(&serverState().cache_transfer_inbound_reserved, amount);
+}
+
+pub fn releaseCacheImportBytes(amount: u64) void {
+    _ = serverState().cache_transfer_inbound_reserved.fetchSub(amount, .acq_rel);
+}
+
+pub fn reserveCacheExportBytes(amount: u64) bool {
+    return reserveCacheTransferBytes(&serverState().cache_transfer_outbound_reserved, amount);
+}
+
+pub fn releaseCacheExportBytes(amount: u64) void {
+    _ = serverState().cache_transfer_outbound_reserved.fetchSub(amount, .acq_rel);
+}
+
+pub fn cacheTransferReservedBytes() u64 {
+    const state = serverState();
+    return state.cache_transfer_inbound_reserved.load(.acquire) +| state.cache_transfer_outbound_reserved.load(.acquire);
 }
 
 pub fn getTimeoutNs() u64 {
@@ -262,17 +308,6 @@ fn configuredKvQuant() kv_quant_mod.KVQuantConfig {
 /// The width THIS model stores at: its `model-settings.json` override, else the process default.
 pub fn configuredKvQuantFor(config: *const model_mod.ModelConfig) kv_quant_mod.KVQuantConfig {
     return config.kv_quant_override orelse configuredKvQuant();
-}
-
-/// The explicit context for THIS model: its `model-settings.json` `ctx_size`, else `--ctx-size`.
-/// 0 = auto. Every reader of the manual context goes through here, never `server_config.max_context_size`.
-pub fn manualContext(config: *const model_mod.ModelConfig) u32 {
-    return manualContextFor(config.ctx_override);
-}
-
-/// `manualContext` from the pin alone, for a model that has no loaded config yet (an unloaded `/v1/models` row).
-pub fn manualContextFor(pin: u32) u32 {
-    return if (pin > 0) pin else serverState().server_config.max_context_size;
 }
 
 /// Plan 05 — model registry. Always non-null in serve mode (set by
@@ -376,6 +411,11 @@ pub var max_concurrent: u32 = 1;
 /// — they all funnel into `handleEmbeddings`).
 pub var embedding_max_length: u32 = 0;
 
+/// Start the HTTP server on the given host and port.
+///
+/// `cfg` carries all process-wide defaults (context size, timeouts, PLD
+/// defaults, reasoning budget). It's copied into the module-level
+/// `server_config` before the listen loop starts.
 pub fn serve(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -401,7 +441,7 @@ pub fn serve(
     //    to the inference thread's GPU stream.
     // Bound before the startup load, which can take minutes (a first Neural Engine compile):
     // until it ends, `StartupResponder` answers in place of the accept loop below.
-    const ip_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = parseIp4(host), .port = port } };
+    const ip_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = parseIp4(host) orelse return error.InvalidHost, .port = port } };
     var server = listenExclusive(io, ip_addr) catch |err| {
         if (err == error.AddressInUse) log.err("Port {d} is already in use — another mlx-serve instance may be running.\n", .{port});
         return err;
@@ -505,9 +545,12 @@ pub fn serve(
     // `runSingleDecodeTick` — sequential through the inference thread,
     // safe).
     // `--max-concurrent` sizes the submit queue; requests decode together at
-    // any value. Whether they share ONE forward is the model's answer, printed
-    // at every value so a default-1 boot does not read as "one at a time".
-    if (mlx_engine.api().batches_decode(config)) {
+    // any value unless `--no-batched-decode` holds each model to one. Whether
+    // concurrent requests share ONE forward is the model's answer, printed at
+    // every value so a default-1 boot does not read as "one at a time".
+    if (load_params.no_batched_decode) {
+        log.info("Concurrency: --max-concurrent={d}, --no-batched-decode: one request decodes at a time\n", .{max_concurrent});
+    } else if (mlx_engine.api().batches_decode(config)) {
         log.info("Concurrency: --max-concurrent={d}, batched decode on\n", .{max_concurrent});
         if (launch().prefix_cache_capacity > 0 and launch().prefix_cache_capacity < max_concurrent) launch().prefix_cache_capacity = max_concurrent;
     } else {
@@ -530,7 +573,7 @@ pub fn serve(
     }
 
     // ── LAN sharing/discovery (src/host/lan/lan.zig): started HERE — the one chokepoint
-    //    every serve path (model/headless/gen/ds4/llama) flows through — so the
+    //    every serve path (model/headless/gen/llama) flows through — so the
     //    advertised port is always the bound port. Bonjour being unavailable
     //    degrades to a warning; it must never kill the server.
     if (g_lan_share_spec != null or g_lan_discover) {
@@ -569,18 +612,8 @@ pub fn serve(
         p.shutdown();
     };
 
-    // Freeze the auto-context NOW, at startup, while the model is freshly
-    // loaded and nothing else has taken RAM. Clients read this number once
-    // (pi/opencode bake it into a config file) and budget against it for the
-    // whole session, so it must not drift with system load. `--ctx-size` wins.
-    _ = admission.pinAutoContext(@constCast(config), true);
-
     if (serverState().server_config.request_timeout_sec > 0) {
         log.info("Request timeout: {d}s\n", .{serverState().server_config.request_timeout_sec});
-    }
-    const model_ctx = config.contextCap();
-    if (model_ctx > 0) {
-        log.info("Model context length: {d} tokens\n", .{model_ctx});
     }
     if (serverState().server_config.default_reasoning_budget >= 0) {
         log.info("Reasoning budget: {d} tokens\n", .{serverState().server_config.default_reasoning_budget});
@@ -607,7 +640,11 @@ pub fn serve(
     }
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, port });
     if (g_api_key != null) {
-        log.info("API key auth: ENABLED for non-loopback requests (localhost is trusted; /health stays open)\n", .{});
+        if (g_api_key_strict) {
+            log.info("API key auth: ENABLED for every request, localhost included (--api-key-strict; /health stays open)\n", .{});
+        } else {
+            log.info("API key auth: ENABLED for non-loopback requests (localhost is trusted; /health stays open)\n", .{});
+        }
     }
     log.info("  GET  /\n", .{});
     log.info("  GET  /health\n", .{});
@@ -639,7 +676,15 @@ pub fn serve(
         });
     }
 
+    var last_rdma_sweep_ms: i64 = 0;
     while (!shutdown_requested.load(.acquire)) {
+        if (g_cache_transfer.enabled()) {
+            const sweep_now_ms = nowMsMonotonic(io);
+            if (sweep_now_ms - last_rdma_sweep_ms >= 1_000) {
+                last_rdma_sweep_ms = sweep_now_ms;
+                @import("../api/cache_rdma.zig").sweepExpiredNonBlocking(io);
+            }
+        }
         // Poll with 1-second timeout so we can check shutdown flag
         const ready = socketReadable(server.socket.handle, 1000) catch |err| {
             if (shutdown_requested.load(.acquire)) break;
@@ -700,6 +745,7 @@ pub fn serve(
         armShutdownDeadline(&sch.shutdown_deadline_ms, nowMsMonotonic(io), shutdown_persist_secs);
         sch.cancelAllInFlight();
     }
+    @import("../api/cache_rdma.zig").quiesceGlobal(io);
     {
         var waited_ms: u64 = 0;
         while (active_conn_threads.load(.acquire) > 0 and waited_ms < 30_000) {
@@ -710,6 +756,7 @@ pub fn serve(
         if (remaining > 0)
             log.warn("shutdown: {d} connection thread(s) still active after {d}ms — proceeding\n", .{ remaining, waited_ms });
     }
+    @import("../api/cache_rdma.zig").quiesceGlobal(io);
 
     deinitGlobalResponseStore();
 
@@ -901,59 +948,7 @@ test "llama cache default keeps shared prefixes warm" {
 }
 
 test {
-    _ = @import("../api/request_options.zig");
-    _ = @import("../api/admission.zig");
-    _ = @import("../api/anthropic.zig");
-    _ = @import("../api/anthropic_stream.zig");
-    _ = @import("../api/audio.zig");
-    _ = @import("../api/chat_completions.zig");
-    _ = @import("../api/chat_stream.zig");
-    _ = @import("../api/completions.zig");
-    _ = @import("../api/embeddings.zig");
-    _ = @import("../api/format.zig");
-    _ = @import("../api/logprobs.zig");
-    _ = @import("../api/media_gate.zig");
-    _ = @import("../api/models.zig");
-    _ = @import("../api/ollama_routes.zig");
-    _ = @import("../api/props.zig");
-    _ = @import("../api/request_model.zig");
-    _ = @import("../api/request_text.zig");
-    _ = @import("../api/responses/envelope.zig");
-    _ = @import("../api/responses/events.zig");
-    _ = @import("../api/responses/handler.zig");
-    _ = @import("../api/responses/store.zig");
-    _ = @import("../api/responses/ws.zig");
-    _ = @import("../api/sampling.zig");
-    _ = @import("../api/submit.zig");
-    _ = @import("../api/tokenize.zig");
-    _ = @import("../chat/reasoning/request.zig");
-    _ = @import("../chat/stops.zig");
-    _ = @import("../chat/tools/pipeline.zig");
-    _ = @import("auth.zig");
-    _ = @import("conn.zig");
-    _ = @import("errors.zig");
-    _ = @import("listen.zig");
-    _ = @import("request.zig");
-    _ = @import("respond.zig");
-    _ = @import("router.zig");
-    _ = @import("sse.zig");
-    _ = @import("../lan/http.zig");
-    _ = @import("../launch/http.zig");
-    _ = @import("../media/decode.zig");
-    _ = @import("../media/encode.zig");
-    _ = @import("../media/placeholders.zig");
-    _ = @import("../media/prepare.zig");
-    _ = @import("../media/request_media.zig");
-    _ = @import("../media_jobs/http.zig");
-    _ = @import("../registry/memory_ceiling.zig");
-    _ = @import("../../mlx/state.zig");
-    _ = @import("../../plugins/deepseek_v4/bill.zig");
-    _ = @import("../../plugins/deepseek_v41/bill.zig");
-    _ = @import("../../plugins/lfm2/media.zig");
-    _ = @import("../../plugins/nemotron_h/media.zig");
-    _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
-    _ = @import("../../plugins/qwen4_exp/bill.zig");
-    _ = @import("../media/qwen_mrope.zig");
+    _ = @import("server_root").http_routes;
 }
 
 test "armShutdownDeadline: the first SIGTERM sets the deadline and a second never moves it" {

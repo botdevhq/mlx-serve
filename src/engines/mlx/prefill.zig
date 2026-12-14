@@ -5,6 +5,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
 const gen_mod = @import("../../host/media_jobs/gen.zig");
+const repro = @import("repro.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const restore_dump = @import("cache/restore_dump.zig");
@@ -14,7 +15,6 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const plugin_settle = @import("plugin/settle.zig");
-const mlx_stream = @import("modules/stream.zig");
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
 const Generator = generate_mod.Generator;
@@ -100,14 +100,15 @@ fn restoreModuleMatch(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mo
     return if (restored) match.n else 0;
 }
 
-const ModuleImportProbe = struct {
+pub const ModuleImportProbe = struct {
     sch: *Scheduler,
     cfg: *const model_mod.ModelConfig,
     peak: u64,
+    body_bytes: u64 = 0,
 
-    fn fits(ctx: ?*anyopaque) bool {
+    pub fn fits(ctx: ?*anyopaque) bool {
         const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        const staged = @import("cache/budget.zig").stagedHostBytes(self.sch);
+        const staged = @import("cache/budget.zig").stagedHostBytes(self.sch) -| self.body_bytes;
         return self.peak <= @import("admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, staged);
     }
 };
@@ -138,7 +139,7 @@ fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mod
 
 /// A matching inventory uses the planner's full peak; a mismatching one must be rejected
 /// before destination allocation. Bound its loader overlap, maps and header/name copies too.
-fn moduleImportPeak(planned: u64, inventory: []const kv_disk_cache.module_record.Tensor) !u64 {
+pub fn moduleImportPeak(planned: u64, inventory: []const kv_disk_cache.module_record.Tensor) !u64 {
     var loaded: u64 = 0;
     for (inventory) |tensor| loaded = try std.math.add(u64, loaded, tensor.bytes);
     const host = try std.math.add(u64, 4 * kv_disk_cache.module_record.MAX_ENVELOPE_BYTES, try std.math.mul(u64, inventory.len, 4096));
@@ -225,6 +226,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     slot.ctx.mrope_delta = slot.mrope_delta;
     slot.ctx.capture_hidden = null;
     slot.ctx.kv_attn_fused = slot.kv_attn_fused;
+    slot.ctx.kv_attn_verify_fused = slot.kv_attn_verify_fused;
     if (slot.model.transformer) |xfm| try xfm.ssmGroupRelease(&slot.ctx);
 
     // deepseek_v4: PLD/drafter/qwen-MTP verify passes through forwardWith
@@ -246,7 +248,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const owns_module_state = slot.model.transformer != null and
         slot.model.transformer.?.moduleSpecWiring();
     const has_native_draft = slot.model.transformer != null and
-        (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null or slot.model.transformer.?.mlx_stream_ext != null);
+        (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null);
     const module_spec_rollback = slot.model.transformer != null and
         slot.model.transformer.?.moduleStateSpecRollback();
     const wiring = specInitWiring(
@@ -261,8 +263,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.enable_pld,
     );
     const use_mtp = wiring.use_mtp;
+    const pr_group = @import("batched/prefill_rows.zig").forSlot(slot);
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
+    // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
+    // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
+    // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
+    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?);
+    const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and slot.dflash != null and slot.mtp != null and slot.dflash.?.lilicorr == null and slot.dflash.?.markov == null;
     const use_pld = wiring.use_pld;
     const dsv4_spec_intent = wiring.native_intent;
     log.debug("[spec-wiring] mtp={} dflash={} drafter={} pld={} (slot: drafter_flag={} dflash_handle={} drafter_handle={})\n", .{
@@ -305,7 +313,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const module_binding = prefix_cache_mod.ModuleBinding.forVariant(xfm_ptr, slot.cache_variant);
     // A cancelled prefill keeps its state for `finishSlot`, which commits what was forwarded and then releases it.
     var cancelled_prefill = false;
-    errdefer if ((module_binding != null or xfm_ptr.mlx_stream_ext != null) and !cancelled_prefill) {
+    errdefer if (module_binding != null and !cancelled_prefill) {
         @import("finish.zig").releasePluginSlot(slot);
         publishHotCacheResidency(sch);
     };
@@ -316,12 +324,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     } else {
         // DeepSeek-V4.1 keeps its own state: a prompt that extends its last one resumes there.
         const resume_at = if (slot.ctx.ablation == null) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
-        const resumed: u64 = if (resume_at) |n|
-            n
-        else if (xfm_ptr.mlx_stream_ext) |m|
-            try mlx_stream.begin(m, slot.full_prompt, slot.max_tokens, mlx_stream.contextLength(&xfm_ptr.config), &slot.ctx.plugin_slot)
-        else
-            0;
+        const resumed: u64 = resume_at orelse 0;
         if (resumed > 0) {
             hot_matched = @intCast(resumed);
             prefill_tokens = slot.full_prompt[resumed..];
@@ -455,14 +458,15 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp);
                 }
             };
+            const will_split = slot.cache.willSplitSharedPrefix(hot_matched);
             var probe = Probe{
                 .cfg = cfg,
                 .seq = slot.full_prompt.len,
                 .max_tokens = slot.max_tokens,
                 .kv_cfg = slot.cache.config,
                 .warm_matched = hot_matched,
-                .warm_capacity = slot.cache.residentCapacityTokens(),
-                .warm_will_donate = hot_checked_out,
+                .warm_capacity = if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+                .warm_will_donate = hot_checked_out or will_split,
                 .enable_mtp = slot.enable_mtp,
                 .fits = fits_fn,
             };
@@ -479,7 +483,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 fits = Probe.call(&probe);
             };
             // A shared restore is billed a whole second copy; taking the entry over moves it instead.
-            if (!fits and !hot_checked_out and hot_matched > 0) if (slot.prefix_cache) |hc| {
+            if (!fits and !hot_checked_out and !will_split and hot_matched > 0) if (slot.prefix_cache) |hc| {
                 if (hc.checkoutRestored(@intFromPtr(slot), slot.full_prompt.len)) {
                     hot_checked_out = true;
                     probe.warm_will_donate = true;
@@ -519,6 +523,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     publishHotCacheResidency(sch);
                 };
                 if (!fits) {
+                    const live_peers = scheduler_mod.liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (pr_group) |g| g.n else 0);
+                    if (live_peers > 0) {
+                        if (!slot.memory_hold_logged) {
+                            slot.memory_hold_logged = true;
+                            log.info("[admission] held: {d} tokens do not fit beside {d} live request(s); waiting for next wave\n", .{ slot.full_prompt.len, live_peers });
+                        }
+                        return error.PrefillHeldForMemory;
+                    }
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
                     if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
                         slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
@@ -536,14 +548,15 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
         const pin = cfg.pinned_prefill_chunk;
         const pick = scheduler_mod.prefill_request_chunk orelse break :blk pin;
+        const will_split = slot.cache.willSplitSharedPrefix(hot_matched);
         const reasked = pick(
             cfg,
             slot.full_prompt.len,
             slot.max_tokens,
             slot.cache.config,
             hot_matched,
-            slot.cache.residentCapacityTokens(),
-            hot_checked_out,
+            if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+            hot_checked_out or will_split,
             slot.enable_mtp,
         );
         const decision = postEvictionPrefillChunk(admitted_prefill_chunk, reasked);
@@ -560,6 +573,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
+    // What this request's numerics read, and where live memory or another request moved its width off the pin.
+    if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
+        .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
+        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .repeats = slot.sampling.repeats(),
+        .seed = slot.sampling.seed,
+        .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
+        .solo_rounds = @import("batching/verdict.zig").slotSingleFlight(sch.no_batched_decode, slot),
+    });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
         .sch = sch,
@@ -594,6 +617,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.eos_token_ids,
         .{
             .pld_enabled = use_pld,
+            .recall_loopback = slot.recall_loopback,
             .drafter_enabled = use_drafter,
             .drafter = if (use_drafter) slot.drafter else null,
             .drafter_block_size = slot.drafter_block_size,
@@ -612,7 +636,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .mtp_enabled = use_mtp or dsv4_spec_intent,
             .mtp_acceptance = slot.model.config.?.mtpAcceptance(generate_mod.mtp_acceptance_default),
             .mtp_greedy_tail = generate_mod.mtpGreedyTailFor(slot.model.config.?.mtp_greedy_tail_override),
-            .mtp = if (use_mtp) slot.mtp else null,
+            .mtp = if (use_mtp or dflash_mtp_standby) slot.mtp else null,
             // The model's head before this request's opt-out (`entry.mtp` already ANDs `--no-mtp`).
             .model_has_mtp = slot.mtp != null,
             .mtp_depth = slot.mtp_depth,
@@ -651,6 +675,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
+            .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else
