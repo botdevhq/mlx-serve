@@ -1,6 +1,9 @@
 //! Resident DeepSeek-V4.1 routed experts. Instantiate Backend from deepseek_v41.zig.
 //! No new global quantization mode, process-wide cache or inference-thread I/O.
 //! The layout and routing tests run without MLX or an Apple SDK.
+//! Attribution: the zero-LUT Q3 SWAR codebook multipliers (K0/K1) in
+//! kernels/swar_t128_mlx_serve.metal originate from Morrowmake/fitq (Apache-2.0;
+//! see NOTICE and LICENSE-APACHE-2.0).
 const std = @import("std");
 const D = 5120;
 const I = 2304;

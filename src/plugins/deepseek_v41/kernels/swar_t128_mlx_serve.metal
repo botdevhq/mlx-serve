@@ -1,3 +1,5 @@
+// Q3 SWAR codebook and split decoder adapted from Morrowmake/fitq (Copyright 2026 Morrowmake, Apache-2.0).
+// Bot.dev changed the state to seven bits, repacked the fine stream and retuned the rates. See NOTICE.
 // MLX fast.metal_kernel source bundle. The Zig and Python front ends split
 // at the section markers. MLX emits the entry points, attributes and buffers.
 // RATE = 15, 20, 25, 30 or 35. All strides are elements. K % 128 == 0.

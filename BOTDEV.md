@@ -1,4 +1,4 @@
-# botdevhq/mlx-serve (`v26.12.4-botdev.2`)
+# botdevhq/mlx-serve (`v26.12.4-botdev.3`)
 
 `botdevhq` performance fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve) based on upstream `80260274`, adding Apple Silicon Metal 4 multi-stream DeepSeek-V4.1 speedups, DSpark group scheduling fixes, and native FITQ 1.0 serving.
 
@@ -31,8 +31,13 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 - **Zero-transpose grouped MXFP8 `wo_a` NAX (`dec_wo_a_grp_nax.metal`):** Metal 4 NAX kernel reading `[L, 8, 4096]` directly across the `L=6..17` small-batch gap (`SPLIT_K=2`, 3 runtime PSOs).
 - **Hoisted Engram & fused compression:** Wires `batchedSpanIn` (`-2.17 GB/step` Engram read overhead at `c=8`), `compressFused`, batched `ropeTail`/`kvRow`/`ropeQat`, and wide-row `moe_fp4` decode fusion up to 16 rows.
 - **DSpark scheduling & batched sampling:** Smooth `c=1` verify cost model, `GroupCost` tuned to empirical M5 Ultra verify slope (`PER_ROW = 1.40`), and batched stochastic (`T > 0`) accept evaluation removing per-slot sync stalls.
-- **Native FITQ 1.0 SDK & serving:** Full FITQ 1.0 reader, parallel NVMe loader, zero-barrier `t3`/`t5` kernels, `plain8` NAX, `M>=2` NAX, zero-sort small-batch MoE, fused dense row projections, and exact `F32 -> BF16` narrowing.
-- **DeepSeek-V4.1-Flash-1214 256 GB v2 inference support:** Metal inference kernels (`swar_t128_mlx_serve.metal` + `swar_t128_dispatch.zig`) for [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2).
+- **Native FITQ 1.0 SDK & serving:** Full FITQ 1.0 reader, parallel NVMe loader, barrier-free `t3`/`t5` inner loops, `plain8` NAX, `M>=2` NAX, zero-sort small-batch MoE, fused dense row projections, and exact `F32 -> BF16` narrowing where representable.
+- **DeepSeek-V4.1-Flash-1214 256 GB v2 inference support (`v26.12.4-botdev.3`):** Metal inference kernels (`swar_t128_mlx_serve.metal` + `swar_t128_dispatch.zig`) for [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2) with zero-copy one-expert views, `SOLO` R=1 specialization, hoisted `decode_words_hot`, fused `routedWithSharedHc`, `qmm_wide_core`, and `wide_reduce` (`+19.3%` solo, `+71.6%` c=4, `+30.9%` c=8, `+31.5-32.5%` prefill on 512 GB M5 Ultra, same v2 weights vs `botdev.2`, 4/4 identical greedy texts).
+
+## Credits & Attribution
+
+- **[FITQ](https://github.com/Morrowmake/fitq) by [@Morrowmake](https://x.com/Morrowmake) (Copyright 2026 Morrowmake, Apache-2.0):** Referenced for native FITQ 1.0 format serving in `src/sdk/quant/fitq/`, and the source of the FITQ t4-family four-phase Q3 SWAR codebook multipliers (`K0`/`K1`), four-byte nibble-sum expression, and split coarse plus scaled fine correction decode design adapted in `src/plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal`. See [`NOTICE`](NOTICE) and [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0).
+- **[QTIP](https://github.com/Cornell-RelaxML/qtip) / QuIP# (Cornell RelaxML):** Published Hadamard rotation + Block-LDLQ Hessian error feedback + shift-register trellis quantization foundation.
 
 ## Build From Source (Apple Silicon)
 

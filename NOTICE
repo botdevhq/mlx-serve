@@ -134,6 +134,40 @@ that mlx-serve does not use. Those notices are omitted here as permitted by
 Apache-2.0 section 4(d).
 
 --------------------------------------------------------------------------------
+FITQ (Fewest-Instruction Trellis Quantization)
+https://github.com/Morrowmake/fitq
+Copyright 2026 Morrowmake
+Licensed under the Apache License, Version 2.0.
+
+Upstream NOTICE (retained verbatim per Apache-2.0 section 4(d)):
+
+    FITQ (Fewest-Instruction Trellis Quantization)
+    Copyright 2026 Morrowmake
+
+    This product includes or is derived from FITQ trellis codebooks,
+    quantization methods, or encoder/decoder software developed by Morrowmake
+    (https://github.com/Morrowmake/fitq).
+
+    Licensed under the Apache License, Version 2.0 (see LICENSE).
+    The FITQ binary format specification (FORMAT.md) and conformance vectors are
+    separately licensed as noted in FORMAT.md and vectors/README.md.
+
+Used in botdevhq/mlx-serve:
+
+  * Native FITQ 1.0 format tables, reader, and decoders (`src/sdk/quant/fitq/`).
+  * In `src/plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal`: the
+    FITQ t4-family four-phase Q3 SWAR codebook multipliers (`K0`/`K1`:
+    0xA4B0A0D3..0xED744423, 0xCA260199..0x6764AA37), four-byte nibble-sum
+    expression, and split coarse plus scaled fine correction decode design.
+
+Modifications by Bot.dev in SWAR-Trellis128: changed the trellis state to
+7 bits (128 states), repacked the fine stream, retuned rate scaling, and
+implemented input-only block Walsh-Hadamard Metal 4 decode/prefill kernels.
+Upstream FITQ CUDA-encoder and dataset third-party attributions are omitted
+here as permitted by Apache-2.0 section 4(d) because this runtime does not
+include them.
+
+--------------------------------------------------------------------------------
 Qwen-Image
 https://github.com/QwenLM/Qwen-Image
 Copyright Alibaba Qwen team
