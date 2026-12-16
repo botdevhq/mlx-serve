@@ -36,7 +36,7 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 
 ## Credits & Attribution
 
-- **[FITQ](https://github.com/Morrowmake/fitq) by [@Morrowmake](https://x.com/Morrowmake) (Copyright 2026 Morrowmake, Apache-2.0):** Referenced for native FITQ 1.0 format serving in `src/sdk/quant/fitq/`, and the source of the FITQ t4-family four-phase Q3 SWAR codebook multipliers (`K0`/`K1`), four-byte nibble-sum expression, and split coarse plus scaled fine correction decode design adapted in `src/plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal`. See [`NOTICE`](NOTICE) and [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0).
+- **[FITQ](https://github.com/Morrowmake/fitq) by [@Morrowmake](https://x.com/Morrowmake) (Copyright 2026 Morrowmake, Apache-2.0):** Used in two scoped places in this runtime: (1) native FITQ 1.0 format serving in `src/sdk/quant/fitq/`, and (2) the Q3 SWAR integer codebook math (`t4`-family four-phase `K0`/`K1` multipliers, four-byte nibble-sum expression, and split coarse plus scaled fine correction decode design) adapted inside our independent 7-bit (128-state) `SWAR-Trellis128` Metal kernel (`src/plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal`). Bot.dev's `SWAR-Trellis128` quantizer, calibration pipeline, and standard `safetensors` layout were built independently and do not use FITQ's encoder, calibration code, or file format. See [`NOTICE`](NOTICE) and [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0).
 - **[QTIP](https://github.com/Cornell-RelaxML/qtip) / QuIP# (Cornell RelaxML):** Published Hadamard rotation + Block-LDLQ Hessian error feedback + shift-register trellis quantization foundation.
 
 ## Build From Source (Apple Silicon)
