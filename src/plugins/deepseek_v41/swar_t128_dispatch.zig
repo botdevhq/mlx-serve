@@ -256,13 +256,14 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
         const none: A = .{ .ctx = null };
         const common = section(bundle, "common");
         const fwht = common ++ section(bundle, "fwht");
-        const Projection = struct { coarse: A, fine: A, srow: A, rate: u8 };
+        const Projection = struct { coarse: A, fine: A, srow: A, coarse_v: A = none, fine_v: A = none, srow_v: A = none, rate: u8 };
         const Schedule = union(enum) { solo: A, batch: A, mm: A };
-        const Hot = struct { gu: ds.Bank, dn: ds.Bank, ids: A, mask: A };
+        const Hot = struct { gu: ds.Bank, dn: ds.Bank, gu_v: ds.Bank = .{ .w = none }, dn_v: ds.Bank = .{ .w = none }, count: usize = 0, ids: A, mask: A };
         pub const Layer = struct {
             gu: Projection, // fused gu or just w1 when up is present
             up: ?Projection = null,
             dn: Projection,
+            n_cold: usize = 0,
             sign_gu: A,
             sign_dn: A,
             map: A,
@@ -330,6 +331,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             dec: [2]Decode = .{ .{}, .{} },
             sum: K = .{},
             sum_hc: K = .{},
+            wide_red: K = .{},
             short: K = .{},
             short_hc: K = .{},
             gu_a8: K = .{},
@@ -350,6 +352,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 self.act = try ds.buildKernel("swiglu_rht256_fused", &.{ "gu", "wts", "signs" }, &.{"y"}, comptime section(bundle, "swiglu_rht256_fused"), fwht);
                 self.group = try ds.buildKernel("swar_t128_group", &.{"ids"}, &.{"groups"}, comptime section(bundle, "swar_t128_group"), common);
                 self.batch = try ds.buildKernel("swar_t128_qmv_batch", &.{ "x", "coarse", "fine", "srow", "groups" }, &.{"y"}, comptime section(bundle, "qmv_batch") ++ section(bundle, "qmv_core"), common);
+                self.wide_red = try ds.buildKernel("swar_wide_reduce", &.{ "joined", "inv" }, &.{"y"}, comptime section(bundle, "wide_reduce"), common);
                 if (p.rates[0] == p.rates[1]) {
                     try self.dec[0].build(false);
                     if (self.profile.int8_min != 0 and self.profile.int8_min <= ds.region_rows) try self.dec[1].build(true);
@@ -369,7 +372,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                     if (self.mv[i].ctx != null) continue;
                     self.mv[i] = try ds.buildKernel(try name(false, rate), &.{ "x", "coarse", "fine", "srow", "ids" }, &.{"y"}, comptime section(bundle, "qmv") ++ section(bundle, "qmv_core"), common);
                     if (self.profile.int8_min != 0)
-                        self.mm[i] = try ds.buildKernel(try name(true, rate), &.{ "xq", "coarse", "fine", "srow", "ascale", "tiles" }, &.{"y"}, comptime section(bundle, "qmm") ++ section(bundle, "qmm_core") ++ section(bundle, "qmm_store"), common ++ comptime section(bundle, "mpp"));
+                        self.mm[i] = try ds.buildKernel(try name(true, rate), &.{ "xq", "coarse", "fine", "srow", "ascale", "tiles" }, &.{"y"}, comptime section(bundle, "qmm") ++ section(bundle, "qmm_wide_core"), common ++ comptime section(bundle, "mpp"));
                 }
                 return self;
             }
@@ -387,7 +390,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
 
             pub fn deinit(self: Kernels) void {
                 for (self.dec) |dk| dk.deinit();
-                for ([_]K{ self.rotate, self.group, self.batch, self.act, self.sum, self.sum_hc, self.short, self.short_hc, self.gu_a8, self.dn_a8 } ++ self.mv ++ self.mm) |k|
+                for ([_]K{ self.rotate, self.group, self.batch, self.act, self.sum, self.sum_hc, self.wide_red, self.short, self.short_hc, self.gu_a8, self.dn_a8 } ++ self.mv ++ self.mm) |k|
                     if (k.ctx != null) {
                         _ = mlx.mlx_fast_metal_kernel_free(k);
                     };
@@ -398,11 +401,17 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             const cs = coarseWords(k, rate);
             const fs = fineWords(k, rate);
             const scale = try sc.mul(try sc.ones(&.{ 1, ci(n) }, .float32), try sc.f(1.0 / 256.0));
+            const coarse = try sc.zeros(&.{ 1, ci(n), ci(cs) }, .uint32);
+            const fine = try sc.zeros(&.{ 1, ci(n), ci(@max(fs, 1)) }, .uint32);
+            const srow = try sc.astype(scale, .float16);
             return .{
                 .rate = rate,
-                .coarse = try sc.zeros(&.{ 1, ci(n), ci(cs) }, .uint32),
-                .fine = try sc.zeros(&.{ 1, ci(n), ci(@max(fs, 1)) }, .uint32),
-                .srow = try sc.astype(scale, .float16),
+                .coarse = coarse,
+                .fine = fine,
+                .srow = srow,
+                .coarse_v = coarse,
+                .fine_v = fine,
+                .srow_v = srow,
             };
         }
 
@@ -435,6 +444,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                     .gu = try constantProjection(&sc, rates[0], if (split) I else 2 * I, D),
                     .up = if (split) try constantProjection(&sc, rates[1], I, D) else null,
                     .dn = try constantProjection(&sc, rates[2], D, I),
+                    .n_cold = 1,
                     .sign_gu = try sc.ones(&.{D}, .float32),
                     .sign_dn = try sc.ones(&.{I}, .float32),
                     .map = try sc.ints(&identity, &.{E}),
@@ -445,7 +455,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 const g = weights[rateIndex(rates[0])] * (5 * 32);
                 const u = weights[rateIndex(rates[1])] * (5 * 32);
                 const want = TOP * (9 * 16) * weights[rateIndex(rates[2])] * g * u / (1.0 + @exp(-g));
-                for ([_]usize{ 1, 2, 3, 4, 8, 32, 65 }) |rows| {
+                for ([_]usize{ 1, 2, 3, 4, 8, 32, 33, 48, 65 }) |rows| {
                     const x = try sc.ones(&.{ ci(rows), D }, .float32);
                     const idx = try sc.zeros(&.{ ci(rows), TOP }, .uint32);
                     const wts = try sc.ones(&.{ ci(rows), TOP }, .float32);
@@ -464,13 +474,17 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             defer hs.deinit();
             var dn = try constantProjection(&hs, 25, D, I);
             dn.srow = try hs.zeros(&.{ 1, D }, .float16);
+            dn.srow_v = dn.srow;
+            const hot_gu = try constantHot(&hs, 2 * I, D);
+            const hot_dn = try constantHot(&hs, D, I);
             const layer: Layer = .{
                 .gu = try constantProjection(&hs, 25, 2 * I, D),
                 .dn = dn,
+                .n_cold = 1,
                 .sign_gu = try hs.ones(&.{D}, .float32),
                 .sign_dn = try hs.ones(&.{I}, .float32),
                 .map = try hs.ints(&.{ -1, 0 }, &.{2}),
-                .hot = .{ .gu = try constantHot(&hs, 2 * I, D), .dn = try constantHot(&hs, D, I), .ids = none, .mask = none },
+                .hot = .{ .gu = hot_gu, .dn = hot_dn, .gu_v = hot_gu, .dn_v = hot_dn, .count = 1, .ids = none, .mask = none },
             };
             for ([_]usize{ 1, 2, 3, 4, 8 }) |rows| {
                 const x = try hs.ones(&.{ ci(rows), D }, .bfloat16);
@@ -494,6 +508,8 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             const sgu_s = try hs.astype(try hs.mul(try hs.ones(&.{ ci(2 * I), ci(D / 32) }, .uint32), try hs.u(115)), .uint8);
             const sdn_w = try hs.mul(try hs.ones(&.{ ci(D), ci(I / 4) }, .uint32), try hs.u(0x38383838));
             const sdn_s = try hs.astype(try hs.mul(try hs.ones(&.{ ci(D), ci(I / 32) }, .uint32), try hs.u(115)), .uint8);
+            ds_ly.shared[0] = .{ .w = none };
+            ds_ly.shared[1] = .{ .w = none };
             ds_ly.shared_gu = .{ .w = sgu_w, .s = sgu_s, .qp = .{ .mode = .mxfp8, .bits = 8, .group_size = 32 } };
             ds_ly.shared[2] = .{ .w = sdn_w, .s = sdn_s, .qp = .{ .mode = .mxfp8, .bits = 8, .group_size = 32 } };
             for ([_]usize{ 1, 2, 3, 4, 8 }) |rows| {
@@ -528,6 +544,118 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 for (gptr[0 .. rows * 4 * D], rptr[0 .. rows * 4 * D]) |gv, rv| {
                     try std.testing.expectApproxEqAbs(rv, gv, 0.05);
                 }
+                if (rows >= 3) {
+                    const z0 = try hs.zeros(&.{ ci(rows), D }, .float32);
+                    const sdn_out = try ds.withShared(&hs, m, &ds_ly, x, z0);
+                    const rhc = (try routedWithSharedHc(&hs, m, &layer, x, idx, wts, sdn_out, x1, &sp)).?;
+                    const f32_rhc = try hs.astype(rhc, .float32);
+                    try mlx.check(mlx.mlx_array_eval(f32_rhc));
+                    const rhc_ptr = mlx.mlx_array_data_float32(f32_rhc) orelse return error.NoData;
+                    for (rhc_ptr[0 .. rows * 4 * D], rptr[0 .. rows * 4 * D]) |gv, rv| {
+                        try std.testing.expectApproxEqAbs(rv, gv, 0.05);
+                    }
+                    // Reject undersized sdn_out, post, comb, or shared MXFP8 scale shapes cleanly.
+                    const bad_sdn = try hs.zeros(&.{ ci(rows), 1 }, .bfloat16);
+                    try std.testing.expect((try routedWithSharedHc(&hs, m, &layer, x, idx, wts, bad_sdn, x1, &sp)) == null);
+                    const bad_sp_post: ds.Split = .{ .pre = none, .post = try hs.zeros(&.{ ci(rows), 1 }, .float32), .comb = sp.comb };
+                    try std.testing.expect((try routedWithSharedHc(&hs, m, &layer, x, idx, wts, sdn_out, x1, &bad_sp_post)) == null);
+                    try std.testing.expect((try ffnDecode(&hs, m, &ds_ly, &layer, x, idx, wts, x1, &bad_sp_post)) == null);
+                    const bad_sp_comb: ds.Split = .{ .pre = none, .post = sp.post, .comb = try hs.zeros(&.{ ci(rows), 4, 1 }, .float32) };
+                    try std.testing.expect((try routedWithSharedHc(&hs, m, &layer, x, idx, wts, sdn_out, x1, &bad_sp_comb)) == null);
+                    try std.testing.expect((try ffnDecode(&hs, m, &ds_ly, &layer, x, idx, wts, x1, &bad_sp_comb)) == null);
+                    var bad_ly = ds_ly;
+                    bad_ly.shared[2].s = try hs.zeros(&.{ 1, ci(I / 32) }, .uint8);
+                    try std.testing.expect((try ffnDecode(&hs, m, &bad_ly, &layer, x, idx, wts, x1, &sp)) == null);
+                }
+            }
+            // Verify distinct picks, partial second decode tile (35 hits on cold slot 0) at rows=18 and 33,
+            // forced pruned and out-of-range picks (checked analytically per row), and hot=null pruned picks at rows=1..2.
+            {
+                const p_layer: Layer = .{
+                    .gu = layer.gu,
+                    .dn = try constantProjection(&hs, 25, D, I), // nonzero cold srow so dropped cold hits fail!
+                    .n_cold = 1,
+                    .sign_gu = layer.sign_gu,
+                    .sign_dn = layer.sign_dn,
+                    .map = try hs.ints(&.{ -1, 0, PRUNED }, &.{3}),
+                    .hot = layer.hot,
+                };
+                const w25: f32 = -27.5 * 0.112 / 256.0;
+                const g25: f32 = w25 * (5 * 32);
+                const cold_one: f32 = (9 * 16) * w25 * g25 * g25 / (1.0 + @exp(-g25));
+                for ([_]usize{ 18, 33 }) |rows| {
+                    const x = try hs.ones(&.{ ci(rows), D }, .bfloat16);
+                    const wts = try hs.ones(&.{ ci(rows), TOP }, .float32);
+                    const x1 = try hs.zeros(&.{ ci(rows), 4, D }, .bfloat16);
+                    var post_b: [33 * 4]f32 = undefined;
+                    var comb_b: [33 * 16]f32 = @splat(0.0);
+                    for (0..rows) |r| {
+                        post_b[r * 4 + 0] = 1.0;
+                        post_b[r * 4 + 1] = 0.0;
+                        post_b[r * 4 + 2] = 0.0;
+                        post_b[r * 4 + 3] = 0.0;
+                    }
+                    const sp: ds.Split = .{
+                        .pre = none,
+                        .post = try hs.keep(mlx.mlx_array_new_data(&post_b, &[_]c_int{ ci(rows), 4 }, 2, .float32)),
+                        .comb = try hs.keep(mlx.mlx_array_new_data(&comb_b, &[_]c_int{ ci(rows), 4, 4 }, 3, .float32)),
+                    };
+                    var picks: [33 * TOP]u32 = @splat(0);
+                    var row_hot: [33]usize = @splat(0);
+                    var row_cold: [33]usize = @splat(0);
+                    var cold_hits: usize = 0;
+                    for (0..rows) |r| {
+                        picks[r * TOP + 0] = 0; // hot
+                        picks[r * TOP + 1] = 1; // cold
+                        cold_hits += 1;
+                        picks[r * TOP + 2] = if (cold_hits < 35) blk: {
+                            cold_hits += 1;
+                            break :blk 1;
+                        } else 0;
+                        picks[r * TOP + 3] = 0;
+                        picks[r * TOP + 4] = if (r == 0) 2 else 0; // pruned on row 0
+                        picks[r * TOP + 5] = if (r == 1) 99 else 0; // out-of-range gid on row 1
+                        var hcnt: usize = 0;
+                        var ccnt: usize = 0;
+                        for (0..TOP) |s_i| {
+                            if (picks[r * TOP + s_i] == 0) hcnt += 1 else if (picks[r * TOP + s_i] == 1) ccnt += 1;
+                        }
+                        row_hot[r] = hcnt;
+                        row_cold[r] = ccnt;
+                    }
+                    const idx = try hs.reshape(try array(&hs, picks[0 .. rows * TOP]), &.{ ci(rows), TOP });
+                    // Zero shared output isolates exact analytical routed output per row (post[0]=1, x1=0).
+                    const z_sdn = try hs.zeros(&.{ ci(rows), D }, .bfloat16);
+                    const rhc = (try routedWithSharedHc(&hs, m, &p_layer, x, idx, wts, z_sdn, x1, &sp)).?;
+                    const f32_rhc = try hs.astype(rhc, .float32);
+                    try mlx.check(mlx.mlx_array_eval(f32_rhc));
+                    const gp = mlx.mlx_array_data_float32(f32_rhc) orelse return error.NoData;
+                    for (0..rows) |r| {
+                        const want_r = @as(f32, @floatFromInt(row_hot[r])) * 0.6796875 + @as(f32, @floatFromInt(row_cold[r])) * cold_one;
+                        for (gp[(r * 4) * D .. (r * 4 + 1) * D]) |gv| try std.testing.expectApproxEqAbs(want_r, gv, 0.05);
+                    }
+                }
+                // Verify pruned and OOB picks at rows=1..2 with hot=null produce exact zero without OOB writes.
+                const nohot_layer: Layer = .{
+                    .gu = layer.gu,
+                    .dn = layer.dn,
+                    .n_cold = 1,
+                    .sign_gu = layer.sign_gu,
+                    .sign_dn = layer.sign_dn,
+                    .map = try hs.ints(&.{ 0, PRUNED }, &.{2}),
+                    .hot = null,
+                };
+                for ([_]usize{ 1, 2 }) |rows| {
+                    const x = try hs.ones(&.{ ci(rows), D }, .bfloat16);
+                    const wts = try hs.ones(&.{ ci(rows), TOP }, .float32);
+                    var picks: [2 * TOP]u32 = @splat(1); // pruned
+                    picks[0] = 99; // OOB gid
+                    const idx = try hs.reshape(try array(&hs, picks[0 .. rows * TOP]), &.{ ci(rows), TOP });
+                    const y = try routed(&hs, m, &nohot_layer, x, idx, wts);
+                    try mlx.check(mlx.mlx_array_eval(y));
+                    const yp = mlx.mlx_array_data_float32(y) orelse return error.NoData;
+                    for (yp[0 .. rows * D]) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+                }
             }
         }
 
@@ -539,17 +667,41 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             return a;
         }
 
-        fn projection(w: anytype, li: usize, comptime proj: []const u8, n_cold: usize, rate: u8, n: usize, k: usize) !Projection {
+        fn oneExpertSlice(m: *Model, a: A) !A {
+            const s = mlx.getShape(a);
+            var v = mlx.mlx_array_new();
+            if (s.len == 3) {
+                try mlx.check(mlx.mlx_slice(&v, a, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, s[1], s[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+            } else {
+                try mlx.check(mlx.mlx_slice(&v, a, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, s[1] }, 2, &[_]c_int{ 1, 1 }, 2, m.s));
+            }
+            return m.own(v);
+        }
+
+        fn oneExpertBank(m: *Model, b: ds.Bank) !ds.Bank {
+            var out = b;
+            out.w = try oneExpertSlice(m, b.w);
+            out.s = try oneExpertSlice(m, b.s);
+            return out;
+        }
+
+        fn projection(m: *Model, w: anytype, li: usize, comptime proj: []const u8, n_cold: usize, rate: u8, n: usize, k: usize) !Projection {
             const count = ci(n_cold);
             const cs = coarseWords(k, rate);
             const fs = fineWords(k, rate);
             const coarse = try get(w, li, "cold." ++ proj ++ ".swar_coarse", .uint32, &.{ count, ci(n), ci(cs) });
+            const fine = if (fs == 0) coarse else try get(w, li, "cold." ++ proj ++ ".swar_fine", .uint32, &.{ count, ci(n), ci(fs) });
+            const srow = try get(w, li, "cold." ++ proj ++ ".swar_srow", .float16, &.{ count, ci(n) });
+            const coarse_v = try oneExpertSlice(m, coarse);
             return .{
                 .rate = rate,
                 .coarse = coarse,
                 // Preserve the MLX kernel ABI without allocating a dummy stream.
-                .fine = if (fs == 0) coarse else try get(w, li, "cold." ++ proj ++ ".swar_fine", .uint32, &.{ count, ci(n), ci(fs) }),
-                .srow = try get(w, li, "cold." ++ proj ++ ".swar_srow", .float16, &.{ count, ci(n) }),
+                .fine = fine,
+                .srow = srow,
+                .coarse_v = coarse_v,
+                .fine_v = if (fs == 0) coarse_v else try oneExpertSlice(m, fine),
+                .srow_v = try oneExpertSlice(m, srow),
             };
         }
 
@@ -620,18 +772,24 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                     ids[e] = if (v != PRUNED and v < 0) @intCast(-1 - v) else 0;
                     mask[e] = if (v != PRUNED and v < 0) 1 else 0;
                 }
+                const hgu = try fp4(w, li, "gu", actual_hot, 2 * I, D);
+                const hdn = try fp4(w, li, "dn", actual_hot, D, I);
                 hot = .{
-                    .gu = try fp4(w, li, "gu", actual_hot, 2 * I, D),
-                    .dn = try fp4(w, li, "dn", actual_hot, D, I),
+                    .gu = hgu,
+                    .dn = hdn,
+                    .gu_v = try oneExpertBank(m, hgu),
+                    .dn_v = try oneExpertBank(m, hdn),
+                    .count = actual_hot,
                     .ids = try m.own(mlx.mlx_array_new_data(&ids, &[_]c_int{E}, 1, .uint32)),
                     .mask = try m.own(mlx.mlx_array_new_data(&mask, &[_]c_int{E}, 1, .float32)),
                 };
             }
             const split = p.rates[0] != p.rates[1];
             return .{
-                .gu = if (split) try projection(w, li, "w1", n_cold, p.rates[0], I, D) else try projection(w, li, "gu", n_cold, p.rates[0], 2 * I, D),
-                .up = if (split) try projection(w, li, "w3", n_cold, p.rates[1], I, D) else null,
-                .dn = try projection(w, li, "dn", n_cold, p.rates[2], D, I),
+                .gu = if (split) try projection(m, w, li, "w1", n_cold, p.rates[0], I, D) else try projection(m, w, li, "gu", n_cold, p.rates[0], 2 * I, D),
+                .up = if (split) try projection(m, w, li, "w3", n_cold, p.rates[1], I, D) else null,
+                .dn = try projection(m, w, li, "dn", n_cold, p.rates[2], D, I),
+                .n_cold = n_cold,
                 .sign_gu = try signs(w, li, "sign_gu", D),
                 .sign_dn = try signs(w, li, "sign_dn", I),
                 .map = map,
@@ -695,6 +853,8 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             pairs: usize,
             bm: usize,
             cut: usize,
+            n_cold: usize,
+            n_hot: usize,
             groups: A,
             wts: A,
             dt: mlx.mlx_dtype,
@@ -712,10 +872,13 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 try arg(cfg, "FAN", if (gu) TOP else 1);
                 try arg(cfg, "GU", @intFromBool(gu));
                 try arg(cfg, "HOT", @intFromBool(hot != null));
+                try arg(cfg, "NCOLD", p.n_cold);
+                try arg(cfg, "NHOT", p.n_hot);
+                try arg(cfg, "SOLO", @intFromBool(p.pairs == TOP));
                 try arg(cfg, "POFF", 0);
                 // Only MPP can need the second plane. QMV stores activated FP32.
                 try output(cfg, if (gu and q != null) p.pairs * 2 else p.pairs, n, if (gu) .float32 else p.dt);
-                const inputs = [_]A{ x, w.coarse, w.fine, w.srow, p.groups, p.wts, src, if (hot) |h| h.w else p.groups, if (hot) |h| h.s else p.groups };
+                const inputs = [_]A{ x, w.coarse_v, w.fine_v, w.srow_v, p.groups, p.wts, src, if (hot) |h| h.w else p.groups, if (hot) |h| h.s else p.groups };
                 const args = inputs ++ (q orelse [2]A{ none, none });
                 return (try launch(sc, p.kernels.proj, args[0..if (q != null) args.len else inputs.len], cfg, 1))[0];
             }
@@ -734,10 +897,13 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 try arg(cfg, "FAN", if (gu) TOP else 1);
                 try arg(cfg, "GU", @intFromBool(gu));
                 try arg(cfg, "HOT", @intFromBool(hot != null));
+                try arg(cfg, "NCOLD", p.n_cold);
+                try arg(cfg, "NHOT", p.n_hot);
+                try arg(cfg, "SOLO", @intFromBool(rows == 1));
                 try arg(cfg, "POFF", s_slices);
                 try output(cfg, if (gu and q != null) p.pairs * 2 else p.pairs, n, if (gu) .float32 else p.dt);
                 try output(cfg, rows, n, p.dt);
-                const inputs = [_]A{ x, w.coarse, w.fine, w.srow, p.groups, p.wts, src, if (hot) |h| h.w else p.groups, if (hot) |h| h.s else p.groups, sbank.w, sbank.s, s_in };
+                const inputs = [_]A{ x, w.coarse_v, w.fine_v, w.srow_v, p.groups, p.wts, src, if (hot) |h| h.w else p.groups, if (hot) |h| h.s else p.groups, sbank.w, sbank.s, s_in };
                 const args = inputs ++ (q orelse [2]A{ none, none });
                 return launch(sc, p.kernels.ffn_proj, args[0..if (q != null) args.len else inputs.len], cfg, 2);
             }
@@ -758,8 +924,8 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             try output(cfg, rows, D, dt);
             if (a8) try quantOutputs(cfg, pairs, D);
             const prep = try launch(sc, dk.prep, &.{ x, b.sign_gu, b.map, flat }, cfg, if (a8) 4 else 2);
-            const p: DecodePlan = .{ .kernels = dk, .pairs = pairs, .bm = bm, .cut = cut, .groups = prep[0], .wts = wts, .dt = dt };
-            const gu_res = try p.runShared(sc, b.gu, if (b.hot) |h| h.gu else null, x, prep[1], sgu, x, rows, if (a8) .{ prep[2], prep[3] } else null, true);
+            const p: DecodePlan = .{ .kernels = dk, .pairs = pairs, .bm = bm, .cut = cut, .n_cold = b.n_cold, .n_hot = if (b.hot) |h| h.count else 0, .groups = prep[0], .wts = wts, .dt = dt };
+            const gu_res = try p.runShared(sc, b.gu, if (b.hot) |h| h.gu_v else null, x, prep[1], sgu, x, rows, if (a8) .{ prep[2], prep[3] } else null, true);
             const gu = gu_res[0];
             const sact = gu_res[1];
             const ac = try configure(dt, I / 256 * 32, if (a8) pairs + 31 else pairs, 32);
@@ -780,12 +946,13 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 try arg(dc, "FAN", 1);
                 try arg(dc, "WIDTH", 1);
                 try arg(dc, "HOT", @intFromBool(b.hot != null));
+                try arg(dc, "NHOT", p.n_hot);
                 try arg(dc, "HC", hc);
                 try output3(dc, rows, hc, D, dt);
                 const w = b.dn;
-                return (try launch(sc, kernels.short_hc, &.{ act[0], w.coarse, w.fine, w.srow, prep[0], if (b.hot) |h| h.dn.w else prep[0], if (b.hot) |h| h.dn.s else prep[0], sact, sdn.w, sdn.s, x1, sp.post, sp.comb }, dc, 1))[0];
+                return (try launch(sc, kernels.short_hc, &.{ act[0], w.coarse_v, w.fine_v, w.srow_v, prep[0], if (b.hot) |h| h.dn_v.w else prep[0], if (b.hot) |h| h.dn_v.s else prep[0], sact, sdn.w, sdn.s, x1, sp.post, sp.comb }, dc, 1))[0];
             }
-            const dn_res = try p.runShared(sc, b.dn, if (b.hot) |h| h.dn else null, act[0], act[0], sdn, sact, rows, if (a8) .{ act[1], act[2] } else null, false);
+            const dn_res = try p.runShared(sc, b.dn, if (b.hot) |h| h.dn_v else null, act[0], act[0], sdn, sact, rows, if (a8) .{ act[1], act[2] } else null, false);
             const rc = try configure(dt, D, rows, 128);
             defer _ = mlx.mlx_fast_metal_kernel_config_free(rc);
             try arg(rc, "HC", hc);
@@ -804,6 +971,10 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             if (sdn.qp.mode != .mxfp8 or sdn.qp.bits != 8 or sdn.qp.group_size != 32 or sdn.s.ctx == null) return null;
             if (mlx.mlx_array_dtype(sgu.w) != .uint32 or mlx.mlx_array_dtype(sgu.s) != .uint8) return null;
             if (mlx.mlx_array_dtype(sdn.w) != .uint32 or mlx.mlx_array_dtype(sdn.s) != .uint8) return null;
+            if (!std.mem.eql(c_int, mlx.getShape(sgu.w), &.{ 2 * I, D / 4 }) or
+                !std.mem.eql(c_int, mlx.getShape(sgu.s), &.{ 2 * I, D / 32 }) or
+                !std.mem.eql(c_int, mlx.getShape(sdn.w), &.{ D, I / 4 }) or
+                !std.mem.eql(c_int, mlx.getShape(sdn.s), &.{ D, I / 32 })) return null;
             const xs = mlx.getShape(x);
             if (xs.len != 2 or xs[1] != D) return null;
             const rows: usize = @intCast(xs[0]);
@@ -813,6 +984,8 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             const hc: usize = @intCast(x1s[1]);
             if (hc == 0 or hc > 32) return null;
             if (mlx.mlx_array_dtype(sp.post) != .float32 or mlx.mlx_array_dtype(sp.comb) != .float32) return null;
+            if (!std.mem.eql(c_int, mlx.getShape(sp.post), &.{ ci(rows), ci(hc) }) or
+                !std.mem.eql(c_int, mlx.getShape(sp.comb), &.{ ci(rows), ci(hc), ci(hc) })) return null;
             const pairs = rows * TOP;
             if (!std.mem.eql(c_int, mlx.getShape(idx), &.{ ci(rows), TOP }) or mlx.mlx_array_size(weights) != pairs) return null;
             const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(pairs)});
@@ -820,6 +993,64 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             if (kernels.profile.int8_min != 0 and rows >= kernels.profile.int8_min)
                 return try decodeFfn(sc, kernels, b, sgu, sdn, x, flat, wts, x1, sp, rows, hc, true);
             return try decodeFfn(sc, kernels, b, sgu, sdn, x, flat, wts, x1, sp, rows, hc, false);
+        }
+
+        fn routedWithSharedHcImpl(sc: *Scope, kernels: Kernels, b: *const Layer, x: A, flat: A, wts: A, sdn_out: A, x1: A, sp: *const ds.Split, rows: usize, hc: usize, comptime a8: bool) !A {
+            const dt = mlx.mlx_array_dtype(x);
+            const pairs = rows * TOP;
+            const cut = if (a8) kernels.profile.int8_min else 0;
+            const dk = kernels.dec[@intFromBool(a8)];
+            const bm = if (a8) batchWidth(rows) else @min(8, batchWidth(rows));
+            const padded = if (a8) rows + 31 else rows;
+            const cfg = try configure(dt, (1 + D / 1024) * 128, padded, 128);
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            try arg(cfg, "BM", bm);
+            try arg(cfg, "CUT", cut);
+            try output(cfg, pairs, bm + 4, .uint32);
+            try output(cfg, rows, D, dt);
+            if (a8) try quantOutputs(cfg, pairs, D);
+            const prep = try launch(sc, dk.prep, &.{ x, b.sign_gu, b.map, flat }, cfg, if (a8) 4 else 2);
+            const p: DecodePlan = .{ .kernels = dk, .pairs = pairs, .bm = bm, .cut = cut, .n_cold = b.n_cold, .n_hot = if (b.hot) |h| h.count else 0, .groups = prep[0], .wts = wts, .dt = dt };
+            const gu = try p.run(sc, b.gu, if (b.hot) |h| h.gu_v else null, x, prep[1], if (a8) .{ prep[2], prep[3] } else null, true);
+            const ac = try configure(dt, I / 256 * 32, if (a8) pairs + 31 else pairs, 32);
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(ac);
+            try arg(ac, "BM", bm);
+            try arg(ac, "CUT", cut);
+            try output(ac, pairs, I, dt);
+            if (a8) try quantOutputs(ac, pairs, I);
+            const act = try launch(sc, dk.act, &.{ gu, wts, b.sign_dn, prep[0] }, ac, if (a8) 3 else 1);
+            const dn = try p.run(sc, b.dn, if (b.hot) |h| h.dn_v else null, act[0], act[0], if (a8) .{ act[1], act[2] } else null, false);
+            const rc = try configure(dt, D, rows, 128);
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(rc);
+            try arg(rc, "HC", hc);
+            try output3(rc, rows, hc, D, dt);
+            return (try launch(sc, kernels.sum_hc, &.{ dn, sdn_out, x1, sp.post, sp.comb }, rc, 1))[0];
+        }
+
+        /// Fused routed decode + precomputed shared output + hcExpand for medium
+        /// batches (rows 18..region_rows), eliminating decode_sum + addShared + hcExpand.
+        pub fn routedWithSharedHc(sc: *Scope, m: *const Model, b: *const Layer, x: A, idx: A, weights: A, sdn_out: A, x1: A, sp: *const ds.Split) !?A {
+            const kernels = m.swar orelse return null;
+            if (b.up != null or m.act != .bfloat16 or mlx.mlx_array_dtype(x) != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
+            const xs = mlx.getShape(x);
+            if (xs.len != 2 or xs[1] != D) return null;
+            const rows: usize = @intCast(xs[0]);
+            if (rows < 3 or rows > ds.region_rows) return null;
+            const x1s = mlx.getShape(x1);
+            if (x1s.len != 3 or x1s[0] != ci(rows) or x1s[2] != D or mlx.mlx_array_dtype(x1) != .bfloat16) return null;
+            if (mlx.mlx_array_dtype(sdn_out) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(sdn_out), &.{ ci(rows), D })) return null;
+            const hc: usize = @intCast(x1s[1]);
+            if (hc == 0 or hc > 32) return null;
+            if (mlx.mlx_array_dtype(sp.post) != .float32 or mlx.mlx_array_dtype(sp.comb) != .float32) return null;
+            if (!std.mem.eql(c_int, mlx.getShape(sp.post), &.{ ci(rows), ci(hc) }) or
+                !std.mem.eql(c_int, mlx.getShape(sp.comb), &.{ ci(rows), ci(hc), ci(hc) })) return null;
+            const pairs = rows * TOP;
+            if (!std.mem.eql(c_int, mlx.getShape(idx), &.{ ci(rows), TOP }) or mlx.mlx_array_size(weights) != pairs) return null;
+            const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(pairs)});
+            const wts = try sc.reshape(try sc.astype(weights, .float32), &.{ci(pairs)});
+            if (kernels.profile.int8_min != 0 and rows >= kernels.profile.int8_min)
+                return try routedWithSharedHcImpl(sc, kernels, b, x, flat, wts, sdn_out, x1, sp, rows, hc, true);
+            return try routedWithSharedHcImpl(sc, kernels, b, x, flat, wts, sdn_out, x1, sp, rows, hc, false);
         }
 
         fn decode(sc: *Scope, kernels: Kernels, b: *const Layer, x: A, flat: A, wts: A, rows: usize, comptime a8: bool) !A {
@@ -837,8 +1068,8 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             try output(cfg, rows, D, dt);
             if (a8) try quantOutputs(cfg, pairs, D);
             const prep = try launch(sc, dk.prep, &.{ x, b.sign_gu, b.map, flat }, cfg, if (a8) 4 else 2);
-            const p: DecodePlan = .{ .kernels = dk, .pairs = pairs, .bm = bm, .cut = cut, .groups = prep[0], .wts = wts, .dt = dt };
-            const gu = try p.run(sc, b.gu, if (b.hot) |h| h.gu else null, x, prep[1], if (a8) .{ prep[2], prep[3] } else null, true);
+            const p: DecodePlan = .{ .kernels = dk, .pairs = pairs, .bm = bm, .cut = cut, .n_cold = b.n_cold, .n_hot = if (b.hot) |h| h.count else 0, .groups = prep[0], .wts = wts, .dt = dt };
+            const gu = try p.run(sc, b.gu, if (b.hot) |h| h.gu_v else null, x, prep[1], if (a8) .{ prep[2], prep[3] } else null, true);
             const ac = try configure(dt, I / 256 * 32, if (a8) pairs + 31 else pairs, 32);
             defer _ = mlx.mlx_fast_metal_kernel_config_free(ac);
             try arg(ac, "BM", bm);
@@ -857,11 +1088,12 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 try arg(dc, "FAN", 1);
                 try arg(dc, "WIDTH", 1);
                 try arg(dc, "HOT", @intFromBool(b.hot != null));
+                try arg(dc, "NHOT", p.n_hot);
                 try output(dc, rows, D, .float32);
                 const w = b.dn;
-                return (try launch(sc, kernels.short, &.{ act[0], w.coarse, w.fine, w.srow, prep[0], if (b.hot) |h| h.dn.w else prep[0], if (b.hot) |h| h.dn.s else prep[0] }, dc, 1))[0];
+                return (try launch(sc, kernels.short, &.{ act[0], w.coarse_v, w.fine_v, w.srow_v, prep[0], if (b.hot) |h| h.dn_v.w else prep[0], if (b.hot) |h| h.dn_v.s else prep[0] }, dc, 1))[0];
             }
-            const dn = try p.run(sc, b.dn, if (b.hot) |h| h.dn else null, act[0], act[0], if (a8) .{ act[1], act[2] } else null, false);
+            const dn = try p.run(sc, b.dn, if (b.hot) |h| h.dn_v else null, act[0], act[0], if (a8) .{ act[1], act[2] } else null, false);
             const rc = try configure(dt, D, rows, 128);
             defer _ = mlx.mlx_fast_metal_kernel_config_free(rc);
             try output(rc, rows, D, .float32);
@@ -887,7 +1119,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             return .{ .batch = (try launch(sc, kernels.group, &.{ids}, cfg, 1))[0] };
         }
 
-        fn project(sc: *Scope, kernels: Kernels, w: Projection, x: A, schedule: Schedule, rows: usize, fan: usize, n: usize, k: usize, a8: ?[2]A) !A {
+        fn project(sc: *Scope, kernels: Kernels, w: Projection, n_cold: usize, x: A, schedule: Schedule, rows: usize, fan: usize, n: usize, k: usize, a8: ?[2]A) !A {
             const dt = mlx.mlx_array_dtype(x);
             const gx = if (schedule == .mm) (n + 127) / 128 * 128 else (n + 3) / 4 * 128;
             const gy: usize = switch (schedule) {
@@ -900,38 +1132,39 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RATE", w.rate));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(k)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(n)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NCOLD", ci(n_cold)));
             const index = rateIndex(w.rate);
             if (schedule == .mm) {
                 const q = a8 orelse return error.SwarMissingQuantization;
-                return (try launch(sc, kernels.mm[index], &.{ q[0], w.coarse, w.fine, w.srow, q[1], schedule.mm }, cfg, 1))[0];
+                return (try launch(sc, kernels.mm[index], &.{ q[0], w.coarse_v, w.fine_v, w.srow_v, q[1], schedule.mm }, cfg, 1))[0];
             }
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "FAN", ci(fan)));
             if (schedule == .batch) {
                 const groups = schedule.batch;
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", mlx.getShape(groups)[1] - 2));
-                return (try launch(sc, kernels.batch, &.{ x, w.coarse, w.fine, w.srow, groups }, cfg, 1))[0];
+                return (try launch(sc, kernels.batch, &.{ x, w.coarse_v, w.fine_v, w.srow_v, groups }, cfg, 1))[0];
             }
-            return (try launch(sc, kernels.mv[index], &.{ x, w.coarse, w.fine, w.srow, schedule.solo }, cfg, 1))[0];
+            return (try launch(sc, kernels.mv[index], &.{ x, w.coarse_v, w.fine_v, w.srow_v, schedule.solo }, cfg, 1))[0];
         }
 
         fn cold(sc: *Scope, kernels: Kernels, b: *const Layer, xr: A, schedule: Schedule, wts: A, fan: usize, row_map: ?A) !A {
             const pairs = mlx.mlx_array_size(wts);
             const q = if (row_map) |r| try wideQuant(sc, kernels.gu_a8, xr, r, b.sign_gu, pairs, true) else null;
             const gu = if (b.up) |up| blk: {
-                const gate = try project(sc, kernels, b.gu, xr, schedule, pairs, fan, I, D, q);
-                const u = try project(sc, kernels, up, xr, schedule, pairs, fan, I, D, q);
+                const gate = try project(sc, kernels, b.gu, b.n_cold, xr, schedule, pairs, fan, I, D, q);
+                const u = try project(sc, kernels, up, b.n_cold, xr, schedule, pairs, fan, I, D, q);
                 break :blk try sc.concat(&.{ gate, u }, 1);
-            } else try project(sc, kernels, b.gu, xr, schedule, pairs, fan, 2 * I, D, q);
+            } else try project(sc, kernels, b.gu, b.n_cold, xr, schedule, pairs, fan, 2 * I, D, q);
             if (schedule == .mm) {
                 const aq = try wideQuant(sc, kernels.dn_a8, gu, wts, b.sign_dn, pairs, false);
-                return project(sc, kernels, b.dn, gu, schedule, pairs, 1, D, I, aq);
+                return project(sc, kernels, b.dn, b.n_cold, gu, schedule, pairs, 1, D, I, aq);
             }
             const dt = mlx.mlx_array_dtype(xr);
             const cfg = try configure(dt, I / 256 * 32, pairs, 32);
             defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
             try output(cfg, pairs, I, dt);
             const act = (try launch(sc, kernels.act, &.{ gu, wts, b.sign_dn }, cfg, 1))[0];
-            return project(sc, kernels, b.dn, act, schedule, pairs, 1, D, I, null);
+            return project(sc, kernels, b.dn, b.n_cold, act, schedule, pairs, 1, D, I, null);
         }
 
         /// Pass a row map to the native sorted NAX path. Only expand inputs
@@ -1011,9 +1244,24 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                     const slot = try array(sc, p.slots[lo..hi]);
                     parts[np] = try nativePairs(sc, m, b.hot orelse return error.SwarBadMap, x, slot, sw, row_map);
                 } else {
-                    const schedule: Schedule = if (part == 2)
-                        .{ .mm = try sc.keep(mlx.mlx_array_new_data(p.tiles.ptr, &[_]c_int{ ci(p.tiles.len), 3 }, 2, .uint32)) }
-                    else blk: {
+                    const schedule: Schedule = if (part == 2) blk: {
+                        // Pair consecutive same-expert 32-row tiles (live up to 64) for 2x decoded weight reuse.
+                        const paired = try arena.allocator().alloc(Tile, p.tiles.len);
+                        var np_tiles: usize = 0;
+                        var ti: usize = 0;
+                        while (ti < p.tiles.len) {
+                            const t0 = p.tiles[ti];
+                            if (ti + 1 < p.tiles.len and p.tiles[ti + 1].expert == t0.expert and t0.live == 32 and p.tiles[ti + 1].first == t0.first + 32) {
+                                paired[np_tiles] = .{ .expert = t0.expert, .first = t0.first, .live = 32 + p.tiles[ti + 1].live };
+                                ti += 2;
+                            } else {
+                                paired[np_tiles] = t0;
+                                ti += 1;
+                            }
+                            np_tiles += 1;
+                        }
+                        break :blk .{ .mm = try sc.keep(mlx.mlx_array_new_data(paired.ptr, &[_]c_int{ ci(np_tiles), 3 }, 2, .uint32)) };
+                    } else blk: {
                         const groups = try Groups.sorted(arena.allocator(), p.slots[lo..hi]);
                         const cols = groups.width + 2;
                         break :blk .{ .batch = try sc.keep(mlx.mlx_array_new_data(groups.data.ptr, &[_]c_int{ ci(groups.data.len / cols), ci(cols) }, 2, .uint32)) };
@@ -1025,7 +1273,11 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 lo = hi;
             }
             const joined = if (np == 1) parts[0] else try sc.concat(parts[0..np], 0);
-            return reduce(sc, try sc.take(joined, try array(sc, p.inverse), 0), rows);
+            const inv = try array(sc, p.inverse);
+            const rcfg = try configure(mlx.mlx_array_dtype(joined), D, rows, 128);
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(rcfg);
+            try output(rcfg, rows, D, .float32);
+            return (try launch(sc, kernels.wide_red, &.{ joined, inv }, rcfg, 1))[0];
         }
     };
 }

@@ -57,6 +57,35 @@ template <int Rate> inline uint decode_words(uint word, uint before, uint shift,
     return c + DELTA * f;
 }
 
+template <int Rate> inline uint decode_words_hot(uint word, uint before, uint shift, uint rshift,
+                                                 bool need_before, uint fine_bits, uint k0, uint k1) {
+    constexpr uint KSC = ksc<Rate>();
+    constexpr uint FBITS = fbits<Rate>();
+    constexpr uint DELTA = Rate == 35 ? 5u : (Rate == 30 ? 6u : (Rate == 25 ? 10u : 12u));
+    constexpr uint MASK = (1u << KSC) - 1u;
+    uint window = word << shift;
+    if (need_before) window |= before >> rshift;
+    const uint u0 = window >> (32u - KSC);
+    const uint u1 = (window >> (32u - 2u * KSC)) & MASK;
+    constexpr uint OLDER_MASK = (127u >> KSC) << (2u*KSC);
+    const uint older = (window >> (32u - 5u*KSC)) & OLDER_MASK;
+    const uint x = older | (u1 << KSC) | u0;
+    const uint a = x * k0;
+    const uint b = x * k1;
+    constexpr uint mask = 0x0F0F0F0Fu;
+    const uint c = (a & mask) + ((a >> 4u) & mask) + (b & mask);
+    if constexpr (FBITS == 0u) return c;
+    uint f = fine_bits;
+    if constexpr (FBITS == 1u) {
+        f = ((f & 15u) * 0x00204081u) & 0x01010101u;
+    } else {
+        f &= 255u;
+        f = (f | (f << 12u)) & 0x000F000Fu;
+        f = (f | (f << 6u)) & 0x03030303u;
+    }
+    return c + DELTA * f;
+}
+
 template <int Rate> inline uint decode(const device uint* coarse,
                                       const device uint* fine, uint t) {
     constexpr uint KSC = ksc<Rate>();
@@ -168,7 +197,7 @@ const auto pair = group + 2;
 const uint lane = thread_index_in_simdgroup;
 const uint n = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
 if (n >= N) return;
-if (expert >= uint(coarse_shape[0])) {
+if (expert >= uint(NCOLD)) {
     if (lane == 0)
         for (uint j = 0; j < live; ++j) y[size_t(pair[j])*N+n] = T(0);
     return;
@@ -325,16 +354,20 @@ swar128::quant8(v,xq+off,ascale+off/128,lane);
 namespace swar128 {
 // A leader lists up to BM consumers, followers still need their own rank
 // for the transform. Negative slots always use the native dot directly.
+template<typename MapPtr>
+inline int map_slot(MapPtr map, uint map_len, uint gid) {
+    return (gid < map_len) ? map[gid] : (-2147483647 - 1);
+}
 template<int BM, typename MapPtr, typename IdxPtr>
-inline void route(MapPtr map, IdxPtr idx, uint count,
+inline void route(MapPtr map, uint map_len, IdxPtr idx, uint count,
                   uint p, device uint* g) {
-    const int e=map[idx[p]];
+    const int e=map_slot(map, map_len, idx[p]);
     g[0]=uint(e);
     uint first=0, rank=0, hits=0;
     const bool valid = (e != (-2147483647 - 1));
     if (valid) {
         for (uint i=0; i<count; ++i) {
-            const int other=map[idx[i]];
+            const int other=map_slot(map, map_len, idx[i]);
             if (e>=0) first+=uint(other<e);
             if (other==e) {
                 rank+=uint(i<p);
@@ -346,10 +379,12 @@ inline void route(MapPtr map, IdxPtr idx, uint count,
     g[1]=valid ? min(uint(BM),hits-begin) : 1u;
     g[2]=first+rank;
     g[3]=valid ? (rank%BM) : 0u;
-    if (valid && g[3]==0) {
+    if (!valid) {
+        g[4]=p;
+    } else if (g[3]==0) {
         uint live=0;
         for (uint i=p; i<count && live<g[1]; ++i)
-            if (map[idx[i]]==e) g[4+live++]=i;
+            if (map_slot(map, map_len, idx[i])==e) g[4+live++]=i;
     }
 }
 } // namespace swar128
@@ -360,10 +395,11 @@ const uint p=threadgroup_position_in_grid.y;
 const uint block=threadgroup_position_in_grid.x;
 const uint tid=thread_position_in_threadgroup.x;
 const uint count=uint(idx_shape[0]);
+const uint map_len=uint(bank_shape[0]);
 if (block==0) {
     const uint pick=p*6+tid;
     if (tid<6 && pick<count)
-        swar128::route<BM>(bank,idx,count,pick,groups+pick*(BM+4));
+        swar128::route<BM>(bank,map_len,idx,count,pick,groups+pick*(BM+4));
     return;
 }
 const uint col=(block-1)*1024;
@@ -373,7 +409,7 @@ float v[8]={};
 // @section decode_pad
 if (p>=count/6) {
     bool cold=false;
-    for (uint i=tid&31u; i<count; i+=32) cold |= bank[idx[i]]>=0;
+    for (uint i=tid&31u; i<count; i+=32) cold |= swar128::map_slot(bank, map_len, idx[i])>=0;
     if (!simd_any(cold)) return;
     const size_t dst=size_t(count+p-count/6)*K+col;
     swar128::quant8(v,xq+dst,ascale+dst/128,tid);
@@ -382,21 +418,24 @@ if (p>=count/6) {
 // @section decode_rotate
 bool cold=false;
 #pragma unroll
-for (uint i=0; i<6; ++i) cold |= bank[idx[p*6+i]]>=0;
+for (uint i=0; i<6; ++i) cold |= swar128::map_slot(bank, map_len, idx[p*6+i])>=0;
 if (!cold) return;
 const size_t off=size_t(p)*K+col;
 swar128::h1024<T>(x+off,signs+col,tid,tmp,v);
 // @section decode_rotate_a8
-// One butterfly per token. Find sorted A8 destinations cooperatively,
-// retaining original pair addresses for all projection results.
+// One butterfly per token. Quantize once per token, then store to sorted A8
+// destinations while retaining original pair addresses for all projections.
 bool need_mv=false;
+bool q_ready=false;
+uint2 q_packed=uint2(0);
+float q_scale=0.0f;
 for (uint j=0; j<6; ++j) {
     const uint pick=p*6+j;
-    const int e=bank[idx[pick]];
+    const int e=swar128::map_slot(bank, map_len, idx[pick]);
     if (e<0) continue;
     uint before=0,hits=0,rank=0;
     for (uint i=tid&31u; i<count; i+=32) {
-        const int other=bank[idx[i]];
+        const int other=swar128::map_slot(bank, map_len, idx[i]);
         before+=uint(other<e || (other==e && i<pick));
         hits+=uint(other==e);
         rank+=uint(other==e && i<pick);
@@ -407,7 +446,28 @@ for (uint j=0; j<6; ++j) {
     const uint live=min(uint(BM),simd_sum(hits)-(prior-prior%BM));
     const size_t dst=size_t(pos)*K+col;
     if (live>=CUT) {
-        swar128::quant8(v,xq+dst,ascale+dst/128,tid);
+        if (!q_ready) {
+            float peak=0.0f;
+            #pragma unroll
+            for (uint qi=0; qi<8; ++qi) peak=max(peak,abs(v[qi]));
+            #pragma unroll
+            for (uint d=1; d<16; d*=2) peak=max(peak,simd_shuffle_xor(peak,d));
+            q_scale=max(peak/127.0f,1.e-20f);
+            char4 qlo=char4(
+                int8_t(clamp(rint(v[0]/q_scale),-127.0f,127.0f)),
+                int8_t(clamp(rint(v[1]/q_scale),-127.0f,127.0f)),
+                int8_t(clamp(rint(v[2]/q_scale),-127.0f,127.0f)),
+                int8_t(clamp(rint(v[3]/q_scale),-127.0f,127.0f)));
+            char4 qhi=char4(
+                int8_t(clamp(rint(v[4]/q_scale),-127.0f,127.0f)),
+                int8_t(clamp(rint(v[5]/q_scale),-127.0f,127.0f)),
+                int8_t(clamp(rint(v[6]/q_scale),-127.0f,127.0f)),
+                int8_t(clamp(rint(v[7]/q_scale),-127.0f,127.0f)));
+            q_packed=uint2(as_type<uint>(qlo),as_type<uint>(qhi));
+            q_ready=true;
+        }
+        *(device uint2*)(xq+dst+8*tid)=q_packed;
+        if ((tid&15u)==0) ascale[dst/128+tid/16]=q_scale;
     } else {
         need_mv=true;
         // A neighboring 32-row slice can overlap a QMV row.
@@ -431,13 +491,13 @@ if (int(expert)<0) {
     if (group[3]) return;
     if constexpr (HOT) {
         const uint slot=~expert;
-        if (slot>=uint(hw_shape[0])) {
+        if (slot>=uint(NHOT)) {
             if (!lane) {
                 for (uint j=0; j<live; ++j) swar128::store_val(y,size_t(pair[j])*N+n,0.0f);
             }
             return;
         }
-        if (live==1u) {
+        if (SOLO || live==1u) {
             const uint pj=pair[0];
             if constexpr (GU) {
                 float a[2];
@@ -449,6 +509,7 @@ if (int(expert)<0) {
             }
             return;
         }
+        if constexpr (!SOLO) {
         if constexpr (GU) {
             constexpr uint KW=K/8, KG=K/32, UPL=K/1024;
             const size_t r0=size_t(slot)*2*N+n;
@@ -552,42 +613,73 @@ if (int(expert)<0) {
                 }
             }
         }
+        }
+    } else {
+        if (!lane) {
+            for (uint j=0; j<live; ++j) swar128::store_val(y,size_t(pair[j])*N+n,0.0f);
+        }
     }
     return;
 }
 if (group[3]) return;
 // @section decode_mv
-// One SIMD group owns a gate/up pair. Load the input quartet once.
-// Direct L1 prefix word load eliminates cross-lane shuffles and carry chains.
+// One SIMD group owns a gate/up pair. Direct L1 broadcast loads with hoisted
+// row activation pointers (eliminating per-block division by FAN) and hoisted constants.
 constexpr uint CB=swar128::ksc<RATE>(), FB=swar128::fbits<RATE>();
 constexpr uint CS=K/128*CB, FS=K/32*FB;
 const size_t row=size_t(expert)*(GU ? 2*N : N)+n;
-const uint last=(lane+1)*CB-1, wi=last>>5, shift=31-(last&31);
+const uint last=(lane+1)*CB-1, wi=last>>5, shift=31-(last&31), rshift=32u-shift;
 const bool need_before=(shift > 32u - 3u*CB);
+const uint k0_l=swar128::K0[lane&3u], k1_l=swar128::K1[lane&3u];
 const uint fp=lane*4*FB;
 const uint fword=fp>>5, fshift=fp&31u;
 const device vec<T,4>* xv=(const device vec<T,4>*)x;
+const device vec<T,4>* xp_mv[WIDTH];
+#pragma unroll
+for (uint j=0; j<WIDTH; ++j) {
+    const uint pj=(j<live) ? pair[j] : pair[0];
+    xp_mv[j]=xv + size_t(pj/FAN)*(K/4) + lane;
+}
 const device uint* cr0=coarse+row*CS;
 const device uint* fr0=fine+row*FS;
-const device uint* cr1=coarse+(row+N)*CS;
-const device uint* fr1=fine+(row+N)*FS;
+const device uint* cr1=GU ? (coarse+(row+N)*CS) : cr0;
+const device uint* fr1=GU ? (fine+(row+N)*FS) : fr0;
+constexpr float HALF_C=float(swar128::twice_center<RATE>())*0.5f;
 float a[WIDTH]={}, b[WIDTH]={};
-#pragma clang loop unroll_count(2)
-for (uint g=0; g<K/128; ++g) {
-    const uint cidx=g*CB+wi;
-    const uint fidx=g*4u*FB+fword;
-    const uint b0=(need_before && cidx!=0u) ? cr0[cidx-1u] : 0u;
-    const uint q0=swar128::decode_words<RATE>(cr0[cidx],b0,shift,FB ? (fr0[fidx]>>fshift) : 0u,lane);
-    const float4 z0=float4(as_type<uchar4>(q0))-float(swar128::twice_center<RATE>())*0.5f;
+{
+    const uint b0=(need_before && wi!=0u) ? cr0[wi-1u] : 0u;
+    const uint q0=swar128::decode_words_hot<RATE>(cr0[wi],b0,shift,rshift,need_before,FB ? (fr0[fword]>>fshift) : 0u,k0_l,k1_l);
+    const float4 z0=float4(as_type<uchar4>(q0))-HALF_C;
     float4 z1=float4(0.0f);
     if constexpr (GU) {
-        const uint b1=(need_before && cidx!=0u) ? cr1[cidx-1u] : 0u;
-        const uint q1=swar128::decode_words<RATE>(cr1[cidx],b1,shift,FB ? (fr1[fidx]>>fshift) : 0u,lane);
-        z1=float4(as_type<uchar4>(q1))-float(swar128::twice_center<RATE>())*0.5f;
+        const uint b1=(need_before && wi!=0u) ? cr1[wi-1u] : 0u;
+        const uint q1=swar128::decode_words_hot<RATE>(cr1[wi],b1,shift,rshift,need_before,FB ? (fr1[fword]>>fshift) : 0u,k0_l,k1_l);
+        z1=float4(as_type<uchar4>(q1))-HALF_C;
     }
     #pragma unroll
-    for (uint j=0; j<WIDTH; ++j) if (j<live) {
-        const float4 r=float4(xv[size_t(pair[j]/FAN)*(K/4)+g*32+lane]);
+    for (uint j=0; j<WIDTH; ++j) if (WIDTH==1 || j<live) {
+        const float4 r=float4(xp_mv[j][0]);
+        a[j]+=dot(z0,r);
+        if constexpr (GU) b[j]+=dot(z1,r);
+    }
+}
+#pragma clang loop unroll_count(2)
+for (uint g=1; g<K/128; ++g) {
+    const uint cidx=g*CB+wi;
+    const uint fidx=g*4u*FB+fword;
+    const uint b0=need_before ? cr0[cidx-1u] : 0u;
+    const uint q0=swar128::decode_words_hot<RATE>(cr0[cidx],b0,shift,rshift,need_before,FB ? (fr0[fidx]>>fshift) : 0u,k0_l,k1_l);
+    const float4 z0=float4(as_type<uchar4>(q0))-HALF_C;
+    float4 z1=float4(0.0f);
+    if constexpr (GU) {
+        const uint b1=need_before ? cr1[cidx-1u] : 0u;
+        const uint q1=swar128::decode_words_hot<RATE>(cr1[cidx],b1,shift,rshift,need_before,FB ? (fr1[fidx]>>fshift) : 0u,k0_l,k1_l);
+        z1=float4(as_type<uchar4>(q1))-HALF_C;
+    }
+    const uint xoff=g*32u;
+    #pragma unroll
+    for (uint j=0; j<WIDTH; ++j) if (WIDTH==1 || j<live) {
+        const float4 r=float4(xp_mv[j][xoff]);
         a[j]+=dot(z0,r);
         if constexpr (GU) b[j]+=dot(z1,r);
     }
@@ -614,7 +706,7 @@ float value=0;
 if (int(expert)<0) {
     if constexpr (HOT) {
         const uint slot=~expert;
-        if (slot<uint(hw_shape[0]))
+        if (slot<uint(NHOT))
             value=float(T(simd_sum(dec_fp4_down_routed<K,T>(hw,(const device uint8_t*)hs,
                 size_t(slot)*N+n,x+size_t(p)*K,lane,32))));
     }
@@ -694,11 +786,11 @@ const uint sg = simdgroup_index_in_threadgroup;
 const uint ti = threadgroup_position_in_grid.y*3u;
 const uint expert = tiles[ti];
 const int ms = int(tiles[ti+1]);
-const int live = int(tiles[ti+2]);
+const int tile_live = int(tiles[ti+2]);
 constexpr int cols=N;
 // @section qmm_core
 const int ns = int(threadgroup_position_in_grid.x)*128 + 32*int(sg);
-if (ns >= cols || expert >= uint(coarse_shape[0])) return;
+if (ns >= cols || expert >= uint(NCOLD)) return;
 constexpr int Kg = K/128;
 constexpr int CS = Kg * swar128::ksc<RATE>();
 constexpr int FS = K/32 * swar128::fbits<RATE>();
@@ -747,7 +839,7 @@ for (int g = 0; g < Kg; ++g) {
 for (int i = 0; i < 32; i += 4) {
     const int nn = nb + 16*((i >> 3) & 1);
     const int mr = fm + 8*((i >> 2) & 1) + 16*((i >> 4) & 1);
-    if (mr < int(live)) {
+    if (mr < tile_live) {
         #pragma clang loop unroll(full)
         for (int c = 0; c < 4; ++c) if (nn+c < cols) {
             const float s = float(srow[first+nn+c]) * (0.5f*swar128::unit<RATE>());
@@ -756,19 +848,144 @@ for (int i = 0; i < 32; i += 4) {
         }
     }
 }
+// @section qmm_wide_core
+// Wide prefill NAX matmul with 2x M-tile decoded-weight reuse for live in (32..64].
+const int ns = int(threadgroup_position_in_grid.x)*128 + 32*int(sg);
+if (ns >= cols || expert >= uint(NCOLD)) return;
+constexpr int Kg = K/128;
+constexpr int CS = Kg * swar128::ksc<RATE>();
+constexpr int FS = K/32 * swar128::fbits<RATE>();
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    32, 32, 128, false, true, false,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+tensor<device int8_t, dextents<int, 2>, tensor_inline> A(
+    (device int8_t*)xq, dextents<int, 2>(K, xq_shape[0]));
+auto bT = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+thread uint32_t* bw = (thread uint32_t*)&bT;
+auto tA0 = A.template slice<128, 32>(0, ms);
+auto cT = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(tA0)>, metal::remove_addrspace_t<decltype(bT)>, int32_t>();
+const int fm = int(((lane >> 4) & 1)*4 + ((lane >> 1) & 3));
+const uint kq = (lane & 1u) + 2u*((lane >> 3) & 1u);
+const int nb = ns + int(kq)*4;
+const size_t first = size_t(expert)*cols;
+if (tile_live > 32) {
+    float acc[32], acc2[32];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 32; ++i) { acc[i] = 0.0f; acc2[i] = 0.0f; }
+    for (int g = 0; g < Kg; ++g) {
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) {
+            const size_t r = first + min(ns + fm + 8*c, cols-1);
+            const device uint* cr = coarse + r*CS;
+            const device uint* fr = fine + r*FS;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j) {
+                const uint t = uint(g)*32u + j*4u + kq;
+                bw[c + 4*j] = swar128::centered<RATE>(swar128::decode<RATE>(cr, fr, t));
+            }
+        }
+        auto tA_a = A.template slice<128, 32>(g*128, ms);
+        op.run(tA_a, bT, cT);
+        float av[4];
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) av[j] = ascale[size_t(ms+fm+8*j)*Kg+g];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 32; ++i) {
+            const int mh = ((i >> 2) & 1) | (((i >> 4) & 1) << 1);
+            acc[i] = fma(av[mh], float(cT[i]), acc[i]);
+        }
+        auto tA_b = A.template slice<128, 32>(g*128, ms + 32);
+        op.run(tA_b, bT, cT);
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) av[j] = ascale[size_t(ms+32+fm+8*j)*Kg+g];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 32; ++i) {
+            const int mh = ((i >> 2) & 1) | (((i >> 4) & 1) << 1);
+            acc2[i] = fma(av[mh], float(cT[i]), acc2[i]);
+        }
+    }
+    const int live2 = tile_live - 32;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 32; i += 4) {
+        const int nn = nb + 16*((i >> 3) & 1);
+        const int mr = fm + 8*((i >> 2) & 1) + 16*((i >> 4) & 1);
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) if (nn+c < cols) {
+            const float s = float(srow[first+nn+c]) * (0.5f*swar128::unit<RATE>());
+            y[size_t(ms+mr)*N+nn+c] = T(acc[i+c]*s);
+            if (mr < live2) y[size_t(ms+32+mr)*N+nn+c] = T(acc2[i+c]*s);
+        }
+    }
+} else {
+    float acc[32];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+    for (int g = 0; g < Kg; ++g) {
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) {
+            const size_t r = first + min(ns + fm + 8*c, cols-1);
+            const device uint* cr = coarse + r*CS;
+            const device uint* fr = fine + r*FS;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j) {
+                const uint t = uint(g)*32u + j*4u + kq;
+                bw[c + 4*j] = swar128::centered<RATE>(swar128::decode<RATE>(cr, fr, t));
+            }
+        }
+        auto tA = A.template slice<128, 32>(g*128, ms);
+        op.run(tA, bT, cT);
+        float av[4];
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j) av[j] = ascale[size_t(ms+fm+8*j)*Kg+g];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 32; ++i) {
+            const int mh = ((i >> 2) & 1) | (((i >> 4) & 1) << 1);
+            acc[i] = fma(av[mh], float(cT[i]), acc[i]);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 32; i += 4) {
+        const int nn = nb + 16*((i >> 3) & 1);
+        const int mr = fm + 8*((i >> 2) & 1) + 16*((i >> 4) & 1);
+        if (mr < tile_live) {
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < 4; ++c) if (nn+c < cols) {
+                const float s = float(srow[first+nn+c]) * (0.5f*swar128::unit<RATE>());
+                y[size_t(ms+mr)*N+nn+c] = T(acc[i+c]*s);
+            }
+        }
+    }
+}
+// @section wide_reduce
+// Fused inverse gather + ordered 6-slot FP32 sum for wide prefill.
+// Eliminates [6*R, D] BF16 take copy and [6*R, D] FP32 widening buffer.
+const uint col = thread_position_in_grid.x;
+const uint row_i = thread_position_in_grid.y;
+const size_t base = size_t(row_i) * 6u;
+float s = 0.0f;
+#pragma unroll
+for (uint j = 0; j < 6u; ++j) {
+    s += float(joined[size_t(inv[base + j]) * 5120u + col]);
+}
+y[size_t(row_i) * 5120u + col] = s;
 // @section decode_mm
 if (live>=CUT) {
     constexpr int cols=GU ? 2*N : N;
     if (threadgroup_position_in_grid.x>=uint(cols/128)) return;
-    const int ms=int(group[2]);
     const uint sg=simdgroup_index_in_threadgroup;
+    for (int tile_off = 0; tile_off < int(live); tile_off += 32) {
+        const int ms = int(group[2]) + tile_off;
+        const int tile_live = min(32, int(live) - tile_off);
 // @section decode_store
-            const size_t addr=size_t(pair[mr])*N+uint(nn+c)%N;
+            const size_t addr=size_t(pair[tile_off + mr])*N+uint(nn+c)%N;
             const size_t plane=uint(nn+c)>=N ? size_t(groups_shape[0])*N : 0;
             swar128::store_val(y,plane+addr,float(T(acc[i+c]*s)));
         }
     }
 }
+    }
     return;
 }
 // @section ffn_shared_proj
@@ -787,6 +1004,43 @@ if (threadgroup_position_in_grid.y < uint(POFF)) {
         const size_t so1 = size_t(n + N) * KGS + lane;
         const uint n_rows = uint(src_shape[0]);
         if (r0 >= n_rows) return;
+        if constexpr (SOLO) {
+            float acc0 = 0.0f, acc1 = 0.0f;
+            const device uint4* xp0 = (const device uint4*)src;
+            #pragma unroll
+            for (uint k = 0; k < UPL; ++k) {
+                uint q0[8], q1[8];
+                #pragma unroll
+                for (uint j = 0; j < 8u; ++j) {
+                    q0[j] = sw[wo0 + k * 256u + j];
+                    q1[j] = sw[wo1 + k * 256u + j];
+                }
+                const uint e0 = uint(((const device uint8_t*)ss)[so0 + 32u * k]);
+                const uint e1 = uint(((const device uint8_t*)ss)[so1 + 32u * k]);
+                const float f0 = as_type<float>(e0 == 0u ? 0x400000u : (e0 << 23)) * 256.0f;
+                const float f1 = as_type<float>(e1 == 0u ? 0x400000u : (e1 << 23)) * 256.0f;
+                float dq0 = 0.0f, dq1 = 0.0f;
+                #pragma unroll
+                for (uint c = 0; c < 4u; ++c) {
+                    const float4 w0a = dec_up_e4m3x4(q0[2u*c]), w0b = dec_up_e4m3x4(q0[2u*c + 1u]);
+                    const float4 w1a = dec_up_e4m3x4(q1[2u*c]), w1b = dec_up_e4m3x4(q1[2u*c + 1u]);
+                    const uint4 xq = xp0[(32u * k + lane) * 4u + c];
+                    const float xf[8] = {dec_up_bf(xq.x,0),dec_up_bf(xq.x,1),dec_up_bf(xq.y,0),dec_up_bf(xq.y,1),dec_up_bf(xq.z,0),dec_up_bf(xq.z,1),dec_up_bf(xq.w,0),dec_up_bf(xq.w,1)};
+                    #pragma unroll
+                    for (uint i = 0; i < 4u; ++i) {
+                        dq0 = fma(xf[i], w0a[i], dq0);
+                        dq0 = fma(xf[4u+i], w0b[i], dq0);
+                        dq1 = fma(xf[i], w1a[i], dq1);
+                        dq1 = fma(xf[4u+i], w1b[i], dq1);
+                    }
+                }
+                acc0 = fma(f0, dq0, acc0);
+                acc1 = fma(f1, dq1, acc1);
+            }
+            const float g_ = simd_sum(acc0), u_ = simd_sum(acc1);
+            if (!lane) s_out[n] = dec_up_act<T>(g_, u_, 10.0f, 1.0f);
+            return;
+        }
         const uint cnt = min(4u, n_rows - r0);
         float acc0[4] = {}, acc1[4] = {};
         #pragma unroll
@@ -911,7 +1165,7 @@ if (sg >= 6u) {
     if (int(expert) < 0) {
         if constexpr (HOT) {
             const uint slot = ~expert;
-            if (slot < uint(hw_shape[0]))
+            if (slot < uint(NHOT))
                 value = float(T(simd_sum(dec_fp4_down_routed<K, T>(hw, (const device uint8_t*)hs,
                     size_t(slot) * N + n, x + size_t(p) * K, lane, 32))));
         }

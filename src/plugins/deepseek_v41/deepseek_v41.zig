@@ -1053,6 +1053,15 @@ fn getLin(m: *Dsv41Model, w: *const Weights, in_dim: usize, comptime base: []con
     return .{ .w = wt, .s = sc, .b = bi, .qp = qp };
 }
 
+pub fn validateSharedMxfp8(lin: Lin, n: usize, k: usize) !void {
+    if (lin.ext != null or lin.qp.mode != .mxfp8 or lin.qp.bits != 8 or lin.qp.group_size != 32) return;
+    if (lin.w.ctx == null or lin.s.ctx == null) return error.Dsv41QuantGeometry;
+    if (mlx.mlx_array_dtype(lin.w) != .uint32 or mlx.mlx_array_dtype(lin.s) != .uint8) return error.Dsv41QuantGeometry;
+    if (!std.mem.eql(c_int, mlx.getShape(lin.w), &.{ ci(n), ci(k / 4) }) or
+        !std.mem.eql(c_int, mlx.getShape(lin.s), &.{ ci(n), ci(k / 32) }))
+        return error.Dsv41QuantGeometry;
+}
+
 /// `base` through the pack's outside quant plugin; null where it stores no such weight.
 fn outsideLin(m: *Dsv41Model, comptime base: []const u8, args: anytype, in_dim: usize) !?Lin {
     var buf: NameBuf = undefined;
@@ -1539,6 +1548,9 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
     if (trunk_li != null) if (getOpt(w, pfx ++ ".{d}.ffn.gate.bias_vl", .{li})) |b| {
         ly.gate_bias_vl = try ownReshape(m, try ownCast(m, b, .float32), &.{ 1, ci(n_experts) });
     };
+    try validateSharedMxfp8(ly.shared[0], inter, d);
+    try validateSharedMxfp8(ly.shared[1], inter, d);
+    try validateSharedMxfp8(ly.shared[2], d, inter);
     if (try fuseRows(m, w, ly.shared[0], ly.shared[1], 0)) |f| {
         ly.shared_gu = f;
         ly.shared[0] = .{ .w = none };
@@ -2401,10 +2413,11 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     const idx_bytes = span * seq * 4 * 3;
     // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16).
     const moe_bytes = @min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
-    // SWAR holds gathered inputs, rotations, joined/unsorted outputs, f32 reduction,
-    // quantized operands, scales and the route plan through the wide call.
+    // SWAR holds gathered inputs, rotations, joined outputs, quantized operands,
+    // scales and the route plan through the wide call (fused inverse+reduce drops
+    // the 6*D inverse gather and f32 widening buffers).
     const swar_bytes: u64 = if (@hasField(@TypeOf(config.*), "dsv41_swar") and config.dsv41_swar.rates[0] != 0)
-        (c + 31) * config.num_experts_per_tok * (13 * d + 5 * config.moe_intermediate_size + 512)
+        (c + 31) * config.num_experts_per_tok * (7 * d + 5 * config.moe_intermediate_size + 512)
     else
         0;
     return (state + held + attn + idx_bytes + moe_bytes + swar_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
@@ -5763,6 +5776,10 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
         pre.* = p[1];
         var sh_out: [1]A = undefined;
         try runRegion(sc, m, li, .ffn_shared, &.{p[4]}, &sh_out);
+        if (m.layers[li].experts.swar) |*sb| {
+            const sp_ffn: Split = .{ .pre = p[1], .post = p[2], .comb = p[3] };
+            if (try swar128.routedWithSharedHc(sc, m, sb, p[4], p[5], p[6], sh_out[0], p[0], &sp_ffn)) |fused_out| return fused_out;
+        }
         const y = try moePrefill(sc, m, &m.layers[li], p[4], p[5], p[6], sh_out[0]);
         var out: [1]A = undefined;
         try runRegion(sc, m, li, .ffn_hc_expand, &.{ p[0], p[2], p[3], y }, &out);
@@ -9832,6 +9849,23 @@ const FfnFixture = struct {
 test "dsv41 swar routed gate, H256 and down have the same closed form at decode and NAX widths" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     try swar128.testDevice(mlx.gpuStream());
+}
+
+test "dsv41 swar validateSharedMxfp8 rejects undersized scales and skips non-mxfp8 layouts" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    const ok_w = try sc.zeros(&.{ 5120, 576 }, .uint32);
+    const ok_s = try sc.zeros(&.{ 5120, 72 }, .uint8);
+    const bad_s = try sc.zeros(&.{ 1, 72 }, .uint8);
+    const mxfp8_qp: params.QuantParams = .{ .mode = .mxfp8, .bits = 8, .group_size = 32 };
+    try validateSharedMxfp8(.{ .w = ok_w, .s = ok_s, .qp = mxfp8_qp }, 5120, 2304);
+    try testing.expectError(error.Dsv41QuantGeometry, validateSharedMxfp8(.{ .w = ok_w, .s = bad_s, .qp = mxfp8_qp }, 5120, 2304));
+    // Packed FITQ 1D stream and dense weights are skipped cleanly.
+    const flat_fitq = try sc.zeros(&.{1474560}, .uint32);
+    try validateSharedMxfp8(.{ .w = flat_fitq, .s = bad_s, .qp = .{ .mode = .fitq, .bits = 0, .group_size = 0 } }, 5120, 2304);
+    try validateSharedMxfp8(.{ .w = none, .s = none, .qp = .{ .bits = 0, .group_size = 0 } }, 5120, 2304);
 }
 
 test "dsv41 ffn decode: the two kernels are no further from f32 truth than the composed path, every routed width, affine and mxfp8 shared" {
