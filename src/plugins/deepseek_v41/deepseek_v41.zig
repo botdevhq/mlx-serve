@@ -14,6 +14,8 @@ const builtin = @import("builtin");
 const env = @import("../../env.zig");
 const kernels = @import("../../mlx/kernels.zig");
 const kernelSource = kernels.source;
+const swar128 = @import("swar_t128_dispatch.zig").Backend(mlx, @This(), kernelSource("plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal"));
+pub const swar_fp4_header = dkern.moe_fp4.HEADER;
 const mlx = @import("../../mlx/ffi.zig");
 const resident = @import("../../sdk/weights/resident.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -405,7 +407,7 @@ pub const Bank = struct {
 /// a command buffer for each bound array's size, and a whole bank forced a
 /// commit at every kernel.
 /// `ext`: banks (w1, w3, w2) an outside quant plugin loaded and runs (the DSpark stages'); the MLX banks are then unset.
-pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null };
+pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null, swar: ?swar128.Layer = null };
 pub const Layer = struct {
     attn_norm: A,
     ffn_norm: A,
@@ -595,6 +597,7 @@ pub const Dsv41Model = struct {
     ablation: ?abl.Ablation = null,
     /// Calibration: the stream entering each layer of every prompt pass (`abl.StreamTap`), the plugin's; null = none.
     stream_tap: ?*abl.StreamTap = null,
+    swar: ?swar128.Kernels = null,
 
     fn dropAhead(self: *Dsv41Model) void {
         if (self.ahead) |a| a.finish();
@@ -644,6 +647,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
+        if (self.swar) |k| k.deinit();
         gtwin.deinit();
         self.freeQuant();
         freeRegions(self);
@@ -660,7 +664,7 @@ pub const Dsv41Model = struct {
         return self.head.w.ctx != null or self.head.ext != null;
     }
 
-    fn own(self: *Dsv41Model, x: A) !A {
+    pub fn own(self: *Dsv41Model, x: A) !A {
         self.owned.append(self.gpa, x) catch |e| {
             _ = mlx.mlx_array_free(x);
             return e;
@@ -1395,6 +1399,11 @@ fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
 
 fn loadExperts(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize, n_experts: usize, inter: usize) !Experts {
     const d = m.cfg.hidden_size;
+    if (comptime std.mem.eql(u8, pfx, "layers")) {
+        if (m.swar != null) {
+            if (try swar128.load(m, w, li)) |b| return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none }, .swar = b };
+        } else if (getOpt(w, "layers.{d}.ffn.experts.swar_layout", .{li}) != null) return error.SwarConfigMissing;
+    }
     if (getOpt(w, pfx ++ ".{d}.ffn.experts.gate_up.weight", .{li}) != null) return .{
         .gate = .{ .w = none },
         .up = .{ .w = none },
@@ -2088,6 +2097,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         sliced.dsv4_o_groups /= t.size;
     }
     const cfg = &sliced;
+    if (cfg.dsv41_swar.rates[0] != 0 and (opts.tp != null or opts.pair != null or opts.quant != null or
+        opts.streamed_experts or !mlx.streamIsGpu(s) or !mlx.metalKernelsAvailable())) return error.UnsupportedSwarBackend;
     const m = try gpa.create(Dsv41Model);
     errdefer gpa.destroy(m);
     const n_layers = cfg.num_hidden_layers;
@@ -2184,7 +2195,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
+        if (m.swar) |k| k.deinit();
     }
+    if (cfg.dsv41_swar.rates[0] != 0) m.swar = try swar128.Kernels.init(cfg.dsv41_swar, device.naxAvailable());
     if (device.naxAvailable() and mlx.metalKernelsAvailable()) {
         m.idx_nax_kernel = try buildIdxNaxKernel();
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
@@ -2388,7 +2401,13 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     const idx_bytes = span * seq * 4 * 3;
     // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16).
     const moe_bytes = @min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
-    return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
+    // SWAR holds gathered inputs, rotations, joined/unsorted outputs, f32 reduction,
+    // quantized operands, scales and the route plan through the wide call.
+    const swar_bytes: u64 = if (@hasField(@TypeOf(config.*), "dsv41_swar") and config.dsv41_swar.rates[0] != 0)
+        (c + 31) * config.num_experts_per_tok * (13 * d + 5 * config.moe_intermediate_size + 512)
+    else
+        0;
+    return (state + held + attn + idx_bytes + moe_bytes + swar_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
 }
 /// a streamed bank's wide call of `rows` rows holds its early shared expert's evaluation through the MoE
 /// stage (`wide_early.bytes`); 0 with no streamed bank or a call no wider than a span (the decode phase's bill: only wide
@@ -4460,6 +4479,7 @@ pub const MOE_DN_INS = [_][*:0]const u8{ "x", "w", "scales", "biases", "sw", "ss
 /// with `sp`, the new stream `hcExpand` returns; null where they do not apply
 /// (rows, formats, an f32 stream).
 pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, x1: A, sp: *const Split) !?A {
+    if (ly.experts.swar) |*b| return swar128.ffnDecode(sc, m, ly, b, h, idx, wts, x1, sp);
     if (ly.experts.down.qp.mode == .fitq) return null;
     if (ly.experts.gate.qp.mode == .gguf) return ffnDecodeGguf(sc, m, ly, h, idx, wts, x1, sp);
     const gu = ly.experts.gu orelse return null;
@@ -4599,6 +4619,7 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 }
 
 pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+    if (ly.experts.swar) |*b| return swar128.routed(sc, m, b, x, idx, wts);
     const L = dim(x, 0);
     const k = dim(idx, 1);
     const d = dim(x, 1);
@@ -4891,7 +4912,7 @@ fn ggufGateUp(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: 
     return try sc.reshape(try sc.keep(a), &.{ ci(dim(sidx, 0)), 1, ci(dim(e.gate.w, 1)) });
 }
 
-fn sortedBank(sc: *Scope, x: A, row_map: ?A, b: *const Bank, idx: A) !A {
+pub fn sortedBank(sc: *Scope, x: A, row_map: ?A, b: *const Bank, idx: A) !A {
     if (verify_qmm_nax.verifyQmmNaxAvailable() and b.s.ctx != null and (b.qp.mode == .affine or b.qp.mode.isFp4())) {
         const nax = if (row_map) |map|
             try gather_nax.sortedGatherMappedPrompt(x, map, b.w, b.s, b.b, idx, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, sc.s)
@@ -4927,6 +4948,7 @@ pub fn flatKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, s
 /// the n = L k pairs sorted by expert so each bank streams once, gate+up and down as sorted gathers
 /// (`sortedBank`), the SwiGLU x weight and the unsort + k-sum + shared add one kernel each.
 fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
+    if (ly.experts.swar) |*b| return addShared(sc, m, try swar128.routed(sc, m, b, x, idx, wts), sh);
     const L = dim(x, 0);
     const k = dim(idx, 1);
     const d = dim(x, 1);
@@ -9806,6 +9828,11 @@ const FfnFixture = struct {
         return hcExpand(&f.sc, x1, try withShared(&f.sc, &f.m, &f.ly, h, try routed(&f.sc, &f.m, &f.ly, h, idx, wts)), sp);
     }
 };
+
+test "dsv41 swar routed gate, H256 and down have the same closed form at decode and NAX widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try swar128.testDevice(mlx.gpuStream());
+}
 
 test "dsv41 ffn decode: the two kernels are no further from f32 truth than the composed path, every routed width, affine and mxfp8 shared" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;

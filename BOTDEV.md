@@ -1,4 +1,4 @@
-# botdevhq/mlx-serve (`v26.12.4-botdev.1`)
+# botdevhq/mlx-serve (`v26.12.4-botdev.2`)
 
 `botdevhq` performance fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve) based on upstream `80260274`, adding Apple Silicon Metal 4 multi-stream DeepSeek-V4.1 speedups, DSpark group scheduling fixes, and native FITQ 1.0 serving.
 
@@ -21,6 +21,7 @@ Measured on [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB`](https://huggingface.
 | Single 245K needle prompt | — | 4,984 tok/s prefill, 94.8 tok/s decode (209.1 GiB wired, 0 MB swap) | — |
 
 Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
+- [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2)
 - [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB)
 - [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless)
 
@@ -31,6 +32,7 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 - **Hoisted Engram & fused compression:** Wires `batchedSpanIn` (`-2.17 GB/step` Engram read overhead at `c=8`), `compressFused`, batched `ropeTail`/`kvRow`/`ropeQat`, and wide-row `moe_fp4` decode fusion up to 16 rows.
 - **DSpark scheduling & batched sampling:** Smooth `c=1` verify cost model, `GroupCost` tuned to empirical M5 Ultra verify slope (`PER_ROW = 1.40`), and batched stochastic (`T > 0`) accept evaluation removing per-slot sync stalls.
 - **Native FITQ 1.0 SDK & serving:** Full FITQ 1.0 reader, parallel NVMe loader, zero-barrier `t3`/`t5` kernels, `plain8` NAX, `M>=2` NAX, zero-sort small-batch MoE, fused dense row projections, and exact `F32 -> BF16` narrowing.
+- **DeepSeek-V4.1-Flash-1214 256 GB v2 inference support:** Metal inference kernels (`swar_t128_mlx_serve.metal` + `swar_t128_dispatch.zig`) for [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v2).
 
 ## Build From Source (Apple Silicon)
 

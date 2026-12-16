@@ -56,6 +56,13 @@ fn streamsPack(settings_json: []const u8) bool {
 /// V4.1's keys past the shared arm. Every compressed layer must find a source of its own ratio at or above it: the
 /// reference reads whichever source ran last, so a mismatch would attend over the wrong cache.
 fn extend(c: *Config, j: v4.Json) ParseError!void {
+    const swar = try @import("swar_t128_dispatch.zig").parse(j.outer);
+    if (swar.rates[0] != 0) {
+        if (c.dsv41_streamed or c.hidden_size != 5120 or c.moe_intermediate_size != 2304 or
+            c.num_experts != 384 or c.num_experts_per_tok != 6 or c.num_hidden_layers != 40 or
+            c.dsv4_swiglu_limit != 10.0) return error.UnsupportedDsv41Config;
+        c.dsv41_swar = swar;
+    }
     try parseVision(c, j.root);
     const o = j.cfg;
     const refuse = error.UnsupportedDsv41Config;
