@@ -39,6 +39,26 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 - **[FITQ](https://github.com/Morrowmake/fitq) by [@Morrowmake](https://x.com/Morrowmake) (Copyright 2026 Morrowmake, Apache-2.0):** Used in two scoped places in this runtime: (1) native FITQ 1.0 format serving in `src/sdk/quant/fitq/`, and (2) the Q3 SWAR integer codebook math (`t4`-family four-phase `K0`/`K1` multipliers, four-byte nibble-sum expression, and split coarse plus scaled fine correction decode design) adapted inside our independent 7-bit (128-state) `SWAR-Trellis128` Metal kernel (`src/plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal`). Bot.dev's `SWAR-Trellis128` quantizer, calibration pipeline, and standard `safetensors` layout were built independently and do not use FITQ's encoder, calibration code, or file format. See [`NOTICE`](NOTICE) and [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0).
 - **[QTIP](https://github.com/Cornell-RelaxML/qtip) / QuIP# (Cornell RelaxML):** Published Hadamard rotation + Block-LDLQ Hessian error feedback + shift-register trellis quantization foundation.
 
+## Recommended DeepSeek-V4.1-Flash-1214 Thinking Setup (credit `@CK2084`)
+
+Applies to all `DeepSeek-V4.1-Flash-1214` builds (`512 GB Lossless`, `256 GB v2`, and `256 GB v1`). DeepSeek-V4.1-Flash-1214 tends to over-ruminate inside `<think>` blocks under unguided `high` or `medium` reasoning effort, frequently hitting `8K-12K` token caps on complex tasks. We keep DeepSeek's original `chat_template.jinja` untouched so clients remain in control.
+
+- **Coding, debugging, architecture:** set `reasoning_effort: "high"` (or `--thinking high`) + the 35-word prompt below (`8/8` pass in `256.2s`, `1.58x` faster, `-44%` thinking tokens, unanimous `#1` `8.52/10` across 3 blind judges on live `256 GB v2`).
+- **Faster everyday turns & simpler edits:** set `reasoning_effort: "medium"` (or `--thinking medium`) + the 35-word prompt below (`8/8` pass, `-62%` open-ended thinking tokens, `#2` `8.18/10`).
+
+Recommended system prompt (credit [@CK2084](https://x.com/CK2084/status/2132928172266270733)):
+
+```text
+Minimize thinking tokens. Reason only as much as necessary. Do not loop, re-evaluate correct ideas, or generate long theoretical discussions. Prefer action and verification over endless deliberation. Be concise in both thinking and final response.
+```
+
+```bash
+# Pi CLI / T3 Code (high for coding, medium for faster everyday turns)
+pi --model <provider>/<model> --thinking high --append-system-prompt "Minimize thinking tokens. Reason only as much as necessary. Do not loop, re-evaluate correct ideas, or generate long theoretical discussions. Prefer action and verification over endless deliberation. Be concise in both thinking and final response."
+```
+
+For OpenAI API clients, Cursor, Cline, or Open WebUI, pass `"reasoning_effort": "high"` (or `"medium"`) and add the 35-word prompt above to your system prompt or custom instructions.
+
 ## Build From Source (Apple Silicon)
 
 Requires macOS 26.2+ on Apple Silicon, Xcode 26.2+ with Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`), and Homebrew.
