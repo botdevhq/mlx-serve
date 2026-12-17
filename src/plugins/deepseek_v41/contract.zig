@@ -10,6 +10,7 @@ const kit = @import("../deepseek_v4/contract_kit.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const v41 = @import("deepseek_v41.zig");
 const bg4_mod = @import("bg4_v3_dispatch.zig");
+const lossless_mod = @import("lossless_dispatch.zig");
 const abl = @import("ablation.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
@@ -4671,6 +4672,501 @@ fn registerBg4(set: *kc.Set) !void {
     }
 }
 
+const ll_common = lossless_mod.section(v41.LOSSLESS_BUNDLE, "common");
+const ll_mpp = lossless_mod.section(v41.LOSSLESS_BUNDLE, "mpp_hdr");
+const ll_woa_bf16_l = metal.Launch{ .name = "dsv41_lossless_woa_bf16", .inputs = &.{ "x", "w", "meta" }, .outputs = &.{"y"}, .source = lossless_mod.section(v41.LOSSLESS_BUNDLE, "lossless_woa_bf16"), .header = ll_mpp, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const ll_woa_mgk_l = metal.Launch{ .name = "dsv41_lossless_woa_bf16_mgk", .inputs = &.{ "x", "w", "meta" }, .outputs = &.{"y"}, .source = lossless_mod.section(v41.LOSSLESS_BUNDLE, "lossless_woa_bf16_mgk"), .header = ll_mpp, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const ll_lin_sg8_l = metal.Launch{ .name = "dsv41_lossless_lin_bf16_sg8", .inputs = &.{ "x", "w", "meta" }, .outputs = &.{"y"}, .source = lossless_mod.section(v41.LOSSLESS_BUNDLE, "lossless_lin_bf16_sg8"), .header = ll_mpp, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const ll_topk_l = launch("dsv41_lossless_topk", &.{"x"}, &.{"out"}, lossless_mod.section(v41.LOSSLESS_BUNDLE, "lossless_topk"), ll_common, 4 * (4 * 1024 + 256 + 512 + 32 + 5), 512, false);
+const ll_wide_red1_hc_l = launch("dsv41_lossless_wide_red1_hc", &.{ "p0", "inv", "sh", "res", "post", "comb" }, &.{"y"}, lossless_mod.section(v41.LOSSLESS_BUNDLE, "lossless_wide_reduce_1_hc"), ll_common, 0, 1024, false);
+const ll_moe_sort_l = launch("dsv41_lossless_moe_sort", &.{ "idx", "wts" }, &.{ "rows", "sidx", "inv", "ws" }, lossless_mod.section(v41.LOSSLESS_BUNDLE, "lossless_moe_sort"), ll_common, 4 * 2 * 384, 1024, false);
+
+const LosslessWoaBf16 = struct {
+    pub const Params = struct { groups: usize = 2 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 128 != 0 or s.k == 0 or s.k % 64 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(p.groups * (s.n / 128) * 256), ci((s.rows + 127) / 128), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(p.groups * s.n) }, .bfloat16);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const G = k.p.groups;
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = try k.add(.bfloat16, &.{ G, M, K });
+        const w = try k.add(.bfloat16, &.{ G, N, K });
+        const meta = try k.add(.uint32, &.{4});
+        meta[0] = @floatFromInt(M);
+        meta[1] = @floatFromInt(N);
+        meta[2] = @floatFromInt(G);
+        meta[3] = @floatFromInt(K);
+        kit.uniform(rng, x, -1.5, 1.5);
+        kit.uniform(rng, w, -1.5, 1.5);
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(x, G * M, K),
+            .stress => {
+                for (0..G) |g| {
+                    try stressDot(rng, x[g * M * K ..][0..K], w[g * N * K ..][0 .. N * K], N, K, 126, 32, k.scratch());
+                    for (1..M) |r| @memcpy(x[(g * M + r) * K ..][0..K], x[g * M * K ..][0..K]);
+                }
+            },
+        }
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * p.groups * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const G = k.p.groups;
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = k.in(0);
+        const w = k.in(1);
+        const terms = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(terms);
+        for (0..M) |m| for (0..G) |g| for (0..N) |n| {
+            var mm: f64 = 0;
+            for (0..K) |c| {
+                const v = x[(g * M + m) * K + c] * w[(g * N + n) * K + c];
+                terms[c] = v;
+                mm += @abs(v);
+            }
+            const o = m * G * N + g * N + n;
+            out[o] = sum.of(terms);
+            mag[o] = mm;
+        };
+    }
+};
+
+const LosslessWoaBf16Mgk = struct {
+    pub const Params = struct { groups: usize = 2 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 128 != 0 or s.k == 0 or s.k % 64 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(p.groups * (s.n / 128) * 256), ci((s.rows + 127) / 128), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(p.groups * s.n) }, .bfloat16);
+        g.int("K_DIM", s.k);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const G = k.p.groups;
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = try k.add(.bfloat16, &.{ M, G, K });
+        const w = try k.add(.bfloat16, &.{ G, N, K });
+        const meta = try k.add(.uint32, &.{4});
+        meta[0] = @floatFromInt(M);
+        meta[1] = @floatFromInt(N);
+        meta[2] = @floatFromInt(G);
+        meta[3] = @floatFromInt(K);
+        kit.uniform(rng, x, -1.5, 1.5);
+        kit.uniform(rng, w, -1.5, 1.5);
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(x, M * G, K),
+            .stress => {
+                const row_x = try k.scratch().alloc(f64, K);
+                defer k.scratch().free(row_x);
+                for (0..G) |g| {
+                    try stressDot(rng, row_x, w[g * N * K ..][0 .. N * K], N, K, 126, 32, k.scratch());
+                    for (0..M) |m| @memcpy(x[(m * G + g) * K ..][0..K], row_x);
+                }
+            },
+        }
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * p.groups * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const G = k.p.groups;
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = k.in(0);
+        const w = k.in(1);
+        const terms = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(terms);
+        for (0..M) |m| for (0..G) |g| for (0..N) |n| {
+            var mm: f64 = 0;
+            for (0..K) |c| {
+                const v = x[(m * G + g) * K + c] * w[(g * N + n) * K + c];
+                terms[c] = v;
+                mm += @abs(v);
+            }
+            const o = m * G * N + g * N + n;
+            out[o] = sum.of(terms);
+            mag[o] = mm;
+        };
+    }
+};
+
+const LosslessLinBf16Sg8 = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 128 != 0 or s.k == 0 or s.k % 64 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(((s.n + 127) / 128) * 256), ci((s.rows + 127) / 128), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, .bfloat16);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = try k.add(.bfloat16, &.{ M, K });
+        const w = try k.add(.bfloat16, &.{ N, K });
+        const meta = try k.add(.uint32, &.{3});
+        meta[0] = @floatFromInt(M);
+        meta[1] = @floatFromInt(N);
+        meta[2] = @floatFromInt(K);
+        kit.uniform(rng, x, -1.5, 1.5);
+        kit.uniform(rng, w, -1.5, 1.5);
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(x, M, K),
+            .stress => {
+                try stressDot(rng, x[0..K], w, N, K, 126, 32, k.scratch());
+                for (1..M) |r| @memcpy(x[r * K ..][0..K], x[0..K]);
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const M = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const x = k.in(0);
+        const w = k.in(1);
+        const terms = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(terms);
+        for (0..M) |m| for (0..N) |n| {
+            var mm: f64 = 0;
+            for (0..K) |c| {
+                const v = x[m * K + c] * w[n * K + c];
+                terms[c] = v;
+                mm += @abs(v);
+            }
+            const o = m * N + n;
+            out[o] = sum.of(terms);
+            mag[o] = mm;
+        };
+    }
+};
+
+const LosslessTopK = struct {
+    pub const Params = struct { tg: usize = 256 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n > 512 or s.n > s.k or s.k < 4096) return null;
+        var g = metal.Geometry{ .grid = .{ ci(p.tg), ci(s.rows), 1 }, .tg = .{ ci(p.tg), 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, .int32);
+        g.int("TG", p.tg);
+        g.int("K", s.n);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const n = k.shape.k;
+        const x = try k.add(.float32, &.{ L, n });
+        for (0..L) |l| {
+            const row = x[l * n ..][0..n];
+            if (l == 1 and n >= 4096) {
+                // 1,024 equal maximum scores exercising tie-break bitonic sort path.
+                for (row, 0..) |*v, i| v.* = if ((i % 4) == 0 and i < 4096) 1.0 else -1.0;
+            } else {
+                for (row) |*v| v.* = if (rng.uintLessThan(u32, 8) == 0) -inf else @as(f64, @floatFromInt(rng.intRangeAtMost(i32, -40, 40))) * 0.25;
+            }
+        }
+        if (f == .nonfinite) kit.plantRows(x, L, n);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        return TopK.compute(k, out, mag, sum);
+    }
+
+    pub fn check(k: anytype, gate: spec.Gate) !?[]const u8 {
+        return TopK.check(k, gate);
+    }
+};
+
+const LosslessWideReduce1Hc = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 4 != 0 or s.k != TOPK) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n / 4), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(HC), ci(s.n) }, .bfloat16);
+        g.int("D", s.n);
+        g.int("TOPK", s.k);
+        g.int("HC", HC);
+        g.dtype("T", .bfloat16);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const D = k.shape.n;
+        const p0 = try k.add(.bfloat16, &.{ L * TOPK, D });
+        const inv = try k.add(.uint32, &.{L * TOPK});
+        const sh = try k.add(.bfloat16, &.{ L, D });
+        const res = try k.add(.bfloat16, &.{ L, HC, D });
+        const post = try k.add(.float32, &.{ L, HC });
+        const comb = try k.add(.float32, &.{ L, HC, HC });
+        kit.uniform(rng, p0, -1.5, 1.5);
+        kit.uniform(rng, sh, -1.5, 1.5);
+        kit.uniform(rng, res, -1.5, 1.5);
+        kit.uniform(rng, post, -1.5, 1.5);
+        kit.uniform(rng, comb, -1.5, 1.5);
+        for (inv, 0..) |*v, i| v.* = @floatFromInt(i);
+        const perm = try k.scratch().alloc(f64, inv.len);
+        defer k.scratch().free(perm);
+        @memcpy(perm, inv);
+        rng.shuffle(f64, perm);
+        @memcpy(inv, perm);
+        switch (f) {
+            .random => {},
+            .nonfinite => {
+                kit.plantRows(sh, L, D);
+                if (L > 1) res[D] = -inf;
+            },
+            .stress => {
+                const B = 0x1p16;
+                for (0..L) |l| for (0..D) |c| {
+                    const seq = [_]f64{ B, @floatFromInt(rng.intRangeAtMost(i32, 1, 4)), -B, @floatFromInt(rng.intRangeAtMost(i32, 1, 4)), B, -B };
+                    for (0..TOPK) |j| {
+                        const row: usize = @intFromFloat(inv[l * TOPK + j]);
+                        p0[row * D + c] = seq[j];
+                    }
+                    sh[l * D + c] = 0;
+                    for (0..HC) |h| {
+                        post[l * HC + h] = 1;
+                        res[(l * HC + h) * D + c] = 0;
+                        for (0..HC) |j| comb[(l * HC + j) * HC + h] = 0;
+                    }
+                };
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * HC * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const L = k.shape.rows;
+        const D = k.shape.n;
+        const p0 = k.in(0);
+        const inv = k.in(1);
+        const sh = k.in(2);
+        const res = k.in(3);
+        const post = k.in(4);
+        const comb = k.in(5);
+        var rterms: [TOPK + 1]f64 = undefined;
+        var hterms: [HC + 1]f64 = undefined;
+        for (0..L) |l| for (0..D) |c| {
+            var rm: f64 = 0;
+            for (0..TOPK) |j| {
+                const row: usize = @intFromFloat(inv[l * TOPK + j]);
+                const v = p0[row * D + c];
+                rterms[j] = v;
+                rm += @abs(v);
+            }
+            rterms[TOPK] = sh[l * D + c];
+            rm += @abs(rterms[TOPK]);
+            const y_f = spec.roundTo(.bf16, sum.of(&rterms));
+            for (0..HC) |h| {
+                var hm: f64 = 0;
+                for (0..HC) |j| {
+                    const v = comb[(l * HC + j) * HC + h] * res[(l * HC + j) * D + c];
+                    hterms[j] = v;
+                    hm += @abs(v);
+                }
+                const pv = post[l * HC + h] * y_f;
+                hterms[HC] = pv;
+                hm += @abs(pv) + @abs(post[l * HC + h]) * rm;
+                const o = (l * HC + h) * D + c;
+                out[o] = sum.of(&hterms);
+                mag[o] = hm;
+            }
+        };
+    }
+};
+
+const LosslessMoeSort = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        const n = s.rows * s.k;
+        if (n == 0 or n > 512 or s.n == 0 or s.n > 384 or s.k == 0) return null;
+        var g = metal.Geometry{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ci(n)}, .uint32);
+        g.out(&.{ci(n)}, .uint32);
+        g.out(&.{ci(n)}, .uint32);
+        g.out(&.{ci(n)}, .float32);
+        g.int("E_MAX", s.n);
+        g.int("TOPK", s.k);
+        return g;
+    }
+
+    pub fn fill(k: anytype, _: Fill, rng: std.Random) !void {
+        const n = k.shape.rows * k.shape.k;
+        const E = k.shape.n;
+        const idx = try k.add(.uint32, &.{n});
+        const wts = try k.add(.float32, &.{n});
+        for (idx) |*v| v.* = @floatFromInt(rng.uintLessThan(u32, @intCast(E)));
+        if (n > 1) idx[n - 1] = @floatFromInt(E);
+        kit.uniform(rng, wts, 0.01, 1.0);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.k;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const n = k.shape.rows * k.shape.k;
+        const E = k.shape.n;
+        const K = k.shape.k;
+        const idx = k.in(0);
+        const cnt = try k.scratch().alloc(usize, E);
+        defer k.scratch().free(cnt);
+        @memset(cnt, 0);
+        for (0..n) |i| {
+            const e: usize = @intFromFloat(idx[i]);
+            cnt[if (e < E) e else 0] += 1;
+        }
+        var acc: usize = 0;
+        const pos = try k.scratch().alloc(usize, E);
+        defer k.scratch().free(pos);
+        for (0..E) |e| {
+            pos[e] = acc;
+            acc += cnt[e];
+        }
+        for (0..n) |i| {
+            const raw_id: usize = @intFromFloat(idx[i]);
+            const e = if (raw_id < E) raw_id else 0;
+            const dst = pos[e];
+            pos[e] += 1;
+            out[dst] = @floatFromInt(i / K);
+        }
+        @memset(mag, 0);
+    }
+
+    pub fn check(k: anytype, _: spec.Gate) !?[]const u8 {
+        const n = k.shape.rows * k.shape.k;
+        const E = k.shape.n;
+        const K = k.shape.k;
+        const idx = k.in(0);
+        const wts = k.in(1);
+        const cnt = try k.scratch().alloc(usize, E);
+        defer k.scratch().free(cnt);
+        @memset(cnt, 0);
+        for (0..n) |i| {
+            const e: usize = @intFromFloat(idx[i]);
+            cnt[if (e < E) e else 0] += 1;
+        }
+        var acc: usize = 0;
+        const pos = try k.scratch().alloc(usize, E);
+        defer k.scratch().free(pos);
+        for (0..E) |e| {
+            pos[e] = acc;
+            acc += cnt[e];
+        }
+        const raw = k.rig.outputBytes();
+        const off_sidx = 4 * n;
+        const off_inv = 8 * n;
+        const off_ws = 12 * n;
+        for (0..n) |i| {
+            const raw_id: usize = @intFromFloat(idx[i]);
+            const e = if (raw_id < E) raw_id else 0;
+            const dst = pos[e];
+            pos[e] += 1;
+            const got_r = std.mem.readInt(u32, raw[4 * dst ..][0..4], .little);
+            const got_e = std.mem.readInt(u32, raw[off_sidx + 4 * dst ..][0..4], .little);
+            const got_inv = std.mem.readInt(u32, raw[off_inv + 4 * i ..][0..4], .little);
+            const got_w = outAt(k, .f32, off_ws, dst);
+            if (got_r != @as(u32, @intCast(i / K))) return "rows mismatch";
+            if (got_e != @as(u32, @intCast(e))) return "sidx mismatch";
+            if (got_inv != @as(u32, @intCast(dst))) return "inv mismatch";
+            if (@as(f32, @floatCast(got_w)) != @as(f32, @floatCast(wts[i]))) return "ws mismatch";
+        }
+        return null;
+    }
+};
+
+fn rowsK(s: Shape) usize {
+    return s.rows * s.k;
+}
+
+fn registerLossless(set: *kc.Set) !void {
+    try kit.add(set, LosslessWoaBf16, &ll_woa_bf16_l, .{}, .{
+        .name = "dsv41 lossless_woa_bf16 (grouped BF16 NAX SG8)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .nax = true,
+        .served = &.{ .{ .rows = 128, .n = 128, .k = 128 }, .{ .rows = 131, .n = 128, .k = 128 } },
+    });
+    try kit.add(set, LosslessWoaBf16Mgk, &ll_woa_mgk_l, .{}, .{
+        .name = "dsv41 lossless_woa_bf16_mgk (direct [M,G,K] BF16 NAX SG8)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .nax = true,
+        .served = &.{ .{ .rows = 128, .n = 128, .k = 128 }, .{ .rows = 131, .n = 128, .k = 128 } },
+    });
+    try kit.add(set, LosslessLinBf16Sg8, &ll_lin_sg8_l, .{}, .{
+        .name = "dsv41 lossless_lin_bf16_sg8 (dense BF16 NAX SG8)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .nax = true,
+        .served = &.{ .{ .rows = 128, .n = 128, .k = 128 }, .{ .rows = 131, .n = 128, .k = 128 } },
+    });
+    try kit.add(set, LosslessTopK, &ll_topk_l, .{ .tg = 256 }, .{
+        .name = "dsv41 lossless_topk (2-pass 10-bit 4-banked radix top-k)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .f32,
+        .nan = .{ .stated = "a NaN takes its order key's place (positive NaN above +inf, negative below -inf), matching TopK" },
+        .served = &.{ .{ .rows = 2, .n = 512, .k = 4096 }, .{ .rows = 2, .n = 512, .k = 4099 } },
+    });
+    try kit.add(set, LosslessWideReduce1Hc, &ll_wide_red1_hc_l, .{}, .{
+        .name = "dsv41 lossless_wide_reduce_1_hc (vec4 MoE combine + shared + HC expand)",
+        .accum = .f32,
+        .depth = depthK1,
+        .out = .bf16,
+        .served = &.{ .{ .rows = 4, .n = 256, .k = TOPK }, .{ .rows = 17, .n = 256, .k = TOPK } },
+    });
+    try kit.add(set, LosslessMoeSort, &ll_moe_sort_l, .{}, .{
+        .name = "dsv41 lossless_moe_sort (single-TG stable counting sort)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .u32, .count = rowsK }, .{ .elem = .u32, .count = rowsK }, .{ .elem = .u32, .count = rowsK }, .{ .elem = .f32, .count = rowsK } },
+        .served = &.{ .{ .rows = 6, .n = 128, .k = TOPK }, .{ .rows = 17, .n = 384, .k = TOPK } },
+    });
+}
+
 /// Served shapes cut the independent axes (heads, bank rows) to a few where the float64 reference would run for
 /// seconds: each runs the same code at its own index; the reduction axis and the row widths stay the release's.
 pub fn register(set: *kc.Set) !void {
@@ -5044,6 +5540,22 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 17, .n = DIM, .k = TOPK }, .{ .rows = 64, .n = 256, .k = TOPK } },
     });
     try registerBg4(set);
+    try registerLossless(set);
+}
+
+test "kernel contract dsv41 lossless: gates 1-4 pass on all 6 lossless launches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerLossless(&set);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    std.debug.print("SUMMARY lossless contract: {d}/{d} pass gates 1-4 ({d} skipped), {d} problems\n", .{ t.passed, t.kernels, t.skipped, t.problems() });
+    const expected_passed: usize = if (device.naxAvailable()) 6 else 3;
+    try std.testing.expectEqual(expected_passed, t.passed);
+    try std.testing.expectEqual(@as(usize, 6), t.passed + t.skipped);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 
 test "kernel contract dsv41 bg4: gates 1-4 pass on all 8 BG4v3 launches" {
@@ -5077,6 +5589,7 @@ const Shell = struct {
 
     fn init(s: mlx.mlx_stream) !Shell {
         var m: v41.Dsv41Model = undefined;
+        m.lossless = null;
         m.s = s;
         m.cfg = .{};
         m.cfg.hidden_size = DIM;

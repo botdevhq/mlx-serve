@@ -921,6 +921,7 @@ fn astype(sc: *Scope, x: A, dt: mlx.mlx_dtype) !A {
 /// A model with only today's top-k kernel set, enough for `topkRows`.
 fn todayModel() !dsv41.Dsv41Model {
     var m: dsv41.Dsv41Model = undefined;
+    m.lossless = null;
     m.topk_kernel = try dsv41.buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, dsv41.TOPK_SOURCE, dsv41.TOPK_HEADER);
     m.topk_tg = 1024;
     return m;

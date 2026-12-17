@@ -1628,7 +1628,7 @@ pub fn main(init: std.process.Init) !void {
     // In serve mode, check if the port is already in use before loading the model
     // (model loading takes seconds — fail fast instead of wasting time)
     if (serve_mode) {
-        if (portInUse(io, port)) {
+        if (portInUse(io, host, port)) {
             log.err("Port {d} is already in use — another mlx-serve instance may be running.\n", .{port});
             log.err("Stop it first (pkill -f mlx-serve) or use a different port (--port {d}).\n", .{port + 1});
             std.process.exit(1);
@@ -1993,12 +1993,31 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-/// Check if a port is already in use by trying to connect to it.
-fn portInUse(io: std.Io, port: u16) bool {
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
-    const stream = addr.connect(io, .{ .mode = .stream }) catch return false;
-    stream.close(io);
-    return true;
+/// Check if a port is already in use by attempting a local bind instead of an
+/// outbound connect, avoiding false network-outbound alerts in strict sandboxes.
+fn portInUse(io: std.Io, host: []const u8, port: u16) bool {
+    const ip4 = server_mod.parseIp4(host) orelse [4]u8{ 127, 0, 0, 1 };
+    if (comptime @import("builtin").os.tag == .windows) {
+        const addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = ip4, .port = port } };
+        var server = server_mod.listenExclusive(io, addr) catch |err| switch (err) {
+            error.AddressInUse => return true,
+            else => return false,
+        };
+        server.deinit(io);
+        return false;
+    }
+    const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+    const one: c_int = 1;
+    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, &one, @sizeOf(c_int));
+    var sa: std.posix.sockaddr.in = .{
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = @bitCast(ip4),
+    };
+    const rc = std.c.bind(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr.in));
+    if (rc != 0) return std.posix.errno(rc) == .ADDRINUSE;
+    return false;
 }
 
 // GGUF path helpers (`isGgufModelPath` / `resolveGgufFile` /

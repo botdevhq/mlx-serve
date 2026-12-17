@@ -1,8 +1,8 @@
-# botdevhq/mlx-serve (`v26.12.4-botdev.4`)
+# botdevhq/mlx-serve (`v26.12.4-botdev.5`)
 
-`botdevhq` performance fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve) based on upstream `80260274`, adding Apple Silicon Metal 4 multi-stream DeepSeek-V4.1 speedups, DSpark group scheduling fixes, native FITQ 1.0 serving, `v2` (`SWAR-T128`) support, and `v3` (`BG4v3`) 2-tier trellis quantization + RHT-256 INT8 prefill acceleration.
+`botdevhq` performance fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve) based on upstream `80260274`, adding Apple Silicon Metal 4 multi-stream DeepSeek-V4.1 speedups, bit-exact 512 GB Lossless prefill/batch kernels, sandbox-safe port checks, DSpark group scheduling fixes, native FITQ 1.0 serving, `v2` (`SWAR-T128`) support, and `v3` (`BG4v3`) 2-tier trellis quantization + RHT-256 INT8 prefill acceleration.
 
-Setup guide & 1-line agent installer: **[`https://bot.dev/local`](https://bot.dev/local)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
+Setup guide, 660-run prompt study, and 1-line agent installer: **[`https://bot.dev/local`](https://bot.dev/local)** · **[DeepSeek Prompt Guide](https://bot.dev/local/deepseek-prompting)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
 
 ## Verified 256 GB M5 Ultra Results (`v3` vs `v2`, Same Machine & Binary, Prefix-Uncached)
 
@@ -30,6 +30,12 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 
 ## Key Additions Over Upstream `80260274`
 
+- **Bit-exact 512 GB Lossless speedup & sandbox-safe startup (`v26.12.4-botdev.5`):**
+  - Strictly lossless native Metal 4 BF16/FP32 dispatch (`lossless_mlx_serve.metal` + `lossless_dispatch.zig`) for [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless): zero INT8 quantization, fused grouped BF16 `wo_a` / dense NAX GEMM, 2-pass radix top-k, coalesced Engram dequant, fused vec4 wide-reduce + hyper-connection expand, and single-TG counting MoE sort.
+  - Matched warm ABBA on 512 GB M5 Ultra (`0` swapouts, `0.0` max abs logprob diff across all 1,536 probe positions and wide prompts): **`+5.07%`** 129K prefill (`4,811 -> 5,055 tok/s`), **`+2.42%`** 9.5K prefill, **`+1.95%`** 4K/5K prefill, and **`+1.42%`** at 8 concurrent streams (`153.8 -> 156.0 tok/s`).
+  - Verified bit-exact (`0.0` max abs logprob diff across 36,671 entries, `0` swapouts, zero speed regression) on 256 GB `v3` (`BG4v3`).
+  - Replaced outbound TCP `connect()` in `portInUse()` with a local `bind()` on `--host`, eliminating false `network-outbound` alerts under strict macOS sandboxes.
+
 - **Batched multi-stream decode attention (`dec_attn_batched.metal` + `PER_ROW` merge):** Runs up to 8 concurrent sequence states in one partial-attention dispatch per layer, followed by a `PER_ROW` merge inside the layer loop, plus compact tile-dependent probability scratch in `dec_attn.metal` (`6,144 B` at 6 tiles).
 - **Zero-transpose grouped MXFP8 `wo_a` NAX (`dec_wo_a_grp_nax.metal`):** Metal 4 NAX kernel reading `[L, 8, 4096]` directly across the `L=4..17` small-batch window (`SPLIT_K=2`).
 - **Hoisted Engram & fused compression:** Wires `batchedSpanIn`, `compressFused`, batched `ropeTail`/`kvRow`/`ropeQat`, and wide-row `moe_fp4` decode fusion up to 16 rows.
@@ -40,7 +46,7 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
   - New `BG4v3` codebook and wire format (`bg4_v3_mlx_serve.metal` + `bg4_v3_dispatch.zig`): 256-state MSB-first trellis, `PCG64(20261216)` odd multipliers, 5/3-bit byte-split algebraic unpack, single contiguous `[coarse | lane-strided fine]` row buffers, L0 kept fully native (384 MXFP4 experts), and asymmetric 2-tier cold rate dispatch across L1-L39 (`25/35` high tier + `20/30` low tier alongside 88 native MXFP4 hot experts per L1-L39 layer, `212.83 GiB` rounded GPU payload, 468 B delta vs `v2`).
   - **2.20x faster 129K prefill (`6,407.4 tok/s` / `20.12s` TTFT vs `v2`'s `2,912.2 tok/s` / `44.26s` TTFT):** Includes RHT-256 per-row INT8 NAX (`execution_simdgroups<8>` `128x128` dynK GEMM) across dense spine projections (`wq_b`, `wo_b`, `shared_gu`, `engram.wkv`, grouped fused-transpose `wo_a`), pure INT32 `multiply_accumulate` Cold MoE (`qmm_wide_core`), NAX-accelerated `hc_mix` + fused `hc_expand_norm_ss`, and an automatic process-shared `7,920 MiB` `WideReserve` pool (`dsv41_bg4_wide_reserve`, armed on `>= 8192`-row cold chunks and GPU forwards above `4,096` rows; attempts immediate rollback on partial arm failure, checks allocator stats, retries incomplete cleanup, and releases on decode, cancellation/slot release, errors, and teardown) running on the stock `8 GiB` MLX buffer-pool default (`217.08 GiB` wired after NIAH, `+17` load / `+0` NIAH / `+2` run Pageouts, `+68` swapout pages / `1.06 MiB` during NIAH and `+0` thereafter).
   - **+19.2% faster solo decode (`100.76 tok/s` median, `120.84 tok/s` 4K greedy Python code):** Includes 128-bit `uint4` loads, MXFP8 shared and MXFP4 hot loops (one scale FMA per 32 weights after dot products), `PASS=1/4` + `HOT_PASS=1/4` + `SH_PASS=1/4/6` decode dispatch, synchronized fused `bg4_dspark_attn` online-softmax FlashAttention, and fused `ly.q_kv` on DSpark stages.
-  - **Verified quality (`1,470` common valid positions vs historical Original 512 GB reference):** `KL_LB = 0.0270` (`3.78x` vs historical `v1` `0.1022`, `-7.8%` vs historical `v2` `0.0293`, similar to historical FITQ 1.0 `0.0268` on this probe), `#1 TV_LB = 0.0550` (vs historical FITQ 1.0 `0.0552` and `v2` `0.0582`), `Top-1 = 92.18%` (`99.46%` Top-5, `#1` EN & EU Prose/Math `94.04%`), `0/633` (`0.00%`) confident flips; plus `29/29` (`100%`) Top-1 and `0/14` confident flips on long-context `M >= 900` cases vs Wave 1 BF16-spine `v3` (`mean_kl = 0.0119`, `med_kl = 0.0049`; 15 of 29 cases are `L >= 1,024`, INT8-eligible by length, and 14 are `L = 900`).
+  - **Verified quality (`1,470` common valid positions vs Original 512 GB reference):** `KL_LB = 0.0270` (`3.78x` vs historical `v1` `0.1022`, `-7.8%` vs historical `v2` `0.0293`), `TV_LB = 0.0550` (vs `v2` `0.0582`), `Top-1 = 92.18%` (`99.46%` Top-5, EN & EU Prose/Math `94.04%`), `0/633` (`0.00%`) confident flips; plus `29/29` (`100%`) Top-1 and `0/14` confident flips on long-context `M >= 900` cases vs our BF16-spine `v3` baseline (`mean_kl = 0.0119`, `med_kl = 0.0049`; 15 of 29 cases are `L >= 1,024`, INT8-eligible by length, and 14 are `L = 900`).
 
 ## Credits & Attribution
 
@@ -54,7 +60,7 @@ Applies to all `DeepSeek-V4.1-Flash-1214` builds (`512 GB Lossless`, `256 GB v3`
 - **Coding, debugging, architecture:** set `reasoning_effort: "high"` (or `--thinking high`) + the 35-word prompt below (on live `256 GB v2` 8-task suite: `8/8` pass in `256.2s` vs `405.4s`, `1.58x` faster, `-43.5%` reasoning tokens; on the `v2` 6-prompt blind study: `#1` at `8.52/10` across 3 blind judges).
 - **Faster everyday turns & simpler edits:** set `reasoning_effort: "medium"` (or `--thinking medium`) + the 35-word prompt below (passed `8/8` on `v2` in `274.4s` and `8/8` on an earlier `v3` 8-task run in `255.6s`; in the `v2` 6-prompt blind study, `medium + concise` ranked `#2` at `8.18/10` with `-62%` reasoning tokens relative to unguided `high` baseline).
 
-*Setup guide and DeepSeek-V4.1 thinking-budget study & `pi` plugin: [`https://bot.dev/local`](https://bot.dev/local).*
+*Setup guide, 660-run DeepSeek-V4.1 prompt study, and `pi` plugin (`botdevhq/pi-deepseek-flash`): [`https://bot.dev/local/deepseek-prompting`](https://bot.dev/local/deepseek-prompting).*
 
 Recommended system prompt (credit [@CK2084](https://x.com/CK2084/status/2132928172266270733)):
 
