@@ -15,6 +15,8 @@ const env = @import("../../env.zig");
 const kernels = @import("../../mlx/kernels.zig");
 const kernelSource = kernels.source;
 const swar128 = @import("swar_t128_dispatch.zig").Backend(mlx, @This(), kernelSource("plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal"));
+pub const BG4_BUNDLE = kernelSource("plugins/deepseek_v41/kernels/bg4_v3_mlx_serve.metal");
+const bg4v3 = @import("bg4_v3_dispatch.zig").Backend(mlx, @This(), BG4_BUNDLE);
 pub const swar_fp4_header = dkern.moe_fp4.HEADER;
 const mlx = @import("../../mlx/ffi.zig");
 const resident = @import("../../sdk/weights/resident.zig");
@@ -407,7 +409,7 @@ pub const Bank = struct {
 /// a command buffer for each bound array's size, and a whole bank forced a
 /// commit at every kernel.
 /// `ext`: banks (w1, w3, w2) an outside quant plugin loaded and runs (the DSpark stages'); the MLX banks are then unset.
-pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null, swar: ?swar128.Layer = null };
+pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null, swar: ?swar128.Layer = null, bg4: ?bg4v3.Layer = null };
 pub const Layer = struct {
     attn_norm: A,
     ffn_norm: A,
@@ -598,15 +600,21 @@ pub const Dsv41Model = struct {
     /// Calibration: the stream entering each layer of every prompt pass (`abl.StreamTap`), the plugin's; null = none.
     stream_tap: ?*abl.StreamTap = null,
     swar: ?swar128.Kernels = null,
+    bg4: ?bg4v3.Kernels = null,
+    active_slot: u32 = 0,
+    ahead_next: ?struct { at: usize, len: usize, ids: []u32, span: usize } = null,
 
     fn dropAhead(self: *Dsv41Model) void {
         if (self.ahead) |a| a.finish();
         self.ahead = null;
+        if (self.ahead_next) |an| self.gpa.free(an.ids);
+        self.ahead_next = null;
     }
 
     pub fn deinit(self: *Dsv41Model) void {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
+        bg4WideReserveArm(false);
         if (self.dec_state) |*st| st.deinit();
         self.dropAhead();
         self.gpa.free(self.prompt);
@@ -648,6 +656,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
         if (self.swar) |k| k.deinit();
+        if (self.bg4) |k| k.deinit();
         gtwin.deinit();
         self.freeQuant();
         freeRegions(self);
@@ -1409,6 +1418,9 @@ fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
 fn loadExperts(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize, n_experts: usize, inter: usize) !Experts {
     const d = m.cfg.hidden_size;
     if (comptime std.mem.eql(u8, pfx, "layers")) {
+        if (m.bg4 != null) {
+            if (try bg4v3.load(m, w, li)) |b| return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none }, .bg4 = b };
+        } else if (getOpt(w, "layers.{d}.ffn.experts.bg4_meta", .{li}) != null) return error.Bg4ConfigMissing;
         if (m.swar != null) {
             if (try swar128.load(m, w, li)) |b| return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none }, .swar = b };
         } else if (getOpt(w, "layers.{d}.ffn.experts.swar_layout", .{li}) != null) return error.SwarConfigMissing;
@@ -1556,12 +1568,29 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
         ly.shared[0] = .{ .w = none };
         ly.shared[1] = .{ .w = none };
     }
-    // DSpark's stages also project a window row alone (`kvRow`).
-    if (trunk_li != null) if (try fuseRows(m, w, ly.wq_a, ly.wkv, 0)) |f| {
+    // Fuse wq_a + wkv -> q_kv on BOTH trunk layers and DSpark stages (enables dec_in_proj on stages!).
+    // For DSpark stages, keep ly.wkv as a zero-copy row slice of q_kv so commitMain still projects wkv alone.
+    if (try fuseRows(m, w, ly.wq_a, ly.wkv, 0)) |f| {
         ly.q_kv = f;
         ly.wq_a = .{ .w = none };
-        ly.wkv = .{ .w = none };
-    };
+        if (trunk_li == null) {
+            const q_lo = ci(c.dsv4_q_lora_rank);
+            const q_hi = ci(c.dsv4_q_lora_rank + c.head_dim);
+            var wkv_s: Lin = .{ .w = none, .qp = f.qp };
+            inline for (.{ "w", "s", "b" }) |fld| {
+                const src_a = @field(f, fld);
+                if (src_a.ctx != null) {
+                    const sh = mlx.getShape(src_a);
+                    var sl = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_slice(&sl, src_a, &[_]c_int{ q_lo, 0 }, 2, &[_]c_int{ q_hi, sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, m.s));
+                    @field(wkv_s, fld) = try m.own(sl);
+                }
+            }
+            ly.wkv = wkv_s;
+        } else {
+            ly.wkv = .{ .w = none };
+        }
+    }
     return ly;
 }
 
@@ -2109,7 +2138,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         sliced.dsv4_o_groups /= t.size;
     }
     const cfg = &sliced;
-    if (cfg.dsv41_swar.rates[0] != 0 and (opts.tp != null or opts.pair != null or opts.quant != null or
+    if ((cfg.dsv41_swar.rates[0] != 0 or cfg.dsv41_bg4.enabled()) and (opts.tp != null or opts.pair != null or opts.quant != null or
         opts.streamed_experts or !mlx.streamIsGpu(s) or !mlx.metalKernelsAvailable())) return error.UnsupportedSwarBackend;
     const m = try gpa.create(Dsv41Model);
     errdefer gpa.destroy(m);
@@ -2208,8 +2237,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
         if (m.swar) |k| k.deinit();
+        if (m.bg4) |k| k.deinit();
     }
     if (cfg.dsv41_swar.rates[0] != 0) m.swar = try swar128.Kernels.init(cfg.dsv41_swar, device.naxAvailable());
+    if (cfg.dsv41_bg4.enabled()) m.bg4 = try bg4v3.Kernels.init(cfg.dsv41_bg4, device.naxAvailable());
     if (device.naxAvailable() and mlx.metalKernelsAvailable()) {
         m.idx_nax_kernel = try buildIdxNaxKernel();
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
@@ -2416,7 +2447,8 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     // SWAR holds gathered inputs, rotations, joined outputs, quantized operands,
     // scales and the route plan through the wide call (fused inverse+reduce drops
     // the 6*D inverse gather and f32 widening buffers).
-    const swar_bytes: u64 = if (@hasField(@TypeOf(config.*), "dsv41_swar") and config.dsv41_swar.rates[0] != 0)
+    const swar_bytes: u64 = if ((@hasField(@TypeOf(config.*), "dsv41_swar") and config.dsv41_swar.rates[0] != 0) or
+        (@hasField(@TypeOf(config.*), "dsv41_bg4") and config.dsv41_bg4.enabled()))
         (c + 31) * config.num_experts_per_tok * (7 * d + 5 * config.moe_intermediate_size + 512)
     else
         0;
@@ -3186,7 +3218,7 @@ fn probeHcFuse(gpa: std.mem.Allocator, m: *const Dsv41Model) !void {
     try evalAll(&.{ a.z, a.n.h, a.h2, a.n.sp.comb, f.h, f.x1, g.h, g.carrier });
 }
 /// The hc split of the mixes `z` (`HC_SPLIT_SOURCE`, hc_norm's split statements): pre, post and comb of every row.
-fn hcSplitWide(sc: *Scope, m: *const Dsv41Model, z: A, eps: A) !Split {
+pub fn hcSplitWide(sc: *Scope, m: *const Dsv41Model, z: A, eps: A) !Split {
     const L = dim(z, 0);
     const nh = m.cfg.dsv4_hc_mult;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -3294,6 +3326,9 @@ pub fn hcExpandNormLaunch(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *con
 /// one launch (`hcMixNormFused`, unless hc_fuse.zig's kernels were refused at load).
 fn attnHcWide(sc: *Scope, m: *const Dsv41Model, x: A, pres: A, ly: *const Layer, w2: ?A) !struct { pa: Normed, hp: A } {
     const eps = try hcEps(sc, m);
+    if (w2 == null and m.bg4 != null) if (try bg4v3.hcMixNormNax(sc, m, x, pres, &ly.hc_attn, ly.attn_norm, eps)) |pa| {
+        return .{ .pa = pa, .hp = none };
+    };
     if (hcf_k != null) {
         const r = try hcMixNormFused(sc, m, x, pres, &ly.hc_attn, ly.attn_norm, w2, eps);
         return .{ .pa = r.n, .hp = r.h2 };
@@ -4122,16 +4157,141 @@ pub fn qkvProjWith(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, x: 
     return ropeProj(sc, m, ly, periods, rows, pos);
 }
 
+pub const Bg4WideReserveCtrl = struct {
+    armed: bool = false,
+    owner_slot: u32 = 0,
+    api: ?mlx.WideReserve = null,
+    probed: bool = false,
+    warned_missing: bool = false,
+
+    fn ensureApi(self: *Bg4WideReserveCtrl, warn_on_missing: bool) ?mlx.WideReserve {
+        if (!self.probed) {
+            self.api = mlx.WideReserve.lookup();
+            self.probed = true;
+        }
+        const wr = self.api orelse {
+            if (warn_on_missing and !self.warned_missing) {
+                self.warned_missing = true;
+                log.warn("[dsv41] BG4v3 wide reserve symbols unavailable; falling back to standard MLX allocator\n", .{});
+            }
+            return null;
+        };
+        return wr;
+    }
+
+    pub fn armFor(self: *Bg4WideReserveCtrl, slot: u32) void {
+        const wr = self.ensureApi(true) orelse return;
+        if (self.armed) {
+            if (slot != 0) self.owner_slot = slot;
+            return;
+        }
+        const MiB: usize = 1 << 20;
+        // 7,920 MiB (32 buffers, floor 32 MiB): wide prefill pool outside MLX gc_limit_ (bursts/misses fall back cleanly to MLX allocator).
+        const sizes = [_]usize{
+            528 * MiB, 528 * MiB, 528 * MiB, 528 * MiB,
+            336 * MiB, 336 * MiB, 336 * MiB, 336 * MiB, 336 * MiB, 336 * MiB, 336 * MiB,
+            256 * MiB, 256 * MiB, 256 * MiB, 256 * MiB, 256 * MiB, 256 * MiB,
+            192 * MiB, 192 * MiB, 192 * MiB, 192 * MiB, 192 * MiB, 192 * MiB, 192 * MiB,
+            96 * MiB,  96 * MiB,  96 * MiB,  96 * MiB,
+            48 * MiB,  48 * MiB,  48 * MiB,  48 * MiB,
+        };
+        const rc = wr.arm(32 * MiB, &sizes, sizes.len);
+        const st = wr.stats();
+        if (rc == 0) {
+            self.armed = true;
+            self.owner_slot = slot;
+            log.info("[dsv41] BG4v3 wide reserve armed: {d} buffers, {d} MiB (floor {d} MiB)\n", .{ st.buffers, st.bytes >> 20, st.floor >> 20 });
+        } else {
+            log.warn("[dsv41] BG4v3 wide reserve arm failed (rc={d}, partial buffers={d}, bytes={d} MiB); rolling back\n", .{ rc, st.buffers, st.bytes >> 20 });
+            const rrc = wr.arm(0, null, 0);
+            const rst = wr.stats();
+            if (rrc == 0 and rst.floor == 0 and rst.buffers == 0 and rst.bytes == 0) {
+                self.armed = false;
+                self.owner_slot = 0;
+            } else {
+                // Retain cleanup obligation so later disarm or model teardown retries zero-floor release.
+                self.armed = true;
+                self.owner_slot = 0;
+                log.warn("[dsv41] BG4v3 wide reserve rollback incomplete (rc={d}, floor={d}, buffers={d}, bytes={d} MiB); retaining cleanup obligation\n", .{ rrc, rst.floor >> 20, rst.buffers, rst.bytes >> 20 });
+            }
+        }
+    }
+
+    pub fn disarm(self: *Bg4WideReserveCtrl) void {
+        const wr = self.ensureApi(false) orelse return;
+        const st = wr.stats();
+        const allocator_active = st.floor != 0 or st.buffers != 0 or st.bytes != 0;
+        if (!self.armed and !allocator_active) {
+            self.owner_slot = 0;
+            return;
+        }
+        log.info("[dsv41] BG4v3 wide reserve disarm: hits={d} misses={d} miss_MB={d}\n", .{ st.hits, st.misses, st.miss_bytes >> 20 });
+        const rc = wr.arm(0, null, 0);
+        const rst = wr.stats();
+        if (rc == 0 and rst.floor == 0 and rst.buffers == 0 and rst.bytes == 0) {
+            self.armed = false;
+            self.owner_slot = 0;
+        } else {
+            self.armed = true;
+            self.owner_slot = 0;
+            log.warn("[dsv41] BG4v3 wide reserve disarm failed (rc={d}, floor={d}, buffers={d}, bytes={d} MiB); retaining cleanup obligation\n", .{ rc, rst.floor >> 20, rst.buffers, rst.bytes >> 20 });
+        }
+    }
+
+    pub fn set(self: *Bg4WideReserveCtrl, arm: bool) void {
+        if (arm) self.armFor(0) else self.disarm();
+    }
+
+    /// Release the reserve when the owning slot exits (cancelled or finished) or when no live slots remain,
+    /// while preserving an active reservation owned by a different live slot between prefill chunks.
+    pub fn releaseSlot(self: *Bg4WideReserveCtrl, slot: u32, any_live_remaining: bool) void {
+        if (slot != 0 and self.owner_slot != 0 and self.owner_slot != slot and any_live_remaining) return;
+        self.disarm();
+    }
+};
+
+/// Process-wide single controller across all `-Dunits` translation units for the process-wide MLX Metal reserve.
+pub const bg4WideReserve_shared = @import("../../sdk/util/shared.zig").Shared(Bg4WideReserveCtrl, "dsv41_bg4_wide_reserve", .{}, @This());
+
+pub fn bg4WideReserveCtrlPtr() *Bg4WideReserveCtrl {
+    return bg4WideReserve_shared.get();
+}
+
+/// Pre-mapped Metal buffer reserve outside MLX's gc_limit_ / buffer_cache_ for resident BG4v3 wide prefill.
+/// Prevents Metal buffer alloc/free/residency-erase storms when resident weights sit near 0.95 * working_set.
+pub fn bg4WideReserveArmFor(slot: u32) void {
+    bg4WideReserve_shared.get().armFor(slot);
+}
+
+pub fn bg4WideReserveArm(arm: bool) void {
+    bg4WideReserve_shared.get().set(arm);
+}
+
+pub fn bg4WideReserveReleaseSlot(slot: u32, any_live_remaining: bool) void {
+    bg4WideReserve_shared.get().releaseSlot(slot, any_live_remaining);
+}
+
+pub fn bg4WideReserveIsArmed() bool {
+    return bg4WideReserve_shared.get().armed;
+}
+
+fn bg4Lin(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
+    if (m.bg4 != null) if (try bg4v3.linearMxfp8(sc, m, l, x)) |y| return y;
+    return l.apply(sc, x);
+}
+
 /// `qkvProj` before the rope: the query heads `[L, H, hd]`, the window row unnormed, the query latent.
 pub fn qkvRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
     const c = &m.cfg;
     const qa, const kv = if (ly.q_kv) |*f| blk: {
-        const y = try f.apply(sc, x);
+        // Bypass MLX BF16 N=1792 tile quirk (55 -> 91 TFLOP/s) on wide prefill via lossless FP16 input cast.
+        const use_f16 = m.bg4 != null and dim(x, 0) >= 1024 and m.act == .bfloat16 and mlx.mlx_array_dtype(x) == .bfloat16 and f.s.ctx != null and f.qp.mode == .mxfp8;
+        const y = if (use_f16) try sc.astype(try f.apply(sc, try sc.astype(x, .float16)), m.act) else try bg4Lin(sc, m, f, x);
         const n = dim(y, -1);
         break :blk .{ try sc.slice(y, -1, 0, n - c.head_dim), try sc.slice(y, -1, n - c.head_dim, n) };
-    } else .{ try ly.wq_a.apply(sc, x), try ly.wkv.apply(sc, x) };
+    } else .{ try bg4Lin(sc, m, &ly.wq_a, x), try bg4Lin(sc, m, &ly.wkv, x) };
     const qr = try sc.rms(qa, ly.q_norm, c.rms_norm_eps);
-    const qb = try ly.wq_b.apply(sc, qr);
+    const qb = try bg4Lin(sc, m, &ly.wq_b, qr);
     return .{ .q = try sc.reshape(qb, &.{ ci(dim(x, 0)), -1, ci(c.head_dim) }), .kv = kv, .qr = qr };
 }
 
@@ -4182,9 +4342,9 @@ pub fn attnOutRoped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: A) !A {
         return ly.wo_b.apply(sc, oa);
     }
     if (m.dec.wo_a_grp) |k| if (try dkern.wo_a.runGroupedNax(sc, k, m.act, try sc.reshape(r, &.{ ci(L), ci(og), -1 }), &ly.wo_a)) |oa| {
-        return ly.wo_b.apply(sc, oa);
+        return bg4Lin(sc, m, &ly.wo_b, oa);
     };
-    return ly.wo_b.apply(sc, try attnOutA(sc, m, ly, try sc.transpose(try sc.reshape(r, &.{ ci(L), ci(og), -1 }), &.{ 1, 0, 2 }), null)); // [og, L, in]
+    return bg4Lin(sc, m, &ly.wo_b, try attnOutA(sc, m, ly, try sc.transpose(try sc.reshape(r, &.{ ci(L), ci(og), -1 }), &.{ 1, 0, 2 }), null)); // [og, L, in]
 }
 
 /// The grouped `wo_a` of heads already grouped and inverse-roped `[og, L, in]`: `[L, og * o_lora]` in `m.act`.
@@ -4492,6 +4652,7 @@ pub const MOE_DN_INS = [_][*:0]const u8{ "x", "w", "scales", "biases", "sw", "ss
 /// with `sp`, the new stream `hcExpand` returns; null where they do not apply
 /// (rows, formats, an f32 stream).
 pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, x1: A, sp: *const Split) !?A {
+    if (ly.experts.bg4) |*b| return bg4v3.ffnDecode(sc, m, ly, b, h, idx, wts, x1, sp);
     if (ly.experts.swar) |*b| return swar128.ffnDecode(sc, m, ly, b, h, idx, wts, x1, sp);
     if (ly.experts.down.qp.mode == .fitq) return null;
     if (ly.experts.gate.qp.mode == .gguf) return ffnDecodeGguf(sc, m, ly, h, idx, wts, x1, sp);
@@ -4632,6 +4793,7 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 }
 
 pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+    if (ly.experts.bg4) |*b| return bg4v3.routed(sc, m, b, x, idx, wts);
     if (ly.experts.swar) |*b| return swar128.routed(sc, m, b, x, idx, wts);
     const L = dim(x, 0);
     const k = dim(idx, 1);
@@ -4903,13 +5065,17 @@ fn slotWide(sc: *Scope, m: *const Dsv41Model, src: streamed.Routed, li: usize, x
 
 /// The fused gate/up bank's weighted products with clamped SwiGLU in one NAX kernel (`[n, 1, inter]`), or null
 /// where it does not serve (no fused bank, a limit that is not a whole number).
-fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
-    const gu = e.gu orelse return null;
+pub fn sortedGateUpPaired(sc: *Scope, m: *const Dsv41Model, gu: *const Bank, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
     const lim = m.cfg.dsv4_swiglu_limit;
     if (!(gu.qp.mode == .affine or gu.qp.mode.isFp4()) or gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
     const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
     const y = (try gather_nax.sortedGateUpFusedWeighted(x3, rows, gu.w, gu.s, gu.b, sidx, sigtab, w_sorted, @intFromFloat(lim), gu.qp.bits, gu.qp.group_size, gu.qp.mode.isFp4(), true, sc.s)) orelse return null;
     return try sc.keep(y);
+}
+
+fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
+    const gu = e.gu orelse return null;
+    return sortedGateUpPaired(sc, m, &gu, x3, rows, sidx, w_sorted);
 }
 
 /// A sorted gather of `b` for rows `idx` (one run per expert) on the NAX port where it serves the bank
@@ -4961,6 +5127,7 @@ pub fn flatKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, s
 /// the n = L k pairs sorted by expert so each bank streams once, gate+up and down as sorted gathers
 /// (`sortedBank`), the SwiGLU x weight and the unsort + k-sum + shared add one kernel each.
 fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
+    if (ly.experts.bg4) |*b| return bg4v3.routedWithShared(sc, m, b, x, idx, wts, sh);
     if (ly.experts.swar) |*b| return addShared(sc, m, try swar128.routed(sc, m, b, x, idx, wts), sh);
     const L = dim(x, 0);
     const k = dim(idx, 1);
@@ -5075,7 +5242,7 @@ pub fn withShared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A
 pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     // A prompt's rows take the routed experts' activation kernel (weight 1): one pass, not the f32 op chain's five.
     if (ly.shared_gu) |*gu| if (dim(x, 0) > region_rows and mlx.streamIsGpu(sc.s)) {
-        const y = try gu.apply(sc, x);
+        const y = try bg4Lin(sc, m, gu, x);
         const L = dim(y, 0);
         const n = dim(y, -1) / 2;
         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
@@ -5242,6 +5409,16 @@ fn moeLast(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
 /// place (the kernel's write-into twin) and returned as its published alias.
 fn moeExpand(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A, x1: A, sf: *const Split, early: Early, into: bool) !?A {
     if (li >= m.n_layers) return null;
+    if (m.streamed == null and m.tp == null and m.bg4 != null and m.ablation == null and dim(x, 0) > region_rows) {
+        const ly = &m.layers[li];
+        if (ly.experts.bg4) |*b| {
+            const r = try route(sc, m, ly, x, img);
+            const sy = try shared(sc, m, ly, x);
+            return try bg4v3.routedWideWithSharedHc(sc, m, b, x, r.idx, r.wts, sy, x1, sf);
+        }
+        // Keep Layer 0 on exact BF16 native MXFP4 gather_qmm to preserve sensitive input-layer outliers!
+        return null;
+    }
     const src = m.streamed orelse return null;
     const f = src.source_expand orelse return null;
     const ly = &m.layers[li];
@@ -5319,7 +5496,11 @@ fn routedOutside(sc: *Scope, m: *const Dsv41Model, e: *const [3]outside.Weight, 
 /// Under an ablation the value loses the pass's direction first (`abl.ablateValue`).
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
     const pt = if (FitqProf.active) FitqProf.nowNs() else 0;
-    const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
+    const x_act = try sc.astype(rows, m.act);
+    const kv = if (m.bg4 != null and dim(x_act, 0) >= 1024)
+        (try bg4v3.linearMxfp8(sc, m, &e.wkv, x_act)) orelse try engramWkv(sc, e, x_act)
+    else
+        try engramWkv(sc, e, x_act);
     const res = if (mlx.streamIsGpu(sc.s))
         (if (m.ablation) |ab| try engramGateAbl(sc, m, e.qk, x, kv, ab) else try engramGate(sc, m, e.qk, x, kv))
     else
@@ -5776,6 +5957,10 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
         pre.* = p[1];
         var sh_out: [1]A = undefined;
         try runRegion(sc, m, li, .ffn_shared, &.{p[4]}, &sh_out);
+        if (m.layers[li].experts.bg4) |*bb| {
+            const sp_ffn: Split = .{ .pre = p[1], .post = p[2], .comb = p[3] };
+            if (try bg4v3.routedWithSharedHc(sc, m, bb, p[4], p[5], p[6], sh_out[0], p[0], &sp_ffn)) |fused_out| return fused_out;
+        }
         if (m.layers[li].experts.swar) |*sb| {
             const sp_ffn: Split = .{ .pre = p[1], .post = p[2], .comb = p[3] };
             if (try swar128.routedWithSharedHc(sc, m, sb, p[4], p[5], p[6], sh_out[0], p[0], &sp_ffn)) |fused_out| return fused_out;
@@ -5951,7 +6136,17 @@ fn engramPrefetch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, tables: []
     }
     const ahead_spec: engram.Prefetch.Spec = .{ .at = p1, .len = w, .ids = next };
     if (adopted) |a| {
-        if (next.len > 0) m.ahead = try engram.Prefetch.start(gpa, tables, &.{ahead_spec}, hs.cols(), span);
+        if (next.len > 0) {
+            if (m.bg4 != null) {
+                // Defer spawning next chunk's 20 SSD threads until this chunk's last Engram layer finishes reading,
+                // preventing 40 competing NVMe threads from stalling L1/L14 while still overlapping with L14..L19!
+                const duped = try m.gpa.dupe(u32, next);
+                if (m.ahead_next) |old| m.gpa.free(old.ids);
+                m.ahead_next = .{ .at = p1, .len = w, .ids = duped, .span = span };
+            } else {
+                m.ahead = try engram.Prefetch.start(gpa, tables, &.{ahead_spec}, hs.cols(), span);
+            }
+        }
         a.waited_ms = 0;
         return a;
     }
@@ -6090,11 +6285,15 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         eng_ids = try engramIds(m, gpa, st, ids.host, images);
         if (eng_on) prefetch = try engramPrefetch(m, gpa, st, eng_tables, ids.host, eng_ids, span, images);
     }
-    // scratch_x1.zig: the prompt's regions let go before a decode forward.
-    if (L <= region_rows) sx1.releaseAll();
-    // the ring's regions let go before the phase change too, so its synchronize and clearCache take them
-    // (not decode's capped cache).
-    if (L <= region_rows) sat.releaseAll();
+    // Release prompt regions and BG4v3 WideReserve immediately when entering decode (frees 7.5 GiB for decode/admission!).
+    if (L <= region_rows) {
+        sx1.releaseAll();
+        sat.releaseAll();
+        bg4WideReserveArm(false);
+    } else if (L > 4096 and m.bg4 != null and m.streamed == null and mlx.streamIsGpu(m.s)) {
+        bg4WideReserveArmFor(m.active_slot);
+    }
+    errdefer bg4WideReserveArm(false);
     if (m.streamed) |src| try src.phase(promptPhase(L, c.num_experts_per_tok, src.decode_ids));
     if (ids == .gpu) {
         const tv = mlx.mlx_vector_array_new_value(ids.gpu);
@@ -6627,8 +6826,8 @@ pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen
 /// `next_wide`: layer `li + 1` runs wide over the same spans next (next-layer staging predicts it here); `prev_wide`:
 /// layer `li - 1` ran wide over them just before (and predicted this one).
 fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, next_wide: bool, prev_wide: bool) !void {
-    // The kept projection outputs: the last wide layer's kept projection outputs to MLX's cache, for this layer's.
-    tkeep.release();
+    // The kept projection outputs: skip when WideReserve owns large buffers (prevents gc_limit_ trim storms!).
+    if (!bg4WideReserveIsArmed()) tkeep.release();
     // scratch_attn.zig: the layer's attention spans on the ring (a streamed wide prompt layer on the GPU).
     _ = try sat.layerBegin(m.attn_gather != null and m.streamed != null and mlx.streamIsGpu(m.s), sp.span, m.cfg.num_attention_heads, m.cfg.sliding_window + m.cfg.dsv4_index_topk);
     defer sat.layerEnd();
@@ -6638,14 +6837,15 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     defer sc.deinit();
     const parts = try gpa.alloc(A, n_spans);
     defer gpa.free(parts);
-    try batchedSpanIn(&sc, m, gpa, sp, li, parts);
+    var eng_whole: A = none;
+    try batchedSpanInEx(&sc, m, gpa, sp, li, parts, &eng_whole);
     // The last wide layer's whole stream and mix when every span still holds its rows of them (this layer writes no
     // Engram rows, and nothing replaced a span since): the same words, no copy.
     const whole = sp.whole.len == 2 and sp.whole[0].ctx != null and (for (parts, sp.xs) |p, sx| {
         if (p.ctx != sx.ctx) break false;
     } else true);
-    const x = if (whole) sp.whole[0] else try sc.concat(parts, 0);
-    const pres = if (whole) sp.whole[1] else try sc.concat(sp.pres, 0);
+    const x = if (eng_whole.ctx != null) eng_whole else if (whole) sp.whole[0] else try sc.concat(parts, 0);
+    const pres = if (sp.whole.len == 2 and sp.whole[1].ctx != null and (whole or eng_whole.ctx != null)) sp.whole[1] else try sc.concat(sp.pres, 0);
     // The attention-side mix first, and the read-ahead's prediction from one more pass of its
     // norm kernel under the FFN's norm (the same collapse of the same rows with the same previous mix), not the op chain.
     // The attention's input is the same kernels' over the same arrays; only the predicted experts may round apart.
@@ -6672,11 +6872,18 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     defer gpa.free(heads);
     var n_heads: usize = 0;
     const og: c_int = @intCast(m.cfg.dsv4_o_groups);
-    // The chunk's spans share one dequantized `wo_a` (`DENSE_ROWS`).
+    // Pack MXFP8 wo_a once per layer into RHT-256 INT8 (32 MiB, half of BF16 dense!) for 1x8192 sg8 fused-transpose GEMM.
+    var woa_i8: ?[2]A = null;
+    if (m.bg4 != null and m.tp == null and ly.wo_a.s.ctx != null and ly.wo_a.ext == null and ly.wo_a.qp.mode == .mxfp8 and sp.L >= 1024) {
+        woa_i8 = try bg4v3.packWoaMxfp8(&sc, m, &ly.wo_a);
+    }
     var woa_dense = none;
+    if (woa_i8 == null and ly.wo_a.s.ctx != null and ly.wo_a.ext == null and ly.wo_a.qp.mode != .fitq and sp.L >= DENSE_ROWS) {
+        woa_dense = try ly.wo_a.dense(&sc, m.act);
+    }
     // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
     // (`woaRun`); a run of one span is the span-by-span path.
-    const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else if (ly.wo_a.s.ctx == null and ly.wo_a.qp.mode != .fitq) @min(n_spans, 8) else 1;
+    const run: usize = if (woa_i8 != null) @min(n_spans, 32) else if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else if (ly.wo_a.qp.mode != .fitq and (ly.wo_a.s.ctx == null or (m.bg4 != null and woa_dense.ctx != null))) @min(n_spans, 8) else 1;
     const run_heads = try gpa.alloc(A, run);
     defer gpa.free(run_heads);
     var in_run: usize = 0;
@@ -6747,8 +6954,11 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                 if (r_region) |rg| _ = try run_scope.?.keep(rg);
                 heads[n_heads] = if (r_region != null)
                     try sc.keep(try attnOutARun(&run_scope.?, m, ly, r_region.?))
-                else
-                    try sc.keep(try woaRun(&run_scope.?, m, ly, run_heads[0..in_run]));
+                else if (woa_i8) |pw| blk: {
+                    const ob = if (in_run == 1) run_heads[0] else try run_scope.?.concat(run_heads[0..in_run], 1);
+                    break :blk try sc.keep(run_scope.?.out((try bg4v3.woaGroupedI8(&run_scope.?, m, ob, pw)) orelse try attnOutA(&run_scope.?, m, ly, ob, null)));
+                } else
+                    try sc.keep(try woaRun(&run_scope.?, m, ly, run_heads[0..in_run], if (woa_dense.ctx != null) woa_dense else null));
                 if (r_region != null) try sat.headsReleased(heads[n_heads]);
                 n_heads += 1;
                 in_run = 0;
@@ -6777,12 +6987,18 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             }
         }
     }
-    const y = try abl.ablate(&sc, m, if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(&sc, try sc.concat(heads[0..n_heads], 0)));
+    const oa_all = if (n_heads == 1) heads[0] else try sc.concat(heads[0..n_heads], 0);
+    const y = try abl.ablate(&sc, m, if (m.tp != null) oa_all else try bg4Lin(&sc, m, &ly.wo_b, oa_all));
     // scratch_x1.zig: the streams after the attention into the prompt's x1 region (a streamed bank runs one MoE
     // group, so that group's output is the region's last reader's). Not under an ablation: the FFN's output is then
     // ablated against x1 after the call that would end the region's reads.
     const x1_scratch = m.streamed != null and sp.L >= scratch_rows and mlx.streamIsGpu(m.s) and m.ablation == null;
-    const pf = if (x1_scratch) try hcExpandPreNormScratch(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm) else try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    const pf = if (x1_scratch)
+        try hcExpandPreNormScratch(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm)
+    else if (m.bg4 != null and m.ablation == null)
+        (try bg4v3.hcExpandPreNormNax(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm)) orelse try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm)
+    else
+        try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
     // A streamed bank reads each layer's experts once per call: one MoE over all of its rows.
     const group = if (m.streamed != null) n_spans else @max(1, m.moe_rows / sp.span);
     var k0: usize = 0;
@@ -6829,10 +7045,8 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         // previous streams, so the new ones take their place in the live set.
         if (k1 == n_spans) try asyncEvalAll(&.{xg});
     }
-    // The kept projection outputs: the attention projections' large outputs (evaluated by the routed call) kept past
-    // the teardown for the next wide layer of the pass: `wq_b`'s heads first, the attention norm's rows, the roped
-    // tail.
-    tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+    // The kept projection outputs: skip when WideReserve owns large buffers.
+    if (!bg4WideReserveIsArmed()) tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
 }
 
 /// Whether a wide layer's indexer row-shards spans across TP ranks (`p0 >= igroup.sp_auto_p0`, NAX GPUs only).
@@ -6953,8 +7167,8 @@ fn attnOutARun(sc: *Scope, m: *Dsv41Model, ly: *const Layer, x: A) !A {
 }
 /// One run's `wo_a` over its spans' grouped heads `parts` (`[og, rows_k, in]` each), their rows joined
 /// (`[og, rows, in]`) through one `attnOutA`: `[rows, og * o_lora]` in `m.act`. A handle the caller frees.
-fn woaRun(sc: *Scope, m: *Dsv41Model, ly: *const Layer, parts: []const A) !A {
-    return sc.out(try attnOutA(sc, m, ly, try sc.concat(parts, 1), null));
+fn woaRun(sc: *Scope, m: *Dsv41Model, ly: *const Layer, parts: []const A, dense_wo_a: ?A) !A {
+    return sc.out(try attnOutA(sc, m, ly, try sc.concat(parts, 1), dense_wo_a));
 }
 
 /// A streamed prompt call's routes of layer `li` predicted before its attention (the FFN's input taken as the stream
@@ -7340,6 +7554,7 @@ fn newGen(m: *Dsv41Model) void {
 
 /// `extend` with every row's logits (a verify block), taking the armed snapshot on the way.
 pub fn extendAllResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32) !A {
+    errdefer bg4WideReserveArm(false);
     try snapshotIfDue(m);
     const st = &m.dec_state.?;
     if (st.snap_at) |at| if (at > st.n and at < st.n + ids.len) {
@@ -7904,6 +8119,7 @@ fn canEncodeChunk(m: *const Dsv41Model, st: *const State, ids: []const u32, visi
 /// via `Want.encode` whenever all safety invariants hold (preserving `extendCold`'s `leadRows` split on cold chunks
 /// with Engram so SSD read-ahead still overlaps chunk 0), falling back to `extendResumable` otherwise.
 pub fn extendEncodeResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32, vision: ?VisionRows, rem_hint: ?usize) !A {
+    errdefer bg4WideReserveArm(false);
     try snapshotIfDue(m);
     const st = &m.dec_state.?;
     if (canEncodeChunk(m, st, ids, vision, rem_hint)) {
@@ -7923,6 +8139,10 @@ const LEAD_MIN: usize = 4096;
 /// `extendIds` of a prompt chunk for `want` (`.last` or `.encode`), its lead (`leadRows`) run first without the
 /// decoder's replay, which the rest of the chunk makes at its own end when `want == .last`.
 fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, vision: ?VisionRows) !A {
+    if (ids.len >= 8192 and m.bg4 != null and m.streamed == null and mlx.streamIsGpu(m.s)) {
+        bg4WideReserveArmFor(m.active_slot);
+    }
+    errdefer bg4WideReserveArm(false);
     const whole = m.engrams.len == 0 or m.pair != null or m.tp != null or m.streamed != null or m.trace != null or
         m.ced_split == null or st.verify != null or !cedEnabled();
     const lead = if (whole) 0 else leadRows(ids.len, if (m.ahead) |a| a.covers(st.n, ids.len) else false);
@@ -7949,6 +8169,7 @@ pub fn extendResumableGpu(m: *Dsv41Model, gpa: std.mem.Allocator, tok: A) !A {
 }
 
 pub fn extendResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32, vision: ?VisionRows) !A {
+    errdefer bg4WideReserveArm(false);
     try snapshotIfDue(m);
     const st = &m.dec_state.?;
     if (st.snap_at) |at| if (at > st.n and at < st.n + ids.len) {
@@ -7971,6 +8192,7 @@ pub fn extendResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32,
 /// is one decode token a state; with `verify` each chunk is a DSpark verify `[t1, drafts…]` (`dsparkBeginWith`'s
 /// rollback anchors, kept by `finishVerify`). Returns every row's `[R, V]` f32 logits, state by state (caller frees).
 pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool) !A {
+    bg4WideReserveArm(false);
     const N = chunks.len;
     if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
@@ -8142,6 +8364,10 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
 /// Layer `li` of `extendBatched`: the compiled stretches over every state's rows, attention per state.
 
 fn batchedSpanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, parts: []A) !void {
+    return batchedSpanInEx(sc, m, gpa, sp, li, parts, null);
+}
+
+fn batchedSpanInEx(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, parts: []A, x_whole_out: ?*A) !void {
     const N = sp.xs.len;
     var has_engram = false;
     for (m.engrams) |*e| if (e.layer == li) {
@@ -8152,7 +8378,7 @@ fn batchedSpanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const 
         for (parts, 0..) |*p, k| p.* = try spanIn(sc, m, gpa, sp, li, k);
         return;
     }
-    var x_all = try sc.concat(sp.xs, 0);
+    var x_all = if (sp.whole.len == 2 and sp.whole[0].ctx != null) sp.whole[0] else try sc.concat(sp.xs, 0);
     for (m.engrams, 0..) |*e, ek| {
         if (e.layer != li) continue;
         const nc = sp.ncols;
@@ -8172,9 +8398,32 @@ fn batchedSpanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const 
             };
             ers[k] = try sc.reshape(rows, &.{ ci(hi - lo), -1 });
         }
+        // Start deferred next-chunk Engram prefetch right after this chunk's last Engram layer finishes reading!
+        if (ek + 1 == m.engrams.len) if (m.ahead_next) |an| {
+            const hs = &m.hash.?;
+            const eng_tables = try gpa.alloc(*const engram.Table, m.engrams.len);
+            defer gpa.free(eng_tables);
+            for (eng_tables, m.engrams) |*t, *em| t.* = &em.table;
+            const spec: engram.Prefetch.Spec = .{ .at = an.at, .len = an.len, .ids = an.ids };
+            m.ahead = try engram.Prefetch.start(m.gpa, eng_tables, &.{spec}, hs.cols(), an.span);
+            m.gpa.free(an.ids);
+            m.ahead_next = null;
+        };
         const er_all = try sc.concat(ers, 0);
         const y_all = try engramApply(sc, m, e, x_all, er_all);
         x_all = if (sp.img.ctx != null) try sc.where(try sc.expand(try sc.expand(try sp.imgSlice(sc, 0, sp.L), -1), -1), x_all, y_all) else y_all;
+    }
+    if (x_whole_out) |xo| {
+        xo.* = x_all;
+        if (m.n_mtp > 0) if (m.dsparkTarget(li)) |t| {
+            for (0..N) |k| {
+                const lo, const hi = sp.bounds(k);
+                const xk = try sc.slice(x_all, 0, lo, hi);
+                hold(&sp.mh[k * m.cfg.dsv4_n_dspark_target_layers + t], try sc.astype(try sc.mean(try sc.astype(xk, .float32), 1, false), m.act));
+            }
+        };
+        for (parts, sp.xs) |*p, sx| p.* = sx;
+        return;
     }
     for (parts, 0..) |*p, k| {
         const lo, const hi = sp.bounds(k);
@@ -8480,21 +8729,29 @@ fn commitMainBatched(sc: *Scope, m: *Dsv41Model, states: []const *State, mhs: []
     }
 }
 
-/// A stage's attention heads for one state's draft rows at [p0, p0 + B) from their projections `rows` (made over every
-/// state's rows), inverse-roped for `attnOutRoped`: every row sees the stage's window of committed main rows and every
-/// draft row.
-fn dsparkHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, rows: Proj, main_keys: A, p0: usize) !A {
+fn dsparkHeadsFromProj(sc: *Scope, m: *Dsv41Model, ly: *const Layer, q_roped: A, kv_roped: A, main_keys: A, p0: usize) !A {
     const hd = m.cfg.head_dim;
     const pos = try sc.i(ci(p0));
-    const pj = try ropeProj(sc, m, ly, m.rope_plain.fwd, rows, pos);
-    const keys = try sc.astype(try sc.concat(&.{ main_keys, pj.kv }, 0), .float32);
-    const qf = try sc.astype(pj.q, .float32);
+    if (m.bg4 != null) if (try bg4v3.dsparkAttn(sc, m, q_roped, main_keys, kv_roped, ly.sink)) |o| {
+        return ropeTail(sc, m, o, m.rope_plain.inv, pos, 1.0);
+    };
+    const keys = try sc.astype(try sc.concat(&.{ main_keys, kv_roped }, 0), .float32);
+    const qf = try sc.astype(q_roped, .float32);
     const logits = try sc.mul(try sc.matmul(qf, try sc.t2(keys)), try sc.f(1.0 / @sqrt(@as(f32, @floatFromInt(hd)))));
     const mx = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
     const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
     const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, mx)));
     const o = try sc.astype(try sc.div(try sc.matmul(p, keys), denom), m.act);
     return ropeTail(sc, m, o, m.rope_plain.inv, pos, 1.0);
+}
+
+/// A stage's attention heads for one state's draft rows at [p0, p0 + B) from their projections `rows` (made over every
+/// state's rows), inverse-roped for `attnOutRoped`: every row sees the stage's window of committed main rows and every
+/// draft row.
+fn dsparkHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, rows: Proj, main_keys: A, p0: usize) !A {
+    const pos = try sc.i(ci(p0));
+    const pj = try ropeProj(sc, m, ly, m.rope_plain.fwd, rows, pos);
+    return dsparkHeadsFromProj(sc, m, ly, pj.q, pj.kv, main_keys, p0);
 }
 
 pub const DsparkDraft = dsv4.DsparkDraft;
@@ -8860,6 +9117,31 @@ pub fn vocabArgmax(sc: *Scope, m: *const Dsv41Model, row: A) !A {
 fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: A, pre: *A, B: usize) !A {
     const ly = &m.layers[li];
     const si = li - m.n_layers;
+    // Fast fused DSpark stage path: reuses dec_in_proj + dec_wq_b + dec_wo_a_grp_nax + dec_ffn_in + dec_moe_fp4!
+    if (states.len == 1 and !m.draft_shard and m.ablation == null and B <= dkern.max_rows and m.dec.in_proj != null and m.dec.wq_b != null) blk: {
+        const kp = &m.dec.in_proj.?;
+        const kq = m.dec.wq_b.?;
+        const a = (try dkern.in_proj.run(sc, kp, m, ly, x, pre.*)) orelse break :blk;
+        const st = states[0];
+        const w = (try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, st.n, B))) orelse break :blk;
+        const window = @min(m.cfg.sliding_window, st.n);
+        const keys = try st.ds[si].read(sc, st.n - window, st.n);
+        const r = try dsparkHeadsFromProj(sc, m, ly, w.q, w.kv_row, keys, st.n);
+        const og = if (ly.wo_a.ext != null or ly.wo_a.qp.mode == .fitq) m.cfg.dsv4_o_groups else dim(ly.wo_a.w, 0);
+        const oa = if (m.dec.wo_a_grp) |kw|
+            (try dkern.wo_a.runGroupedNax(sc, kw, m.act, try sc.reshape(r, &.{ ci(B), ci(og), -1 }), &ly.wo_a)) orelse try attnOutA(sc, m, ly, try sc.transpose(try sc.reshape(r, &.{ ci(B), ci(og), -1 }), &.{ 1, 0, 2 }), null)
+        else
+            try attnOutA(sc, m, ly, try sc.transpose(try sc.reshape(r, &.{ ci(B), ci(og), -1 }), &.{ 1, 0, 2 }), null);
+        if (try ffnInFused(sc, m, ly, oa, x, &w.sa)) |f| {
+            pre.* = f.sf.pre;
+            return try ffnDecode(sc, m, ly, f.h2, f.idx, f.wts, f.x1, &f.sf) orelse try hcExpand(sc, f.x1, try withShared(sc, m, ly, f.h2, try routed(sc, m, ly, f.h2, f.idx, f.wts)), &f.sf);
+        }
+        const h = try ly.wo_b.apply(sc, oa);
+        const pf = try hcExpandPreNorm(sc, m, x, h, &w.sa, w.sa.pre, &ly.hc_ffn, ly.ffn_norm);
+        const rt = try route(sc, m, ly, pf.h, none);
+        pre.* = pf.sp.pre;
+        return try ffnDecode(sc, m, ly, pf.h, rt.idx, rt.wts, pf.x1, &pf.sp) orelse try hcExpand(sc, pf.x1, try withShared(sc, m, ly, pf.h, try routed(sc, m, ly, pf.h, rt.idx, rt.wts)), &pf.sp);
+    }
     const pa = try hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
     // The projections read their weights once for every state's rows; the rope and the attention are each state's.
     const rows = try qkvRows(sc, m, ly, pa.h);
@@ -9849,6 +10131,16 @@ const FfnFixture = struct {
 test "dsv41 swar routed gate, H256 and down have the same closed form at decode and NAX widths" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     try swar128.testDevice(mlx.gpuStream());
+}
+
+test "dsv41 bg4v3 2-tier portable non-NAX routed, fused FFN, OOB and empty tiers match reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try bg4v3.testDevice(mlx.gpuStream(), false);
+}
+
+test "dsv41 bg4v3 2-tier NAX routed, fused FFN, partial 2nd tiles and wide hot match reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try bg4v3.testDevice(mlx.gpuStream(), true);
 }
 
 test "dsv41 swar validateSharedMxfp8 rejects undersized scales and skips non-mxfp8 layouts" {
@@ -12972,4 +13264,138 @@ test "dsv41 pair: a layer split refuses an MLX pack's streamed experts by name b
     var w = Weights.init(std.testing.allocator);
     defer w.deinit();
     try std.testing.expectError(error.Dsv41PairStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .pair = .{ .lo = 4, .hi = 8, .worker = false }, .streamed_experts = true }));
+}
+
+test "dsv41 bg4v3 wide reserve rollback and disarm state machine" {
+    const Mock = struct {
+        var arm_calls: usize = 0;
+        var disarm_calls: usize = 0;
+        var fail_arm: bool = false;
+        var fail_disarm: bool = false;
+        var floor: usize = 0;
+        var buffers: usize = 0;
+        var bytes: usize = 0;
+
+        fn reset() void {
+            arm_calls = 0;
+            disarm_calls = 0;
+            fail_arm = false;
+            fail_disarm = false;
+            floor = 0;
+            buffers = 0;
+            bytes = 0;
+        }
+        fn armFn(fl: usize, sizes: ?[*]const usize, n: usize) callconv(.c) c_int {
+            if (fl == 0) {
+                disarm_calls += 1;
+                if (fail_disarm) return -1;
+                floor = 0;
+                buffers = 0;
+                bytes = 0;
+                return 0;
+            }
+            arm_calls += 1;
+            floor = fl;
+            if (fail_arm) {
+                // Simulate allocator partial-success contract: keeps 31/32 buffers owned and returns -1.
+                buffers = if (n > 1) n - 1 else 1;
+                bytes = if (sizes) |s| s[0] * buffers else 1;
+                return -1;
+            }
+            buffers = n;
+            bytes = if (sizes) |s| s[0] * n else 0;
+            return 0;
+        }
+        fn readFn(out: [*]usize, n: usize) callconv(.c) void {
+            if (n >= 3) {
+                out[0] = floor;
+                out[1] = buffers;
+                out[2] = bytes;
+            }
+            for (3..n) |i| out[i] = 0;
+        }
+        fn plantFn(_: c_int) callconv(.c) void {}
+        fn api() mlx.WideReserve {
+            return .{ .arm = armFn, .read = readFn, .plant = plantFn };
+        }
+    };
+
+    // 1. Missing symbol warns once and stays unarmed.
+    var missing: Bg4WideReserveCtrl = .{ .probed = true, .api = null };
+    missing.set(true);
+    try std.testing.expect(!missing.armed and missing.warned_missing);
+    missing.set(false);
+    try std.testing.expect(!missing.armed);
+
+    // 2. Partial-arm failure rolls back immediately and leaves floor/buffers/bytes at zero.
+    Mock.reset();
+    Mock.fail_arm = true;
+    var ctrl: Bg4WideReserveCtrl = .{ .probed = true, .api = Mock.api() };
+    ctrl.set(true);
+    try std.testing.expectEqual(@as(usize, 1), Mock.arm_calls);
+    try std.testing.expectEqual(@as(usize, 1), Mock.disarm_calls);
+    try std.testing.expect(!ctrl.armed);
+    try std.testing.expectEqual(@as(usize, 0), Mock.floor);
+    try std.testing.expectEqual(@as(usize, 0), Mock.buffers);
+    try std.testing.expectEqual(@as(usize, 0), Mock.bytes);
+
+    // 3. Partial-arm failure whose rollback also fails retains cleanup obligation until teardown succeeds.
+    Mock.reset();
+    Mock.fail_arm = true;
+    Mock.fail_disarm = true;
+    ctrl = .{ .probed = true, .api = Mock.api() };
+    ctrl.set(true);
+    try std.testing.expect(ctrl.armed);
+    try std.testing.expect(Mock.bytes > 0);
+    Mock.fail_disarm = false;
+    ctrl.set(false);
+    try std.testing.expect(!ctrl.armed);
+    try std.testing.expectEqual(@as(usize, 0), Mock.bytes);
+
+    // 4. Normal arm followed by failed disarm keeps cleanup obligation until retry succeeds.
+    Mock.reset();
+    ctrl = .{ .probed = true, .api = Mock.api() };
+    ctrl.armFor(11);
+    try std.testing.expect(ctrl.armed and ctrl.owner_slot == 11 and Mock.buffers == 32);
+    Mock.fail_disarm = true;
+    ctrl.disarm();
+    try std.testing.expect(ctrl.armed);
+    Mock.fail_disarm = false;
+    ctrl.disarm();
+    try std.testing.expect(!ctrl.armed and ctrl.owner_slot == 0 and Mock.buffers == 0 and Mock.floor == 0);
+
+    // 5. Slot ownership: unrelated finishing peer preserves owner's reserve between chunks; owner cancel/finish disarms.
+    Mock.reset();
+    ctrl = .{ .probed = true, .api = Mock.api() };
+    ctrl.armFor(42);
+    try std.testing.expect(ctrl.armed and ctrl.owner_slot == 42 and Mock.buffers == 32);
+    ctrl.releaseSlot(99, true);
+    try std.testing.expect(ctrl.armed and ctrl.owner_slot == 42 and Mock.buffers == 32);
+    ctrl.releaseSlot(42, true);
+    try std.testing.expect(!ctrl.armed and ctrl.owner_slot == 0 and Mock.floor == 0 and Mock.buffers == 0 and Mock.bytes == 0);
+
+    // 6. Allocator-truth self-healing disarm: even if armed flag were false while allocator holds bytes, disarm clears it.
+    Mock.reset();
+    ctrl = .{ .probed = true, .api = Mock.api() };
+    ctrl.armFor(5);
+    ctrl.armed = false;
+    ctrl.disarm();
+    try std.testing.expect(!ctrl.armed and Mock.floor == 0 and Mock.buffers == 0 and Mock.bytes == 0);
+
+    // 7. Live allocator round-trip via shared cell (macOS Metal wide reserve).
+    if (mlx.WideReserve.lookup()) |wr| {
+        defer bg4WideReserveArm(false);
+        bg4WideReserveArmFor(17);
+        const s1 = wr.stats();
+        try std.testing.expect(bg4WideReserveIsArmed());
+        try std.testing.expect(s1.floor > 0 and s1.buffers == 32 and s1.bytes > 0);
+        bg4WideReserveReleaseSlot(88, true);
+        try std.testing.expect(bg4WideReserveIsArmed());
+        bg4WideReserveReleaseSlot(17, false);
+        const s2 = wr.stats();
+        try std.testing.expect(!bg4WideReserveIsArmed());
+        try std.testing.expectEqual(@as(usize, 0), s2.floor);
+        try std.testing.expectEqual(@as(usize, 0), s2.buffers);
+        try std.testing.expectEqual(@as(usize, 0), s2.bytes);
+    }
 }

@@ -64,12 +64,14 @@ pub fn runGroupedNax(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, odt: mlx.mlx_d
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(wo_a.w) != .uint32 or mlx.mlx_array_dtype(wo_a.s) != .uint8) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(wo_a.w);
-    if (xs.len != 3 or ws.len != 3) return null;
+    const ss = mlx.getShape(wo_a.s);
+    if (xs.len != 3 or ws.len != 3 or ss.len != 3) return null;
     const L = xs[0];
     const G = xs[1];
     const K = xs[2];
     const N = ws[1];
-    if (L < 6 or L > 17 or ws[0] != G or ws[2] * 4 != K) return null;
+    if (L < 4 or L > 17 or ws[0] != G or ws[2] * 4 != K) return null;
+    if (ss[0] != G or ss[1] != N or ss[2] * 32 != K) return null;
     if (@mod(N, 128) != 0) return null;
     const split_k: c_int = if (@mod(K, 64 * grpSplitK()) == 0) grpSplitK() else if (@mod(K, 64) == 0) 1 else return null;
     const m_tiles: c_int = @divTrunc(L + 15, 16);

@@ -117,6 +117,7 @@ pub const Config = struct {
     dsv41_streamed: bool = false,
     dsv41_exl3_bank: bool = false,
     dsv41_swar: @import("../deepseek_v41/swar_t128_dispatch.zig").Profile = .{},
+    dsv41_bg4: @import("../deepseek_v41/bg4_v3_dispatch.zig").Config = .{},
     dv_downsample: u32 = 3,
     dv_max_image_tokens: u32 = 1024,
     dv_min_pixels: u32 = 295936,

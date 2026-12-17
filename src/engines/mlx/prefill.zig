@@ -313,9 +313,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const module_binding = prefix_cache_mod.ModuleBinding.forVariant(xfm_ptr, slot.cache_variant);
     // A cancelled prefill keeps its state for `finishSlot`, which commits what was forwarded and then releases it.
     var cancelled_prefill = false;
-    errdefer if (module_binding != null and !cancelled_prefill) {
+    errdefer if (!cancelled_prefill) {
         @import("finish.zig").releasePluginSlot(slot);
-        publishHotCacheResidency(sch);
+        if (module_binding != null) publishHotCacheResidency(sch);
     };
     if (module_binding) |binding| {
         hot_matched = @intCast(try restoreModulePrompt(sch, slot, binding));

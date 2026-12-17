@@ -9,6 +9,7 @@ const device = @import("../../mlx/device.zig");
 const kit = @import("../deepseek_v4/contract_kit.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const v41 = @import("deepseek_v41.zig");
+const bg4_mod = @import("bg4_v3_dispatch.zig");
 const abl = @import("ablation.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
@@ -4331,6 +4332,300 @@ const dn_l = launch("dsv41_moe_dn", moe_dn_ins, &.{"out"}, v41.MOE_DN_SOURCE, v4
 const act_l = launch("dsv41_moe_act", &.{ "y", "wts", "lim" }, &.{"out"}, v41.MOE_ACT_SOURCE, "", 0, 1024, false);
 const combine_l = launch("dsv41_moe_combine", &.{ "dn", "inv", "sh" }, &.{"out"}, v41.MOE_COMBINE_SOURCE, "", 0, 1024, false);
 
+const bg4_common = bg4_mod.section(v41.BG4_BUNDLE, "common");
+const bg4_fwht = bg4_common ++ bg4_mod.section(v41.BG4_BUNDLE, "fwht");
+const bg4_sum_l = launch("bg4_decode_sum", &.{"dn"}, &.{"y"}, bg4_mod.section(v41.BG4_BUNDLE, "decode_sum"), bg4_common, 0, 1024, false);
+const bg4_wide_red_l = launch("bg4_wide_reduce", &.{ "joined", "inv" }, &.{"y"}, bg4_mod.section(v41.BG4_BUNDLE, "wide_reduce"), bg4_common, 0, 1024, false);
+const bg4_rht1024_l = launch("bg4_rht1024", &.{ "x", "signs" }, &.{"y"}, bg4_mod.section(v41.BG4_BUNDLE, "bg4_rht1024"), bg4_fwht, 4 * 1024, 1024, false);
+const bg4_qmv_l = launch("bg4_qmv_batch", &.{ "x", "stream", "srow", "groups" }, &.{"y"}, bg4_mod.section(v41.BG4_BUNDLE, "qmv_batch") ++ bg4_mod.section(v41.BG4_BUNDLE, "qmv_core"), bg4_common, 0, 1024, false);
+
+const Bg4DecodeSum = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n != DIM or s.k != TOPK) return null;
+        var g = metal.Geometry{ .grid = .{ ci(DIM), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(DIM) }, .float32);
+        g.dtype("T", act);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const dn = try k.add(act, &.{ L * TOPK, DIM });
+        kit.uniform(rng, dn, -2, 2);
+        switch (f) {
+            .random => {},
+            .nonfinite => {
+                const put = [_][3]f64{ .{ 0, 0, nan }, .{ 1, 1, inf }, .{ 2, 0, -inf }, .{ 3, 0, inf } };
+                for (put) |q| {
+                    const l: usize = @intFromFloat(q[0]);
+                    if (l >= L) continue;
+                    dn[(l * TOPK + @as(usize, @intFromFloat(q[1]))) * DIM + l % DIM] = q[2];
+                }
+                if (L > 3) dn[(3 * TOPK + 1) * DIM + 3 % DIM] = -inf;
+            },
+            .stress => {
+                const B = 0x1p16;
+                for (0..L) |l| for (0..DIM) |c| {
+                    const seq = [_]f64{ B, @floatFromInt(rng.intRangeAtMost(i32, 1, 8)), -B, @floatFromInt(rng.intRangeAtMost(i32, 1, 8)), B, -B };
+                    for (0..TOPK) |j| dn[(l * TOPK + j) * DIM + c] = seq[j];
+                };
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * DIM;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        var t: [TOPK]f64 = undefined;
+        for (0..k.shape.rows) |l| for (0..DIM) |c| {
+            for (0..TOPK) |j| t[j] = k.in(0)[(l * TOPK + j) * DIM + c];
+            out[l * DIM + c] = sum.of(&t);
+            for (t) |v| mag[l * DIM + c] += @abs(v);
+        };
+    }
+};
+
+const Bg4WideReduce = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n != DIM or s.k != TOPK) return null;
+        var g = metal.Geometry{ .grid = .{ ci(DIM), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(DIM) }, .float32);
+        g.dtype("T", act);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const joined = try k.add(act, &.{ L * TOPK, DIM });
+        const inv = try k.add(.uint32, &.{L * TOPK});
+        kit.uniform(rng, joined, -2, 2);
+        for (inv, 0..) |*v, i| v.* = @floatFromInt(i);
+        const perm = try k.scratch().alloc(f64, inv.len);
+        defer k.scratch().free(perm);
+        @memcpy(perm, inv);
+        rng.shuffle(f64, perm);
+        @memcpy(inv, perm);
+        switch (f) {
+            .random => {},
+            .nonfinite => {
+                const put = [_][3]f64{ .{ 0, 0, nan }, .{ 1, 1, inf }, .{ 2, 0, -inf }, .{ 3, 0, inf } };
+                for (put) |q| {
+                    const l: usize = @intFromFloat(q[0]);
+                    if (l >= L) continue;
+                    const row: usize = @intFromFloat(inv[l * TOPK + @as(usize, @intFromFloat(q[1]))]);
+                    joined[row * DIM + l % DIM] = q[2];
+                }
+                if (L > 3) {
+                    const row: usize = @intFromFloat(inv[3 * TOPK + 1]);
+                    joined[row * DIM + 3 % DIM] = -inf;
+                }
+            },
+            .stress => {
+                const B = 0x1p16;
+                for (0..L) |l| for (0..DIM) |c| {
+                    const seq = [_]f64{ B, @floatFromInt(rng.intRangeAtMost(i32, 1, 8)), -B, @floatFromInt(rng.intRangeAtMost(i32, 1, 8)), B, -B };
+                    for (0..TOPK) |j| {
+                        const row: usize = @intFromFloat(inv[l * TOPK + j]);
+                        joined[row * DIM + c] = seq[j];
+                    }
+                };
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * DIM;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        var t: [TOPK]f64 = undefined;
+        for (0..k.shape.rows) |l| for (0..DIM) |c| {
+            for (0..TOPK) |j| {
+                const row: usize = @intFromFloat(k.in(1)[l * TOPK + j]);
+                t[j] = k.in(0)[row * DIM + c];
+            }
+            out[l * DIM + c] = sum.of(&t);
+            for (t) |v| mag[l * DIM + c] += @abs(v);
+        };
+    }
+};
+
+const Bg4Rht1024 = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 1024 != 0 or s.k != 1024) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n / 1024 * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.dtype("T", act);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const L = k.shape.rows;
+        const N = k.shape.n;
+        const x = try k.add(act, &.{ L, N });
+        const signs = try k.add(.float32, &.{N});
+        kit.uniform(rng, x, -2, 2);
+        for (signs) |*sv| sv.* = if (rng.boolean()) 1.0 else -1.0;
+        switch (f) {
+            .random => {},
+            .nonfinite => {
+                x[0] = nan;
+                if (L > 1) x[N] = inf;
+                if (L > 2) x[2 * N] = -inf;
+                if (L > 3) {
+                    x[3 * N] = inf;
+                    x[3 * N + 1] = -inf;
+                }
+            },
+            .stress => {
+                // Constant +/-B cancellation in block 0, small integers preserved in fp32
+                for (0..L) |l| for (0..N) |c| {
+                    x[l * N + c] = if ((c & 1) == 0) 1.0 else -1.0;
+                };
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const L = k.shape.rows;
+        const N = k.shape.n;
+        const x = k.in(0);
+        const signs = k.in(1);
+        var buf: [1024]f64 = undefined;
+        for (0..L) |l| {
+            var b: usize = 0;
+            while (b < N) : (b += 1024) {
+                var m: f64 = 0;
+                for (0..1024) |j| {
+                    buf[j] = x[l * N + b + j] * signs[b + j];
+                    m += @abs(buf[j]);
+                }
+                var h: usize = 1;
+                while (h < 1024) : (h <<= 1) {
+                    var i: usize = 0;
+                    while (i < 1024) : (i += h * 2) {
+                        for (0..h) |j| {
+                            const a0 = buf[i + j];
+                            const a1 = buf[i + j + h];
+                            buf[i + j] = a0 + a1;
+                            buf[i + j + h] = a0 - a1;
+                        }
+                    }
+                }
+                for (0..1024) |j| {
+                    out[l * N + b + j] = buf[j] * (1.0 / 32.0);
+                    mag[l * N + b + j] = m * (1.0 / 32.0);
+                }
+            }
+        }
+    }
+};
+
+const Bg4QmvBatch = struct {
+    pub const Params = struct { rate: u8, nbank: usize = 2, bm: usize = 8 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.rows > p.bm or s.n == 0 or s.n % 4 != 0 or s.k == 0 or s.k % 128 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n / 4 * 128), 1, 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.dtype("T", act);
+        g.int("RATE", p.rate);
+        g.int("K", s.k);
+        g.int("N", s.n);
+        g.int("NBANK", p.nbank);
+        g.int("FAN", 1);
+        g.int("BM", p.bm);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const p = k.p;
+        const R = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const rw = bg4_mod.rowWords(K, p.rate);
+        const x = try k.add(act, &.{ R, K });
+        const stream = try k.add(.uint32, &.{ p.nbank, N, rw });
+        const srow = try k.add(.float16, &.{ p.nbank, N });
+        const groups = try k.add(.uint32, &.{ 1, p.bm + 2 });
+        kit.uniform(rng, x, -2, 2);
+        for (stream) |*w| w.* = @floatFromInt(rng.int(u32));
+        for (srow) |*sv| sv.* = spec.roundTo(.f16, rng.float(f64) * 0.25 + 0.05);
+        groups[0] = @floatFromInt(p.nbank - 1); // last bank slot
+        groups[1] = @floatFromInt(R);
+        for (0..p.bm) |j| groups[2 + j] = @floatFromInt(if (j < R) j else 0);
+        if (f == .nonfinite) {
+            @memset(stream, 0); // zero stream -> known nonzero weight codes at lane 0
+            for (srow) |*sv| sv.* = 1.0;
+            for (0..R) |r| for (0..K) |c| {
+                x[r * K + c] = 0.5;
+            };
+            x[0] = nan;
+            if (R > 1) x[K] = inf;
+            if (R > 2) x[2 * K] = -inf;
+            if (R > 3) {
+                x[3 * K] = inf;
+                x[3 * K + 16] = -inf;
+            }
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const p = k.p;
+        const R = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const sw = bg4_mod.coarseWords(K, p.rate);
+        const rw = bg4_mod.rowWords(K, p.rate);
+        const unit: f64 = @floatCast(bg4_mod.rateUnit(p.rate));
+        const x = k.in(0);
+        const stream = k.in(1);
+        const srow = k.in(2);
+        const groups = k.in(3);
+        const expert: usize = @intFromFloat(groups[0]);
+        const row_u32 = try k.scratch().alloc(u32, rw);
+        defer k.scratch().free(row_u32);
+        const terms = try k.scratch().alloc(f64, K);
+        defer k.scratch().free(terms);
+        for (0..N) |n| {
+            const row_idx = expert * N + n;
+            const sb = row_idx * rw;
+            for (0..rw) |w| row_u32[w] = @intFromFloat(stream[sb + w]);
+            const sc = srow[row_idx] * unit;
+            for (0..R) |r| {
+                const pair: usize = @intFromFloat(groups[2 + r]);
+                var m: f64 = 0;
+                for (0..K / 4) |g| {
+                    const q = bg4_mod.decodeI8At(row_u32, sw, g, p.rate);
+                    for (0..4) |l| {
+                        const prod = @as(f64, @floatFromInt(q[l])) * x[pair * K + g * 4 + l];
+                        terms[g * 4 + l] = prod;
+                        m += @abs(prod);
+                    }
+                }
+                out[pair * N + n] = sum.of(terms) * sc;
+                mag[pair * N + n] = m * @abs(sc);
+            }
+        }
+    }
+};
+
 pub const relu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN q . k dot scores as 0: metal::max(dot, 0) drops NaN where relu (the reference, torch) propagates it" };
 pub const quant_nan: spec.Nan = .{ .stated = "classes as float64 gives them; quantized entries within the quantizer's envelope of their bounds" };
 pub const nan_code: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN in a quantized block is written as a finite code: metal::max drops it from the block max and the fp8 encoder saturates it to 448 (float64 and the reference propagate it)" };
@@ -4338,6 +4633,43 @@ const squares: spec.Sums = .{ .f16 = 0, .bf16 = 0, .why = "a sum of squares cann
 const short_sums: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "four positive terms a sum, inside 39 normalizations" };
 const softmax_sums: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "positive exp terms: the sum cannot cancel" };
 const swiglu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN gate sum becomes the clip limit: metal::min drops NaN where MLX's minimum (the composed chain) propagates it" };
+
+fn registerBg4(set: *kc.Set) !void {
+    try kit.add(set, Bg4DecodeSum, &bg4_sum_l, .{}, .{
+        .name = "dsv41 bg4_decode_sum (6-expert f32 reduction)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .served = &.{ .{ .rows = 1, .n = DIM, .k = TOPK }, .{ .rows = 4, .n = DIM, .k = TOPK } },
+    });
+    try kit.add(set, Bg4WideReduce, &bg4_wide_red_l, .{}, .{
+        .name = "dsv41 bg4_wide_reduce (inverse-permuted 6-expert f32 reduction)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .served = &.{ .{ .rows = 4, .n = DIM, .k = TOPK }, .{ .rows = 17, .n = DIM, .k = TOPK } },
+    });
+    try kit.add(set, Bg4Rht1024, &bg4_rht1024_l, .{}, .{
+        .name = "dsv41 bg4_rht1024 (randomized 1024-point Walsh-Hadamard)",
+        .accum = .f32,
+        .depth = depthK,
+        .ops = 10,
+        .out = .bf16,
+        .served = &.{ .{ .rows = 1, .n = DIM, .k = 1024 }, .{ .rows = 4, .n = 2048, .k = 1024 } },
+        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "1024-point FWHT normalizes by 1/32 into bf16 output" },
+    });
+    inline for ([_]u8{ 15, 20, 25, 30, 35 }) |rate| {
+        try kit.add(set, Bg4QmvBatch, &bg4_qmv_l, .{ .rate = rate }, .{
+            .name = std.fmt.comptimePrint("dsv41 bg4_qmv_batch rate {d} (5/3-bit SWAR decode + SIMD dot)", .{rate}),
+            .accum = .f32,
+            .depth = depthK,
+            .ops = 2,
+            .out = .bf16,
+            .served = &.{ .{ .rows = 1, .n = 64, .k = 256 }, .{ .rows = 4, .n = 64, .k = 512 }, .{ .rows = 1, .n = 4, .k = INTER }, .{ .rows = 1, .n = 4, .k = DIM } },
+            .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "codebook weights vary per phase and rate scale is applied before bf16 rounding" },
+        });
+    }
+}
 
 /// Served shapes cut the independent axes (heads, bank rows) to a few where the float64 reference would run for
 /// seconds: each runs the same code at its own index; the reduction axis and the row widths stay the release's.
@@ -4711,6 +5043,20 @@ pub fn register(set: *kc.Set) !void {
         .out = .bf16,
         .served = &.{ .{ .rows = 17, .n = DIM, .k = TOPK }, .{ .rows = 64, .n = 256, .k = TOPK } },
     });
+    try registerBg4(set);
+}
+
+test "kernel contract dsv41 bg4: gates 1-4 pass on all 8 BG4v3 launches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerBg4(&set);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    std.debug.print("SUMMARY bg4 contract: {d}/{d} pass gates 1-4, {d} problems\n", .{ t.passed, t.kernels, t.problems() });
+    try std.testing.expectEqual(@as(usize, 8), t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 
 // ── tests ──

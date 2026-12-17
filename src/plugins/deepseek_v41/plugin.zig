@@ -134,6 +134,7 @@ fn park(m: *Model) !void {
     }
     m.mdl.dec_state = null;
     m.owner = 0;
+    m.mdl.active_slot = 0;
 }
 
 fn keepIdle(m: *Model, k: Kept) void {
@@ -155,6 +156,7 @@ fn activate(m: *Model, slot: u32) !void {
     const mine = m.parked.fetchRemove(slot);
     if (mine == null and m.owner == 0) {
         m.owner = slot;
+        m.mdl.active_slot = slot;
         return;
     }
     park(m) catch |e| {
@@ -166,6 +168,7 @@ fn activate(m: *Model, slot: u32) !void {
         m.mdl.state_gen = kv.value.gen;
     }
     m.owner = slot;
+    m.mdl.active_slot = slot;
 }
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
@@ -173,12 +176,15 @@ fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     if (!auxEnabled(mp)) {
         if (slot == m.owner) {
             m.owner = 0;
+            m.mdl.active_slot = 0;
             park(m) catch unreachable; // An unclaimed state never allocates a parked entry.
         } else if (m.parked.fetchRemove(slot)) |kv| keepIdle(m, kv.value);
+        dsv41.bg4WideReserveReleaseSlot(slot, m.owner != 0 or m.parked.count() > 0);
         return;
     }
     if (slot == m.owner) {
         m.owner = 0;
+        m.mdl.active_slot = 0;
         if (m.mdl.dec_state) |*st| {
             st.deinit();
             dsv41.tpFree(m.mdl, m.mdl.state_gen);
@@ -189,6 +195,7 @@ fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
         k.deinit();
         dsv41.tpFree(m.mdl, k.gen);
     }
+    dsv41.bg4WideReserveReleaseSlot(slot, m.owner != 0 or m.parked.count() > 0);
 }
 
 fn activateSlot(mp: *anyopaque, slot: u32) callconv(.c) Verdict {
@@ -258,7 +265,7 @@ fn configureLoad(c: *const config.Config) !void {
     engram_decode.ps().lru_mb = try engram_decode.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     flash_attn.ps().mode = .off;
     flash_attn.ps().explicit = false;
-    if (exl3 or env.span(.MLX_SERVE_DSV41_FLASH_ATTN) != null) try flash_attn.configure(env.span(.MLX_SERVE_DSV41_FLASH_ATTN));
+    if (exl3 or c.dsv41_bg4.enabled() or env.span(.MLX_SERVE_DSV41_FLASH_ATTN) != null) try flash_attn.configure(env.span(.MLX_SERVE_DSV41_FLASH_ATTN));
     scratch_attn.ps().ring_regions = flash_attn.ps().mode != .on;
 }
 
@@ -1195,6 +1202,53 @@ test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at
     const all_remote: dsv41.Pair = .{ .lo = 0, .hi = 8, .worker = false };
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 0));
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 8));
+}
+
+test "dsv41 bg4v3 plugin releaseSlot disarms cancelled owner and preserves live peer" {
+    const shared_ptr = dsv41.bg4WideReserve_shared.get();
+    try std.testing.expectEqual(@intFromPtr(shared_ptr), @intFromPtr(dsv41.bg4WideReserveCtrlPtr()));
+
+    var fake_mdl: dsv41.Dsv41Model = undefined;
+    fake_mdl.dec_state = null;
+    fake_mdl.state_gen = 0;
+    fake_mdl.pair = null;
+    fake_mdl.tp = null;
+    fake_mdl.active_slot = 7;
+
+    var fake_model = Model{
+        .cfg = .{},
+        .weights = undefined,
+        .mdl = &fake_mdl,
+        .tower = null,
+        .vision_dir = null,
+        .caps = .{},
+        .s = mlx.gpuStream(),
+        .owner = 7,
+    };
+    defer fake_model.parked.deinit(gpa);
+
+    if (mlx.WideReserve.lookup()) |wr| {
+        defer dsv41.bg4WideReserveArm(false);
+        dsv41.bg4WideReserveArmFor(7);
+        const armed_st = wr.stats();
+        try std.testing.expect(dsv41.bg4WideReserveIsArmed());
+        try std.testing.expect(armed_st.floor > 0 and armed_st.buffers == 32 and armed_st.bytes > 0);
+
+        // Unrelated slot 99 finishes while slot 7 is still live between prefill chunks: reserve stays armed.
+        releaseSlot(@ptrCast(&fake_model), 99);
+        const kept_st = wr.stats();
+        try std.testing.expect(dsv41.bg4WideReserveIsArmed());
+        try std.testing.expectEqual(armed_st.buffers, kept_st.buffers);
+        try std.testing.expectEqual(armed_st.bytes, kept_st.bytes);
+
+        // Slot 7 cancels/finishes: releaseSlot must immediately zero floor, buffers, and bytes before next admission.
+        releaseSlot(@ptrCast(&fake_model), 7);
+        const done_st = wr.stats();
+        try std.testing.expect(!dsv41.bg4WideReserveIsArmed());
+        try std.testing.expectEqual(@as(usize, 0), done_st.floor);
+        try std.testing.expectEqual(@as(usize, 0), done_st.buffers);
+        try std.testing.expectEqual(@as(usize, 0), done_st.bytes);
+    }
 }
 
 test {

@@ -32,6 +32,7 @@ pub const cells = .{
     @import("host/engines/refusal.zig").refused_tls,
     @import("plugins/minimax_h3/cluster.zig").hooks_shared,
     @import("plugins/minimax_h3/h3.zig").residents_shared,
+    @import("plugins/deepseek_v41/deepseek_v41.zig").bg4WideReserve_shared,
     @import("plugins/deepseek_v41/deepseek_v41.zig").clusterHooks_shared,
     @import("plugins/qwen4_exp/ple_gpu.zig").pleGpu_shared,
     @import("plugins/qwen4_exp/qsa/gather.zig").qsa_nax_range_shared,

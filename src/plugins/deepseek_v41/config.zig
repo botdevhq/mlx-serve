@@ -57,11 +57,19 @@ fn streamsPack(settings_json: []const u8) bool {
 /// reference reads whichever source ran last, so a mismatch would attend over the wrong cache.
 fn extend(c: *Config, j: v4.Json) ParseError!void {
     const swar = try @import("swar_t128_dispatch.zig").parse(j.outer);
+    const bg4 = try @import("bg4_v3_dispatch.zig").parse(j.outer);
+    if (swar.rates[0] != 0 and bg4.enabled()) return error.UnsupportedDsv41Config;
     if (swar.rates[0] != 0) {
         if (c.dsv41_streamed or c.hidden_size != 5120 or c.moe_intermediate_size != 2304 or
             c.num_experts != 384 or c.num_experts_per_tok != 6 or c.num_hidden_layers != 40 or
             c.dsv4_swiglu_limit != 10.0) return error.UnsupportedDsv41Config;
         c.dsv41_swar = swar;
+    }
+    if (bg4.enabled()) {
+        if (c.dsv41_streamed or c.hidden_size != 5120 or c.moe_intermediate_size != 2304 or
+            c.num_experts != 384 or c.num_experts_per_tok != 6 or c.num_hidden_layers != 40 or
+            c.dsv4_swiglu_limit != 10.0) return error.UnsupportedDsv41Config;
+        c.dsv41_bg4 = bg4;
     }
     try parseVision(c, j.root);
     const o = j.cfg;
