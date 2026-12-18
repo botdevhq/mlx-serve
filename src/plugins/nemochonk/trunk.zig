@@ -15,6 +15,7 @@ const Layout = @import("../../sdk/quant/layout.zig").Layout;
 const config = @import("config.zig");
 const kernels = @import("kernels.zig");
 const bg4_v3 = @import("bg4_v3.zig");
+const media = @import("media.zig");
 
 const Array = mlx.mlx_array;
 const Stream = mlx.mlx_stream;
@@ -159,8 +160,14 @@ pub const Model = struct {
     blocks: []Block,
     mtp: ?MtpHead = null,
     mtp_ready: bool = false,
+    vision: ?media.State = null,
+    tight_vision_mode: bool = false,
 
     pub fn deinit(self: *Model) void {
+        if (self.vision) |*v| {
+            v.deinit();
+            self.vision = null;
+        }
         for (self.blocks) |*blk| {
             if (blk.ffn == .moe) {
                 if (blk.ffn.moe.bg4) |*bg| bg.deinit();

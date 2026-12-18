@@ -33,6 +33,8 @@
 
 const std = @import("std");
 const env = @import("../../env.zig");
+const crt = @import("../../sdk/util/crt.zig");
+const err_name = @import("../../sdk/util/err_name.zig");
 const depth_bounds = @import("spec/mtp_depth_bounds.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const ple_gpu = @import("../../plugins/qwen4_exp/ple_gpu.zig");
@@ -502,6 +504,7 @@ pub fn deinit(self: *Scheduler) void {
     self.resident_hot_cache_bytes.store(0, .monotonic);
     if (hot_cache_budget_invalidate) |f| f();
     self.reclaimable_hot_cache_bytes.store(0, .monotonic);
+    self.resident_vision_tower_bytes.store(0, .monotonic);
     if (self.load_error_name) |n| self.allocator.free(n);
 
     self.allocator.destroy(self);
@@ -1248,6 +1251,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 /// The request struct must outlive this call, but since the call blocks,
 /// a stack allocation in the caller works.
 pub fn encodeVision(self: *Scheduler, req: *VisionEncodeRequest) !mlx.mlx_array {
+    req.enqueued_ms = crt.monotonicMs();
     // Post + wake.
     self.queue_mu.lockUncancelable(self.io);
     self.vision_queue.append(self.allocator, req) catch |err| {
@@ -1263,7 +1267,12 @@ pub fn encodeVision(self: *Scheduler, req: *VisionEncodeRequest) !mlx.mlx_array 
     while (!req.done) {
         req.done_cond.waitUncancelable(self.io, &req.done_mu);
     }
-    if (req.error_name) |_| return error.VisionEncodeFailed;
+    if (req.error_name) |name| {
+        // `req.error_name` is heap-allocated and freed by the caller; map only known names so
+        // `err_name.last_tls` never stores a dangling pointer to freed memory.
+        const known = err_name.knownError(name) orelse return error.VisionEncodeFailed;
+        return if (known == error.EngineFailed) error.VisionEncodeFailed else known;
+    }
     return req.result orelse error.VisionEncodeFailed;
 }
 

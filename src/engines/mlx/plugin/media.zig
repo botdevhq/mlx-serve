@@ -29,14 +29,36 @@ pub const PluginMedia = struct {
         pm.runs.clearRetainingCapacity();
     }
 
-    /// The item's rows `[1, rows, hidden]` (caller owns); its run is kept under `key`.
-    pub fn encode(pm: *PluginMedia, in: abi.MediaInput, key: u64, budget: u64, tok: ?*const Tokenizer) !mlx.mlx_array {
-        var item: abi.MediaItem = .{};
-        defer release(&item);
-        try check("prepare", pm.hooks.prepare(pm.parsed, &in, budget, &item));
-        try takeBytes(&item);
+    /// Prepared CPU media item ready for admission sizing and `encodePrepared`.
+    pub const PreparedItem = struct {
+        item: abi.MediaItem = .{},
+
+        pub fn deinit(self: *PreparedItem) void {
+            release(&self.item);
+        }
+
+        /// Planned patch count across frames (`grid[0] * grid[1] * grid[2]`, treating 0 temporal dim as 1).
+        pub fn patchCount(self: *const PreparedItem) u64 {
+            const t: u64 = if (self.item.grid[0] > 0) self.item.grid[0] else 1;
+            return t *| @as(u64, self.item.grid[1]) *| @as(u64, self.item.grid[2]);
+        }
+    };
+
+    /// CPU-only prepare step: validates and resizes `in` within `budget` pixels without allocating
+    /// GPU memory, returning the prepared item (and its planned patch grid) before GPU admission.
+    pub fn prepare(pm: *PluginMedia, in: abi.MediaInput, budget: u64, why_out: ?*[]const u8) !PreparedItem {
+        var prep: PreparedItem = .{};
+        errdefer prep.deinit();
+        try checkWithWhy("prepare", pm.hooks.prepare(pm.parsed, &in, budget, &prep.item), why_out);
+        return prep;
+    }
+
+    /// Runs the plugin tower on an already-prepared item, returning `[1, rows, hidden]` (caller owns)
+    /// and storing its placeholder run under `key`.
+    pub fn encodePrepared(pm: *PluginMedia, prep: *PreparedItem, key: u64, tok: ?*const Tokenizer, why_out: ?*[]const u8) !mlx.mlx_array {
+        try takeBytes(&prep.item);
         var out: abi.Array = .{};
-        try check("tower", pm.hooks.tower(pm.model, &item, &out));
+        try checkWithWhy("tower", pm.hooks.tower(pm.model, &prep.item, &out), why_out);
         var rows: mlx.mlx_array = .{ .ctx = out.ctx };
         errdefer _ = mlx.mlx_array_free(rows);
         if (rows.ctx == null) return error.PluginMediaFailed;
@@ -48,8 +70,15 @@ pub const PluginMedia = struct {
             _ = mlx.mlx_array_free(rows);
             rows = r3;
         }
-        try pm.keepRun(key, &item, @intCast(n), tok);
+        try pm.keepRun(key, &prep.item, @intCast(n), tok);
         return rows;
+    }
+
+    /// The item's rows `[1, rows, hidden]` (caller owns); its run is kept under `key`.
+    pub fn encode(pm: *PluginMedia, in: abi.MediaInput, key: u64, budget: u64, tok: ?*const Tokenizer) !mlx.mlx_array {
+        var prep = try pm.prepare(in, budget, null);
+        defer prep.deinit();
+        return pm.encodePrepared(&prep, key, tok, null);
     }
 
     /// The run kept for `key`, if any.
@@ -96,10 +125,14 @@ fn takeBytes(item: *abi.MediaItem) !void {
     item.pixels = .{ .ctx = mlx.mlx_array_new_data(bytes.ptr, &shape, 2, .float32).ctx };
 }
 
-fn check(comptime what: []const u8, v: abi.Verdict) !void {
+fn checkWithWhy(comptime what: []const u8, v: abi.Verdict, why_out: ?*[]const u8) !void {
     if (v.isOk()) return;
-    log.err("[plugin] media {s} refused: {s}\n", .{ what, v.why.slice() });
-    return if (v.code == .unsupported) error.MediaUnsupported else error.PluginMediaFailed;
+    const why = v.why.slice();
+    if (why_out) |dst| dst.* = why;
+    log.err("[plugin] media {s} refused: {s}\n", .{ what, why });
+    if (v.code == .unsupported) return error.MediaUnsupported;
+    if (v.code == .too_large or v.code == .busy or std.mem.eql(u8, why, "InsufficientMemory")) return error.InsufficientMemory;
+    return error.PluginMediaFailed;
 }
 
 /// The placeholder id of `kind` (the run a plugin without `placeholder_rows` gets, and what the splice fills).
@@ -267,4 +300,17 @@ test "plugin media: pixels as an array or as host bytes reach the tower the same
         try testing.expectEqual(@as(usize, if (w == 'n') 0 else 1), Carriers.freed);
     }
     try testing.expectError(error.MediaUnsupported, pm.encode(.{ .kind = .image, .width = 'x' }, 9, 0, null));
+
+    // Split prepare + encodePrepared returns patchCount before tower runs and propagates refusal text.
+    var why: []const u8 = "";
+    try testing.expectError(error.MediaUnsupported, pm.prepare(.{ .kind = .image, .width = 'x' }, 0, &why));
+    try testing.expectEqualStrings("no such input", why);
+
+    Carriers.freed = 0;
+    var prep = try pm.prepare(.{ .kind = .image, .width = 'b' }, 0, null);
+    defer prep.deinit();
+    try testing.expectEqual(@as(u64, 2), prep.patchCount());
+    const split_rows = try pm.encodePrepared(&prep, 42, null, null);
+    defer _ = mlx.mlx_array_free(split_rows);
+    try testing.expectEqual(@as(c_int, 1), mlx.mlx_array_shape(split_rows)[1]);
 }

@@ -122,6 +122,13 @@ pub fn monotonicMs() i64 {
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
 }
 
+pub fn monotonicNs() i64 {
+    if (is_windows) return @as(i64, @intCast(GetTickCount64())) * std.time.ns_per_ms;
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
 test "homeFallback: Windows takes USERPROFILE only when HOME is unset" {
     try std.testing.expectEqualStrings("C:\\Users\\d", homeFallback(null, "C:\\Users\\d").?);
     try std.testing.expect(homeFallback("C:\\h", "C:\\Users\\d") == null);

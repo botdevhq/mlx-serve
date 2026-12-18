@@ -8,6 +8,7 @@ const log = @import("../../sdk/util/log.zig");
 const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
+const releasePromise = @import("admission/pending.zig").releasePromise;
 const commitSlotIfApplicable = @import("commit.zig").commitSlotIfApplicable;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
@@ -215,6 +216,7 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
     if (commit_cache) commitSlotIfApplicable(sch, slot);
     releasePluginSlot(slot);
+    releasePromise(sch, slot);
     if (commit_cache) publishHotCacheResidency(sch);
     // Restore by move: a slot that ended without committing still holds its checkout, and
     // the record now describes bytes that die with `slot.cache`. Above every early return.

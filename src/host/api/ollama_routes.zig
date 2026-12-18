@@ -293,7 +293,7 @@ fn showJson(io: std.Io, allocator: std.mem.Allocator, registry: *ModelRegistry, 
         .template = template,
         .has_chat = has_chat,
         .has_tools = has_chat,
-        .has_vision = mlx_engine.facts(e).images or sm.has_vision,
+        .has_vision = !http_server.launch().no_vision and (mlx_engine.facts(e).images or sm.has_vision),
         .has_thinking = has_chat and (model_discovery.templateSupportsThinking(template) or sm.has_thinking),
         .has_embedding = has_embedding,
     });
@@ -565,4 +565,32 @@ test "quantizationJson: a declared width is N-bit, an undeclared one is null" {
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("\"8-bit\"", quantizationJson(&buf, 8));
     try testing.expectEqualStrings("null", quantizationJson(&buf, 0));
+}
+
+test "/api/show masks vision capability under --no-vision on unloaded stubs" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"gemma4\",\"vision_config\":{\"hidden_size\":1152}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "{{ messages }}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStubWithArch("vl-show", path, 0, "gemma4");
+
+    const prev = http_server.launch().no_vision;
+    defer http_server.launch().no_vision = prev;
+
+    http_server.launch().no_vision = false;
+    const with_vis = (try showJson(io, a, reg, "vl-show")).?;
+    defer a.free(with_vis);
+    try testing.expect(std.mem.indexOf(u8, with_vis, "\"vision\"") != null);
+
+    http_server.launch().no_vision = true;
+    const masked = (try showJson(io, a, reg, "vl-show")).?;
+    defer a.free(masked);
+    try testing.expect(std.mem.indexOf(u8, masked, "\"vision\"") == null);
 }

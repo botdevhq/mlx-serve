@@ -20,6 +20,12 @@ pub const MediaItem = union(enum) {
     audio: *const chat_mod.AudioData,
 };
 
+/// Appends one trusted media placeholder slot token ID (e.g. `[IMG]`) to a rendered prompt token list.
+pub fn appendSlot(allocator: std.mem.Allocator, ids: *std.ArrayList(u32), token_id: u32) !void {
+    if (token_id == 0) return error.InvalidPlaceholder;
+    try ids.append(allocator, token_id);
+}
+
 /// Every media item in `messages`, in the order `chat.appendMediaContentParts`
 /// renders them.
 pub fn collectMediaItems(allocator: std.mem.Allocator, messages: []const chat_mod.Message) ![]MediaItem {

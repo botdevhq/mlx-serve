@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
+const crt = @import("../../../sdk/util/crt.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
 const keep_awake = @import("keep_awake.zig");
 const testing = std.testing;
@@ -13,13 +14,15 @@ const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
 const recordSlotCleanup = @import("../finish.zig").recordSlotCleanup;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const releasePromise = @import("../admission/pending.zig").releasePromise;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
-const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
-const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
-const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
-const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
+const media_encode = @import("../media_encode.zig");
+const VisionEncodeRequest = media_encode.VisionEncodeRequest;
+const EmbedRequest = media_encode.EmbedRequest;
+const runVisionEncode = media_encode.runVisionEncode;
+const runEmbedRequest = media_encode.runEmbedRequest;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const MAX_BATCH_GROUP = @import("../scheduler.zig").MAX_BATCH_GROUP;
 const Slot = @import("../slot.zig").Slot;
@@ -137,6 +140,9 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             }
         }
         _ = drainSideQueues(sch);
+        // Idle-TTL eviction is safe between decode ticks (no vision encode runs concurrently on
+        // the inference thread) and keeps a warm lazy tower from squatting past 60 s during decode.
+        _ = media_encode.evictIdleVisionTowers(sch, crt.monotonicNs(), media_encode.VISION_TOWER_IDLE_TTL_NS);
         if (load_req) |req| runLoadRequest(sch, req);
         if (unload_req) |req| runUnloadRequest(sch, req);
         if (load_req != null or unload_req != null) reviseHotCacheBudgets(sch, load_req == null);
@@ -150,8 +156,13 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
 }
 
 /// Cleanup, vision and embed work, drained on the inference thread. Returns
-/// whether there was any.
+/// whether there was any. Cold lazy media-tower loads defer to a quiescent
+/// boundary while text decode streams are active (bounded by `VISION_QUIESCENT_WAIT_MS`).
 pub fn drainSideQueues(sch: *Scheduler) bool {
+    return drainSideQueuesFor(sch, sch.decoding.items.len == 0);
+}
+
+pub fn drainSideQueuesFor(sch: *Scheduler, allow_cold_vision: bool) bool {
     // 0a. Drain slots queued for cleanup. Conn threads hand finished
     //     slots here in `complete()` — we own the mlx stream binding,
     //     so freeing per-slot KVCache + vision_embeddings + ssm_entries
@@ -165,12 +176,15 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     //     ticks) so they share the inference thread's mlx stream cleanly.
     var vision_batch: [4]*VisionEncodeRequest = undefined;
     var vision_n: usize = 0;
+    var expired_vision: [4]*VisionEncodeRequest = undefined;
+    var expired_n: usize = 0;
     var embed_batch: [4]*EmbedRequest = undefined;
     var embed_n: usize = 0;
     var export_batch: [4]*CacheExportRequest = undefined;
     var export_n: usize = 0;
     var import_batch: [4]*CacheImportRequest = undefined;
     var import_n: usize = 0;
+    const now_ms = crt.monotonicMs();
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
@@ -178,8 +192,19 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             cleanup_batch[cleanup_n] = sch.cleanup_queue.orderedRemove(0);
             cleanup_n += 1;
         }
-        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0) {
-            vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
+        var v_idx: usize = 0;
+        while (v_idx < sch.vision_queue.items.len and vision_n < vision_batch.len) {
+            const vreq = sch.vision_queue.items[v_idx];
+            if (!allow_cold_vision and media_encode.needsColdTowerLoad(vreq)) {
+                if (vreq.enqueued_ms > 0 and now_ms - vreq.enqueued_ms >= media_encode.VISION_QUIESCENT_WAIT_MS and expired_n < expired_vision.len) {
+                    expired_vision[expired_n] = sch.vision_queue.orderedRemove(v_idx);
+                    expired_n += 1;
+                    continue;
+                }
+                v_idx += 1;
+                continue;
+            }
+            vision_batch[vision_n] = sch.vision_queue.orderedRemove(v_idx);
             vision_n += 1;
         }
         while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
@@ -218,6 +243,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // record must not outlive the bytes `s.deinit()` frees.
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
         releasePluginSlot(s);
+        releasePromise(sch, s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
         s.deinit();
     }
@@ -226,11 +252,15 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         _ = mlx.mlx_clear_cache();
     }
+    for (expired_vision[0..expired_n]) |req| {
+        log.warn("[vision] deferred cold tower load exceeded quiescent wait ({d} ms); returning retryable 503\n", .{media_encode.VISION_QUIESCENT_WAIT_MS});
+        media_encode.failVisionRequest(sch, req, "EngineBusy");
+    }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
     for (export_batch[0..export_n]) |req| peer_transfer.runCacheExportRequest(sch, req);
     for (import_batch[0..import_n]) |req| peer_transfer.runCacheImportRequest(sch, req);
-    return cleanup_n + vision_n + embed_n + export_n + import_n > 0;
+    return cleanup_n + vision_n + expired_n + embed_n + export_n + import_n > 0;
 }
 
 // ── tests ──

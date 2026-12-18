@@ -71,21 +71,28 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     // grows. Adding the resident entry here again would invent a third copy
     // and reject long warm prompts (and even cache misses) spuriously.
     const needed: u64 = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
-    // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
-    // on every model switch. Stale by at most one entry, which is all a hint has to be.
-    const evictable: u64 = if (http_server.launch().global_scheduler) |sch|
-        sch.resident_hot_cache_bytes.load(.monotonic)
+    // Resident lazy media towers are always reclaimable before a text prefill, never pinned by
+    // any prompt's prefix. Crediting them in both `evictable` and `reclaimable` keeps
+    // `pinnedResidentBytes` exact while preventing false refusals while a tower is warm.
+    const tower_reclaimable: u64 = if (http_server.launch().global_scheduler) |sch|
+        sch.resident_vision_tower_bytes.load(.monotonic)
     else
         0;
+    // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
+    // on every model switch. Stale by at most one entry, which is all a hint has to be.
+    const evictable: u64 = (if (http_server.launch().global_scheduler) |sch|
+        sch.resident_hot_cache_bytes.load(.monotonic)
+    else
+        0) +| tower_reclaimable;
     // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
     // genuinely evictable. Still a published snapshot, never the cache pointer.
-    const reclaimable: u64 = if (http_server.launch().global_scheduler) |sch|
+    const reclaimable: u64 = (if (http_server.launch().global_scheduler) |sch|
         if (prompt_tokens) |toks|
             scheduler_mod.reclaimableHotCacheBytesFor(sch, toks)
         else
             sch.reclaimable_hot_cache_bytes.load(.monotonic)
     else
-        0;
+        0) +| tower_reclaimable;
     return .{ .needed = needed, .available = available, .evictable = evictable, .reclaimable = reclaimable, .chunk = chunk };
 }
 

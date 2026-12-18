@@ -1563,6 +1563,7 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
     var sch: scheduler_mod.Scheduler = undefined;
     sch.resident_hot_cache_bytes = .init(9000 * MB);
     sch.reclaimable_hot_cache_bytes = .init(8000 * MB);
+    sch.resident_vision_tower_bytes = .init(0);
     http_server.launch().global_scheduler = &sch;
     defer http_server.launch().global_scheduler = null;
     for ([_][]const u8{ "qwen3_5", "qwen3_5_moe", "llama", "gemma4", "qwen4_exp" }) |mt| {
@@ -1573,6 +1574,14 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
         try t.expectEqual(9000 * MB, bill.evictable);
         try t.expectEqual(8000 * MB, bill.reclaimable);
     }
+    // Resident lazy vision tower bytes are fully reclaimable (and never pinned).
+    sch.resident_vision_tower_bytes = .init(3200 * MB);
+    var cfg = qwen4ExpOomConfig();
+    cfg.model_type = "llama";
+    cfg.legacy.caps.long_ctx = false;
+    const bill_with_tower = prefillAdmissionBill(&cfg, 100_000, 2048, null, null, .{});
+    try t.expectEqual((9000 + 3200) * MB, bill_with_tower.evictable);
+    try t.expectEqual((8000 + 3200) * MB, bill_with_tower.reclaimable);
 }
 
 /// The live 364k agent session: `qwen4ExpOomConfig` plus the deployed pack's indexer budget 2048,

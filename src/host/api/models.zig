@@ -224,7 +224,9 @@ pub fn renderModelEntry(
         const prefill = if (mf.qwen4_w8a8) |mode| switch (mode) {
             inline else => |m| ",\"qwen4_w8a8\":\"" ++ @tagName(m) ++ "\"",
         } else "";
-        const has_vision = mf.images;
+        const allow_vision = !http_server.launch().no_vision;
+        const has_vision = allow_vision and mf.images;
+        const has_video = allow_vision and mf.video;
         const has_audio = mf.audio;
         var caps = try readyCapsJson(allocator, .{
             .has_chat = has_chat,
@@ -254,7 +256,7 @@ pub fn renderModelEntry(
         } else try allocator.dupe(u8, "");
         defer allocator.free(speech_part);
 
-        const mods = try inputModalities(allocator, has_vision, mf.video, has_audio);
+        const mods = try inputModalities(allocator, has_vision, has_video, has_audio);
         defer allocator.free(mods);
 
         // Loaded and unloaded rows report the same `architecture` — the
@@ -418,7 +420,8 @@ pub fn renderModelEntry(
         if (is_gguf_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\"]");
         if (sm.found and sm.has_transcription) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
         if (sm.found and sm.is_aligner) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"alignment\"]");
-        if (!sm.found or !(sm.has_chat or sm.has_vision or stub_has_embedding)) break :blk try allocator.dupe(u8, "");
+        const stub_has_vision = !http_server.launch().no_vision and sm.found and sm.has_vision;
+        if (!sm.found or !(sm.has_chat or stub_has_vision or stub_has_embedding)) break :blk try allocator.dupe(u8, "");
         var b = std.ArrayList(u8).empty;
         errdefer b.deinit(allocator);
         try b.appendSlice(allocator, ",\"capabilities\":[");
@@ -438,7 +441,7 @@ pub fn renderModelEntry(
             try add(allocator, &b, &n, "streaming");
             try add(allocator, &b, &n, "json_schema");
         }
-        if (sm.has_vision) try add(allocator, &b, &n, "vision");
+        if (stub_has_vision) try add(allocator, &b, &n, "vision");
         if (stub_has_embedding) try add(allocator, &b, &n, "embeddings");
         try b.append(allocator, ']');
         break :blk try b.toOwnedSlice(allocator);
@@ -452,8 +455,9 @@ pub fn renderModelEntry(
     const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, stub_budget, mlxGgufClaims(io, entry));
     defer allocator.free(facts);
 
-    const mods_part: []const u8 = if (sm.found and (sm.has_vision or sm.has_audio or sm.has_chat) or is_gguf_stub) blk: {
-        const m = try inputModalities(allocator, sm.found and sm.has_vision, sm.found and sm.has_vision and sm.has_video, sm.found and sm.has_audio);
+    const stub_has_vision = !http_server.launch().no_vision and sm.found and sm.has_vision;
+    const mods_part: []const u8 = if (sm.found and (stub_has_vision or sm.has_audio or sm.has_chat) or is_gguf_stub) blk: {
+        const m = try inputModalities(allocator, stub_has_vision, stub_has_vision and sm.has_video, sm.found and sm.has_audio);
         defer allocator.free(m);
         break :blk try std.fmt.allocPrint(allocator, ",\"input_modalities\":{s}", .{m});
     } else try allocator.dupe(u8, "");
@@ -1660,4 +1664,37 @@ test "modelEngineName: native dsv4 reports mlx, embedded engines report themselv
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
+}
+
+test "models: --no-vision masks vision capability and image modality on unloaded stubs" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"gemma4\",\"vision_config\":{\"hidden_size\":1152}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "{{ messages }}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const e = try reg.registerStubWithArch("vl-stub", path, 0, "gemma4");
+    _ = stubMeta(io, a, path);
+
+    const prev = http_server.launch().no_vision;
+    defer http_server.launch().no_vision = prev;
+
+    http_server.launch().no_vision = false;
+    const with_vis = try renderModelEntry(a, io, e, null);
+    defer a.free(with_vis);
+    try testing.expect(std.mem.indexOf(u8, with_vis, "\"vision\"") != null);
+    try testing.expect(std.mem.indexOf(u8, with_vis, "\"image\"") != null);
+
+    http_server.launch().no_vision = true;
+    const masked = try renderModelEntry(a, io, e, null);
+    defer a.free(masked);
+    try testing.expect(std.mem.indexOf(u8, masked, "\"vision\"") == null);
+    try testing.expect(std.mem.indexOf(u8, masked, "\"image\"") == null);
+    // Stub cache keeps the underlying pack metadata intact across opt-out toggles.
+    try testing.expect(peekStubMeta(io, path).has_vision);
 }

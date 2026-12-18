@@ -77,6 +77,7 @@ pub fn dropMedia(allocator: std.mem.Allocator, messages: []chat_mod.Message, own
         m.images = null;
         m.videos = null;
         m.audio = null;
+        m.parts = null;
     }
 }
 

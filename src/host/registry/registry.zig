@@ -1043,6 +1043,22 @@ pub const ModelRegistry = struct {
         }
     }
 
+    /// Adjust a `.ready` entry's tracked resident footprint when an on-demand sub-component
+    /// (such as a lazy media tower) loads or evicts. Caller holds `mutex`.
+    pub fn adjustResidentBytesLocked(self: *ModelRegistry, entry: *LoadedModel, add: u64, sub: u64) void {
+        if (entry.state != .ready) return;
+        if (add > 0) {
+            entry.bytes_resident +|= add;
+            if (entry.bytes_live > 0) entry.bytes_live +|= add;
+            self.current_resident_bytes +|= add;
+        }
+        if (sub > 0) {
+            entry.bytes_resident -|= sub;
+            if (entry.bytes_live > 0) entry.bytes_live -|= sub;
+            self.accountEvictedLocked(sub);
+        }
+    }
+
     /// Release a borrowed pointer obtained from `ensureLoaded`. Decrements
     /// the refcount and bumps `last_used_ns` so LRU picks an older entry
     /// over this one next. Wakes anyone waiting on eviction.

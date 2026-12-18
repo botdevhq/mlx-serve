@@ -42,6 +42,7 @@ const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
+const media_encode = @import("media_encode.zig");
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
 
@@ -471,6 +472,10 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .fits = fits_fn,
             };
             var fits = Probe.call(&probe);
+            // Evict any resident lazy media tower before refusing prefill or evicting hot prefix cache.
+            if (!fits) if (media_encode.evictAllVisionTowers(sch, null) > 0) {
+                fits = Probe.call(&probe);
+            };
             // The encoder cache is the cheapest memory to give back: a miss costs one encode.
             if (!fits) if (slot.model.vision_encoder) |ve| if (ve.emb_cache.bytes > 0) {
                 log.info("[scheduler] prefill does not fit: dropping {d}MB of cached media embeddings\n", .{ve.emb_cache.bytes / (1024 * 1024)});

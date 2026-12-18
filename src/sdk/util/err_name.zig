@@ -38,6 +38,7 @@ pub const Known = error{
     ModelNotReady,
     SlotFailed,
     Open,
+    MediaUnsupported,
     VideoUnsupported,
     EngineFailed,
 };
@@ -48,11 +49,17 @@ pub inline fn last() []const u8 {
     return last_tls.get().*;
 }
 
-/// The error `name` stands for on this side.
-pub fn toError(name: []const u8) Known {
+/// Look up a `Known` error by name without mutating `last_tls` (safe for non-static/heap slices).
+pub fn knownError(name: []const u8) ?Known {
     inline for (@typeInfo(Known).error_set.error_names.?) |e| {
         if (std.mem.eql(u8, name, e)) return @field(Known, e);
     }
+    return null;
+}
+
+/// The error `name` stands for on this side.
+pub fn toError(name: []const u8) Known {
+    if (knownError(name)) |k| return k;
     last_tls.get().* = name;
     return error.EngineFailed;
 }
@@ -71,4 +78,14 @@ test "err_name: a known name comes back as the same error; an unknown one keeps 
     try std.testing.expectEqual(error.MissingVisionWeights, toError("MissingVisionWeights"));
     try std.testing.expectEqualStrings("InvalidQwen4Indexer", last());
     try check(null);
+
+    // knownError maps known names and returns null for unknown heap slices without touching `last`.
+    try std.testing.expectEqual(@as(?Known, error.InsufficientMemory), knownError("InsufficientMemory"));
+    try std.testing.expectEqual(@as(?Known, error.MediaUnsupported), knownError("MediaUnsupported"));
+    try std.testing.expectEqual(@as(?Known, error.EngineBusy), knownError("EngineBusy"));
+    const heap_name = try std.testing.allocator.dupe(u8, "TransientHeapError");
+    try std.testing.expectEqual(@as(?Known, null), knownError(heap_name));
+    std.testing.allocator.free(heap_name);
+    // `last()` must still point to the earlier static slice, never the freed heap buffer.
+    try std.testing.expectEqualStrings("InvalidQwen4Indexer", last());
 }

@@ -298,7 +298,8 @@ pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, request
     };
     const other_reserved = http_server.cacheTransferReservedBytes() -| already_reserved;
     const headroom = ceiling -| active_mem -| other_reserved;
-    const reclaimable = scheduler.resident_hot_cache_bytes.load(.monotonic);
+    const reclaimable = scheduler.resident_hot_cache_bytes.load(.monotonic) +|
+        scheduler.resident_vision_tower_bytes.load(.monotonic);
     return peak <= headroom +| reclaimable;
 }
 

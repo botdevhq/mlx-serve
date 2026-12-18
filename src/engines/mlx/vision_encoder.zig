@@ -108,6 +108,12 @@ pub const EmbeddingCache = struct {
     bytes: usize = 0,
     clock: u64 = 0,
 
+    /// Read-only presence check (does not bump LRU clock or allocate an array ref).
+    pub fn contains(self: *const EmbeddingCache, key: u64) bool {
+        for (self.entries.items) |e| if (e.key == key) return true;
+        return false;
+    }
+
     /// A new handle to the cached rows (caller frees), or null.
     pub fn get(self: *EmbeddingCache, key: u64) ?mlx.mlx_array {
         for (self.entries.items) |*e| {
@@ -155,6 +161,23 @@ pub const EmbeddingCache = struct {
             return;
         };
         self.bytes += bytes;
+    }
+
+    /// Evict every entry not touched since `epoch` (`last_used <= epoch`); returns freed bytes.
+    pub fn evictUnused(self: *EmbeddingCache, epoch: u64) u64 {
+        var freed: u64 = 0;
+        var i: usize = 0;
+        while (i < self.entries.items.len) {
+            if (self.entries.items[i].last_used <= epoch) {
+                const gone = self.entries.swapRemove(i);
+                _ = mlx.mlx_array_free(gone.emb);
+                self.bytes -= gone.bytes;
+                freed += gone.bytes;
+            } else {
+                i += 1;
+            }
+        }
+        return freed;
     }
 
     /// Drop everything: the bytes go back to a request that needs them.

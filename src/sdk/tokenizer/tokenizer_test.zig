@@ -1421,6 +1421,27 @@ test "reservedOutputIds: a media placeholder the template renders is never outpu
     try testing.expectEqualSlices(u32, &.{ 54, 60, 0 }, ids);
 }
 
+test "reservedOutputIds: native empty-template chat still suppresses [IMG], [IMG_BREAK], and [IMG_END]" {
+    const alloc = testing.allocator;
+    const flagged = [_]FlaggedSpecial{
+        .{ .id = 2, .content = "</s>" },
+        .{ .id = 9, .content = "[TOOL_CALLS]" },
+        .{ .id = 10, .content = "[IMG]" },
+        .{ .id = 12, .content = "[IMG_BREAK]" },
+        .{ .id = 13, .content = "[IMG_END]" },
+        .{ .id = 34, .content = "[THINK]" },
+    };
+    // With placeholder_ids carrying 10 (deduplicated) and empty template (native chat): masks 10, 12, 13 only.
+    const with_ph = try reservedOutputIds(alloc, &flagged, "", &[_]u32{2}, &.{ 10, 0, 0 });
+    defer alloc.free(with_ph);
+    try testing.expectEqualSlices(u32, &.{ 10, 12, 13 }, with_ph);
+
+    // Even with empty placeholder_ids (e.g. text-only / --no-vision): still masks 10, 12, 13, leaving THINK/TOOL_CALLS/EOS free.
+    const no_ph = try reservedOutputIds(alloc, &flagged, "", &[_]u32{2}, &.{});
+    defer alloc.free(no_ph);
+    try testing.expectEqualSlices(u32, &.{ 10, 12, 13 }, no_ph);
+}
+
 test "K2-Horizon markers decode to the canonical think / GLM tool-tag spellings" {
     const allocator = testing.allocator;
     var tok = Tokenizer.initEmptyForTests(allocator, .byte_level_bpe);

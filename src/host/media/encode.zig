@@ -136,14 +136,20 @@ fn encodeMediaItems(allocator: std.mem.Allocator, lm: *LoadedModel, items: []con
         .item_runs = runs,
         .allocator = allocator,
     };
+    clearLastFailureDetail();
     const arr = sch.encodeVision(&req) catch |err| {
         if (req.item_keep) |keeps| freeKeepMasks(allocator, keeps);
+        if (req.error_detail) |d| {
+            setLastFailureDetail(d);
+            allocator.free(d);
+        }
         if (req.error_name) |e| {
             log.err("Vision encode (via scheduler) failed: {s}\n", .{e});
             allocator.free(e);
         }
         return err;
     };
+    if (req.error_detail) |d| allocator.free(d);
     var p: usize = 0;
     for (items, item_tokens) |item, *n| {
         const count = piecesOf(item);
@@ -258,10 +264,38 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
     return out;
 }
 
+threadlocal var last_failure_detail_buf: [256]u8 = undefined;
+threadlocal var last_failure_detail_len: usize = 0;
+
+fn clearLastFailureDetail() void {
+    last_failure_detail_len = 0;
+}
+
+fn setLastFailureDetail(detail: []const u8) void {
+    const n = @min(detail.len, last_failure_detail_buf.len);
+    @memcpy(last_failure_detail_buf[0..n], detail[0..n]);
+    last_failure_detail_len = n;
+}
+
+fn takeLastFailureDetail() ?[]const u8 {
+    if (last_failure_detail_len == 0) return null;
+    const n = last_failure_detail_len;
+    last_failure_detail_len = 0;
+    return last_failure_detail_buf[0..n];
+}
+
 /// The error response for a failed `prepareMultimodalPrompt`.
 pub fn multimodalFailure(err: anyerror) struct { status: []const u8, code: u16, kind: []const u8, message: []const u8 } {
+    const detail = takeLastFailureDetail();
     if (err == error.VideoUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "video input is not supported by this model's loaded vision tower" };
+    if (err == error.MediaUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = detail orelse "media input is unsupported or exceeds this model's image limits" };
     if (err == error.MediaPlaceholderMismatch) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = MEDIA_PLACEHOLDER_REJECT };
+    if (err == error.InsufficientMemory or err == error.NotEnoughMemory or err == error.OutOfMemory) {
+        return .{ .status = "503 Service Unavailable", .code = 503, .kind = "server_error", .message = "insufficient GPU memory for media encoding; retry shortly" };
+    }
+    if (err == error.Timeout or err == error.EngineBusy) {
+        return .{ .status = "503 Service Unavailable", .code = 503, .kind = "server_error", .message = "media encoder is temporarily busy; retry shortly" };
+    }
     return .{ .status = "500 Internal Server Error", .code = 500, .kind = "server_error", .message = "media encoding failed" };
 }
 
@@ -403,4 +437,30 @@ test "parseAudioContent decodes base64 float32 PCM and rejects bad lengths" {
 
     // 6 decoded bytes is not a whole number of float32s → rejected.
     try testing.expect(parseAudioContent(testing.allocator, "AAAAAAAA") == null);
+}
+
+test "multimodalFailure maps InsufficientMemory and busy/timeout errors to retryable HTTP 503" {
+    const oom = multimodalFailure(error.InsufficientMemory);
+    try testing.expectEqual(@as(u16, 503), oom.code);
+    try testing.expectEqualStrings("503 Service Unavailable", oom.status);
+    try testing.expectEqualStrings("server_error", oom.kind);
+
+    try testing.expectEqual(@as(u16, 503), multimodalFailure(error.NotEnoughMemory).code);
+    try testing.expectEqual(@as(u16, 503), multimodalFailure(error.OutOfMemory).code);
+    try testing.expectEqual(@as(u16, 503), multimodalFailure(error.Timeout).code);
+    try testing.expectEqual(@as(u16, 503), multimodalFailure(error.EngineBusy).code);
+
+    // Client errors stay 400; unknown failures stay 500.
+    try testing.expectEqual(@as(u16, 400), multimodalFailure(error.VideoUnsupported).code);
+    try testing.expectEqual(@as(u16, 400), multimodalFailure(error.MediaUnsupported).code);
+    try testing.expectEqual(@as(u16, 400), multimodalFailure(error.MediaPlaceholderMismatch).code);
+    try testing.expectEqual(@as(u16, 500), multimodalFailure(error.VisionEncodeFailed).code);
+
+    // Actionable detail with dimensions passes through once on MediaUnsupported and resets cleanly.
+    setLastFailureDetail("image exceeds max cap (12100 patches, 1540x1540) for input 3200x2400; crop or downscale");
+    const detailed = multimodalFailure(error.MediaUnsupported);
+    try testing.expectEqual(@as(u16, 400), detailed.code);
+    try testing.expect(std.mem.indexOf(u8, detailed.message, "3200x2400") != null);
+    const fallback = multimodalFailure(error.MediaUnsupported);
+    try testing.expectEqualStrings("media input is unsupported or exceeds this model's image limits", fallback.message);
 }

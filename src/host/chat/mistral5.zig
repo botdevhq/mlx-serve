@@ -2,7 +2,10 @@
 const std = @import("std");
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Message = @import("types.zig").Message;
+const ContentPart = @import("types.zig").ContentPart;
 const ToolCall = @import("types.zig").ToolCall;
+const isImageItemStart = @import("serialize.zig").isImageItemStart;
+const placeholders = @import("../media/placeholders.zig");
 const looseRepair = @import("tools/json_repair.zig").looseRepairToolCallJson;
 const Split = @import("reasoning/think_tags.zig").ThinkSplit;
 const Call = @import("tools/parse.zig").ParsedToolCall;
@@ -70,7 +73,43 @@ const Prompt = struct {
         try self.text(s);
         try self.ids.append(self.a, start + 1);
     }
+    fn pairMsg(self: *Prompt, start: u32, msg: Message) !void {
+        try self.ids.append(self.a, start);
+        try self.body(msg);
+        try self.ids.append(self.a, start + 1);
+    }
+    fn body(self: *Prompt, msg: Message) !void {
+        const n_imgs = imageItemCount(msg);
+        const img_id: u32 = self.tok.special_tokens.get("[IMG]") orelse 10;
+        if (msg.parts) |parts| {
+            var part_imgs: usize = 0;
+            for (parts) |pt| if (pt == .image) {
+                part_imgs += 1;
+            };
+            if (part_imgs == n_imgs) {
+                for (parts) |pt| switch (pt) {
+                    .text => |t| try self.text(t),
+                    .image => try placeholders.appendSlot(self.a, &self.ids, img_id),
+                };
+                return;
+            }
+        }
+        for (0..n_imgs) |_| try placeholders.appendSlot(self.a, &self.ids, img_id);
+        try self.text(msg.content);
+    }
 };
+
+fn imageItemCount(msg: Message) usize {
+    const imgs = msg.images orelse return 0;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < imgs.len) {
+        count += 1;
+        i += 1;
+        while (i < imgs.len and !isImageItemStart(imgs[i])) i += 1;
+    }
+    return count;
+}
 
 fn toolsJson(a: Alloc, tools: Value) ![]const u8 {
     if (tools != .array) return error.InvalidTools;
@@ -104,8 +143,11 @@ fn historyArgs(a: Alloc, raw: []const u8) ![]const u8 {
 }
 
 // True when the next turns are exactly these calls' results, whatever their order. Results carry
-// no ID on the wire, so they are reordered only when every call names its own distinct one.
+// no ID on the wire, so they are reordered only when every call names its own distinct one and
+// none of the results carry media (reordering media-bearing tool turns would swap slots against
+// `collectMediaItems()`).
 fn answered(calls: []const ToolCall, turns: []const Message) bool {
+    for (turns) |t| if (t.images != null or t.videos != null or t.audio != null) return false;
     for (calls, 0..) |call, n| {
         if (call.id.len == 0) return false;
         for (calls[0..n]) |prev| if (std.mem.eql(u8, prev.id, call.id)) return false;
@@ -153,7 +195,7 @@ pub fn render(alloc: Alloc, tok: *const Tokenizer, messages: []const Message, to
                 try p.pair(36, try settings(a, word, format));
                 first = false;
             }
-            try p.pair(3, msg.content);
+            try p.pairMsg(3, msg);
         } else if (std.mem.eql(u8, msg.role, "assistant")) {
             if (msg.reasoning_content) |r| try p.pair(34, r);
             try p.text(msg.content);
@@ -171,14 +213,14 @@ pub fn render(alloc: Alloc, tok: *const Tokenizer, messages: []const Message, to
                 const results = messages[i + 1 ..][0..calls.len];
                 for (calls) |call| for (results) |r| {
                     if (std.mem.eql(u8, r.tool_call_id orelse "", call.id)) {
-                        try p.pair(7, r.content);
+                        try p.pairMsg(7, r);
                         break;
                     }
                 };
                 i += calls.len;
             }
         } else if (std.mem.eql(u8, msg.role, "tool")) {
-            try p.pair(7, msg.content);
+            try p.pairMsg(7, msg);
         } else return error.InvalidRole;
     }
     if (first) return error.MissingUser;
@@ -409,4 +451,206 @@ test "Mistral5 direct, unclosed and repeated control tokens" {
     _ = try r.feed(a, 35, "[/THINK]", false);
     _ = try r.feed(a, 1240, "ok", false);
     try std.testing.expectEqualStrings("<think>ok", r.split().content);
+}
+
+fn makeTestTekkenTokenizer(a: Alloc) !Tokenizer {
+    const load_mod = @import("../../sdk/tokenizer/load.zig");
+    // Minimal byte-level Tekken tokenizer with ASCII vocab + Mistral 5 control tokens.
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a,
+        \\{"version":"1.0","added_tokens":[
+        \\ {"id":0,"content":"<unk>","special":true},
+        \\ {"id":1,"content":"<s>","special":true},
+        \\ {"id":2,"content":"</s>","special":true},
+        \\ {"id":3,"content":"[INST]","special":true},
+        \\ {"id":4,"content":"[/INST]","special":true},
+        \\ {"id":5,"content":"[AVAILABLE_TOOLS]","special":true},
+        \\ {"id":6,"content":"[/AVAILABLE_TOOLS]","special":true},
+        \\ {"id":7,"content":"[TOOL_RESULTS]","special":true},
+        \\ {"id":8,"content":"[/TOOL_RESULTS]","special":true},
+        \\ {"id":9,"content":"[TOOL_CALLS]","special":true},
+        \\ {"id":10,"content":"[IMG]","special":true},
+        \\ {"id":12,"content":"[IMG_BREAK]","special":true},
+        \\ {"id":13,"content":"[IMG_END]","special":true},
+        \\ {"id":17,"content":"[SYSTEM_PROMPT]","special":true},
+        \\ {"id":18,"content":"[/SYSTEM_PROMPT]","special":true},
+        \\ {"id":32,"content":"[ARGS]","special":true},
+        \\ {"id":34,"content":"[THINK]","special":true},
+        \\ {"id":35,"content":"[/THINK]","special":true},
+        \\ {"id":36,"content":"[MODEL_SETTINGS]","special":true},
+        \\ {"id":37,"content":"[/MODEL_SETTINGS]","special":true}
+        \\],"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        \\ {"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
+        \\ {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}
+        \\]},"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+        \\"model":{"type":"BPE","vocab":{
+    );
+    const bytes_to_unicode = @import("../../sdk/tokenizer/pretokenize.zig").buildBytesToUnicode();
+    for (0..256) |b| {
+        const cp = bytes_to_unicode[b];
+        var utf8: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &utf8) catch unreachable;
+        if (b > 0) try buf.append(a, ',');
+        try buf.append(a, '"');
+        for (utf8[0..n]) |c| {
+            switch (c) {
+                '"' => try buf.appendSlice(a, "\\\""),
+                '\\' => try buf.appendSlice(a, "\\\\"),
+                else => try buf.append(a, c),
+            }
+        }
+        try buf.print(a, "\":{d}", .{1000 + b});
+    }
+    try buf.appendSlice(a, "},\"merges\":[]}}");
+    var tok = try load_mod.parseTokenizerContent(std.testing.io, a, buf.items);
+    tok.pretok_style = .tekken;
+    return tok;
+}
+
+fn countToken(ids: []const u32, target: u32) usize {
+    var n: usize = 0;
+    for (ids) |id| if (id == target) {
+        n += 1;
+    };
+    return n;
+}
+
+test "Mistral5 multimodal: single-image user turn, literal [IMG] safety, and fallback order" {
+    const a = std.testing.allocator;
+    var tok = try makeTestTekkenTokenizer(a);
+    defer tok.deinit();
+    try std.testing.expect(active(&tok));
+
+    const img = [_]@import("types.zig").ImageData{.{ .pixels = "rgb", .width = 1, .height = 1 }};
+
+    // Ordered typed parts: text -> image -> text (with literal "[IMG]" text that must NOT become token 10).
+    const parts = [_]ContentPart{
+        .{ .text = "before " },
+        .image,
+        .{ .text = " literal [IMG] after" },
+    };
+    const msgs_parts = [_]Message{.{
+        .role = "user",
+        .content = "before \n literal [IMG] after",
+        .images = &img,
+        .parts = &parts,
+    }};
+    const ids_parts = try render(a, &tok, &msgs_parts, null, "high", null, false);
+    defer a.free(ids_parts);
+    try std.testing.expectEqual(@as(usize, 1), countToken(ids_parts, 10));
+    const inst_open = std.mem.indexOfScalar(u32, ids_parts, 3).?;
+    const inst_close = std.mem.indexOfScalar(u32, ids_parts, 4).?;
+    const img_pos = std.mem.indexOfScalar(u32, ids_parts, 10).?;
+    // Token 10 sits strictly between "before " and " literal [IMG] after" inside [INST]..[/INST].
+    try std.testing.expect(img_pos > inst_open + 1);
+    try std.testing.expect(img_pos + 1 < inst_close);
+
+    // Fallback path (e.g. Ollama /api/chat with images + content, parts == null): emits [IMG] before text.
+    const msgs_fallback = [_]Message{.{
+        .role = "user",
+        .content = "describe",
+        .images = &img,
+    }};
+    const ids_fb = try render(a, &tok, &msgs_fallback, null, "high", null, false);
+    defer a.free(ids_fb);
+    try std.testing.expectEqual(@as(usize, 1), countToken(ids_fb, 10));
+    const fb_inst = std.mem.indexOfScalar(u32, ids_fb, 3).?;
+    try std.testing.expectEqual(@as(u32, 10), ids_fb[fb_inst + 1]);
+}
+
+test "Mistral5 multimodal: multi-image interleaved user turn and multi-turn history match collectMediaItems" {
+    const a = std.testing.allocator;
+    var tok = try makeTestTekkenTokenizer(a);
+    defer tok.deinit();
+
+    const imgs2 = [_]@import("types.zig").ImageData{
+        .{ .pixels = "rgb1", .width = 1, .height = 1 },
+        .{ .pixels = "rgb2", .width = 1, .height = 1 },
+    };
+    const img1 = [_]@import("types.zig").ImageData{.{ .pixels = "rgb3", .width = 1, .height = 1 }};
+    const parts_t1 = [_]ContentPart{
+        .{ .text = "A:" },
+        .image,
+        .{ .text = "B:" },
+        .image,
+        .{ .text = "diff?" },
+    };
+    const parts_t2 = [_]ContentPart{
+        .image,
+        .{ .text = "and C?" },
+    };
+    const history = [_]Message{
+        .{ .role = "user", .content = "A:\nB:\ndiff?", .images = &imgs2, .parts = &parts_t1 },
+        .{ .role = "assistant", .content = "They differ." },
+        .{ .role = "user", .content = "and C?", .images = &img1, .parts = &parts_t2 },
+    };
+    const ids = try render(a, &tok, &history, null, "high", null, false);
+    defer a.free(ids);
+    const items = try placeholders.collectMediaItems(a, &history);
+    defer a.free(items);
+    try std.testing.expectEqual(@as(usize, 3), items.len);
+    try std.testing.expectEqual(items.len, countToken(ids, 10));
+
+    // Verify all 3 placeholders appear strictly in increasing order, split across the two [INST] blocks.
+    var pos: [3]usize = undefined;
+    var k: usize = 0;
+    for (ids, 0..) |id, idx| if (id == 10) {
+        pos[k] = idx;
+        k += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 3), k);
+    const first_close = std.mem.indexOfScalar(u32, ids, 4).?;
+    try std.testing.expect(pos[0] < pos[1] and pos[1] < first_close and first_close < pos[2]);
+}
+
+test "Mistral5 multimodal: tool results with images emit placeholders and disable out-of-order reordering" {
+    const a = std.testing.allocator;
+    var tok = try makeTestTekkenTokenizer(a);
+    defer tok.deinit();
+
+    const img_b = [_]@import("types.zig").ImageData{.{ .pixels = "imgB", .width = 1, .height = 1 }};
+    const img_a = [_]@import("types.zig").ImageData{.{ .pixels = "imgA", .width = 1, .height = 1 }};
+    const calls = [_]ToolCall{
+        .{ .id = "call_a", .name = "snap", .arguments = "{\"tab\":1}" },
+        .{ .id = "call_b", .name = "snap", .arguments = "{\"tab\":2}" },
+    };
+    const parts_b = [_]ContentPart{ .{ .text = "BB" }, .image };
+    const parts_a = [_]ContentPart{ .{ .text = "AA" }, .image };
+    const swapped_tool_turns = [_]Message{
+        .{ .role = "tool", .content = "BB", .tool_call_id = "call_b", .images = &img_b, .parts = &parts_b },
+        .{ .role = "tool", .content = "AA", .tool_call_id = "call_a", .images = &img_a, .parts = &parts_a },
+    };
+
+    // Out-of-order tool results carrying images MUST NOT reorder (images would swap vs collectMediaItems).
+    try std.testing.expect(!answered(&calls, &swapped_tool_turns));
+
+    const convo = [_]Message{
+        .{ .role = "user", .content = "take two screenshots" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        swapped_tool_turns[0],
+        swapped_tool_turns[1],
+    };
+    const ids = try render(a, &tok, &convo, null, "high", null, false);
+    defer a.free(ids);
+    const items = try placeholders.collectMediaItems(a, &convo);
+    defer a.free(items);
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqual(@as(usize, 2), countToken(ids, 10));
+
+    // Verify first [TOOL_RESULTS] block contains "BB" followed by token 10, and second contains "AA" followed by token 10.
+    const tr1 = std.mem.indexOfScalar(u32, ids, 7).?;
+    const tr1_end = std.mem.indexOfScalarPos(u32, ids, tr1 + 1, 8).?;
+    const tr2 = std.mem.indexOfScalarPos(u32, ids, tr1_end + 1, 7).?;
+    const tr2_end = std.mem.indexOfScalarPos(u32, ids, tr2 + 1, 8).?;
+    const tok_b = try tok.encodeTekkenText(a, "BB");
+    defer a.free(tok_b);
+    const tok_a = try tok.encodeTekkenText(a, "AA");
+    defer a.free(tok_a);
+    try std.testing.expectEqualSlices(u32, tok_b, ids[tr1 + 1 .. tr1 + 1 + tok_b.len]);
+    try std.testing.expectEqual(@as(u32, 10), ids[tr1 + 1 + tok_b.len]);
+    try std.testing.expectEqual(tr1 + 1 + tok_b.len + 1, tr1_end);
+    try std.testing.expectEqualSlices(u32, tok_a, ids[tr2 + 1 .. tr2 + 1 + tok_a.len]);
+    try std.testing.expectEqual(@as(u32, 10), ids[tr2 + 1 + tok_a.len]);
+    try std.testing.expectEqual(tr2 + 1 + tok_a.len + 1, tr2_end);
 }

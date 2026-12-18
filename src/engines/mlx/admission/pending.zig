@@ -12,6 +12,7 @@ const liveDecodingCount = @import("../batching/verdict.zig").liveDecodingCount;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const scheduler_mod = @import("../scheduler.zig");
+const media_encode = @import("../media_encode.zig");
 
 /// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`.
 pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
@@ -22,9 +23,18 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{};
-    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
-    const active_now = system.memoryNow().active;
-    const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
+    var bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
+    var active_now = system.memoryNow().active;
+    var fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
+    // Evict any resident lazy media tower before holding a text request behind active streams
+    // (inference thread only: no vision encode is executing while pending admission runs).
+    if (holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
+        if (media_encode.evictAllVisionTowers(sch, null) > 0) {
+            bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
+            active_now = system.memoryNow().active;
+            fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
+        }
+    }
     if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
         if (slot.memory_promised == 0) {
             slot.memory_promised = bill[0];
@@ -177,4 +187,129 @@ test "admitPendingTick: non-exclusive concurrency and queue order preserved" {
         try testing.expectEqual(@as(usize, 0), small[0]);
         try testing.expectEqual(@as(usize, 1), small[1]);
     }
+}
+
+test "slotHoldsForMemory evicts resident lazy vision tower before holding a text request beside active decode" {
+    const abi = @import("../../../abi/plugin.zig");
+    const model_mod = @import("../../../sdk/config/model.zig");
+    const model_registry_mod = @import("../../../host/registry/registry.zig");
+    const plugin_driver = @import("../plugin/driver.zig");
+    const Transformer = @import("../transformer.zig").Transformer;
+    const KVQuantConfig = @import("../transformer.zig").KVQuantConfig;
+
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const saved_ovr = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved_ovr;
+    const saved_num_fn = scheduler_mod.prefill_admission_numbers;
+    defer scheduler_mod.prefill_admission_numbers = saved_num_fn;
+
+    const GiB: u64 = 1 << 30;
+    const MockTower = struct {
+        resident: u64 = 3 * GiB,
+        evicted_count: u32 = 0,
+        fn res(m: *anyopaque) callconv(.c) u64 {
+            return @as(*@This(), @ptrCast(@alignCast(m))).resident;
+        }
+        fn ev(m: *anyopaque) callconv(.c) u64 {
+            const self: *@This() = @ptrCast(@alignCast(m));
+            const f = self.resident;
+            self.resident = 0;
+            self.evicted_count += 1;
+            if (system.memoryOverrides().mlx) |*mm| mm.active -|= f;
+            return f;
+        }
+        fn idle(_: *anyopaque, _: i64, _: u64) callconv(.c) u64 {
+            return 0;
+        }
+        fn billFn(_: *const model_mod.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+            const active = system.memoryNow().active;
+            const avail = (48 * GiB) -| active;
+            // Text request needs 2 GiB + 2 GiB sibling margin = 4 GiB total.
+            return .{ 2 * GiB, avail };
+        }
+    };
+
+    scheduler_mod.prefill_admission_numbers = &MockTower.billFn;
+
+    const lc_hooks: abi.MediaLifecycleHooks = .{
+        .resident_bytes = &MockTower.res,
+        .evict = &MockTower.ev,
+        .maybe_evict_idle = &MockTower.idle,
+    };
+    const tbl: abi.ModelTable = .{
+        .name = .of("mock_lazy_text_evict"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = undefined,
+        .media_lifecycle = &lc_hooks,
+    };
+
+    var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+
+    var tower: MockTower = .{};
+    var bound: plugin_driver.Bound = .{ .table = &tbl, .model = @ptrCast(&tower) };
+    var xfm: Transformer = undefined;
+    xfm.plugin = &bound;
+    var cfg = std.mem.zeroes(model_mod.ModelConfig);
+    const entry = try reg.registerStub("m", "/tmp/mock_pending", 0);
+    entry.state = .ready;
+    entry.transformer = &xfm;
+    entry.config = &cfg;
+    entry.bytes_resident = 3 * GiB;
+    reg.current_resident_bytes = 3 * GiB;
+    defer {
+        entry.state = .unloaded;
+        entry.transformer = null;
+        entry.config = null;
+    }
+
+    var active_slot: Slot = undefined;
+    active_slot.cancelled = .init(false);
+    active_slot.finished = false;
+    active_slot.error_code = null;
+
+    var decoding: std.ArrayList(*Slot) = .empty;
+    defer decoding.deinit(a);
+    try decoding.append(a, &active_slot);
+
+    var sch: Scheduler = undefined;
+    sch.io = io;
+    sch.registry = reg;
+    sch.queue_mu = .init;
+    sch.decoding = decoding;
+    sch.boundary_outer = null;
+    sch.promise_ledger = .{};
+    sch.gen_reserve_bytes = 0;
+    sch.prefix_cache_mem_resolver = null;
+    sch.resident_vision_tower_bytes = .init(3 * GiB);
+
+    var candidate: Slot = undefined;
+    candidate.model = entry;
+    var prompt = [_]u32{ 1, 2, 3 };
+    candidate.full_prompt = &prompt;
+    candidate.max_tokens = 64;
+    candidate.cache.config = KVQuantConfig.dense;
+    candidate.enable_mtp = false;
+    candidate.memory_promised = 0;
+    candidate.memory_hold_logged = false;
+
+    // 48 GiB ceiling, 45 GiB active (only 3 GiB free, which is < 2 GiB need + 2 GiB sibling margin).
+    // Evicting the warm 3 GiB lazy tower drops active to 42 GiB (6 GiB free) -> admits immediately!
+    system.memoryOverrides().* = .{
+        .device_working_set = 48 * GiB,
+        .machine_free = .{ .request = 48 * GiB, .idle = 48 * GiB },
+        .mlx = .{ .active = 45 * GiB, .pool = 0 },
+    };
+    try testing.expect(!slotHoldsForMemory(&sch, &candidate));
+    try testing.expectEqual(@as(u32, 1), tower.evicted_count);
+    try testing.expectEqual(@as(u64, 0), sch.resident_vision_tower_bytes.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2 * GiB), candidate.memory_promised);
 }

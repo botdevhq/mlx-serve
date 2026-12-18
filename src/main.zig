@@ -1010,6 +1010,7 @@ pub fn main(init: std.process.Init) !void {
             // Module global so on-demand /v1/load-model cold loads honor the
             // flag too (they used to hardcode vision from config.has_vision).
             engine_flags.no_vision = true;
+            server_mod.launch().no_vision = true;
         } else if (std.mem.eql(u8, args[i], "--no-prevent-sleep")) {
             engine_flags.prevent_sleep = false;
         } else if (std.mem.eql(u8, args[i], "--skip-mem-preflight")) {

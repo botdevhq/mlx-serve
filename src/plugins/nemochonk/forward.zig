@@ -8,6 +8,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
 const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const splice = @import("../../sdk/vision/splice.zig");
 const config = @import("config.zig");
 const trunk = @import("trunk.zig");
 const kernels = @import("kernels.zig");
@@ -94,6 +95,8 @@ pub const Step = struct {
     batched: bool = false,
     capture: bool = false,
     eval_every: u32 = 0,
+    media: abi.Array = .{},
+    media_offset: u32 = 0,
 };
 
 pub const DsaParams = struct {
@@ -156,8 +159,24 @@ pub fn hidden(m: *const Model, st: *const Step, token_ids: Array) !Array {
     const c = m.c;
     const s = m.s;
 
-    const emb = try m.embedding(token_ids);
+    var emb = try m.embedding(token_ids);
     defer _ = mlx.mlx_array_free(emb);
+    if (st.media.ctx != null) {
+        const img_id: u32 = if (c.vision.present) c.vision.image_token_id else if (c.image_token_id != 0) c.image_token_id else c.vision.image_token_id;
+        if (img_id == 0) return error.InvalidMediaToken;
+        // Splice visual embeddings onto ONLY image_token_id (10) right after embedding and before 3-stream
+        // wide-residual replication, preserving [IMG_BREAK] (12) and [IMG_END] (13) as text embeddings.
+        const raw_media = mx(st.media);
+        if (mlx.mlx_array_ndim(raw_media) == 2) {
+            const msh = mlx.getShape(raw_media);
+            var m3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(m3);
+            try mlx.check(mlx.mlx_reshape(&m3, raw_media, &[_]c_int{ 1, msh[0], msh[1] }, 3, s));
+            emb = try splice.spliceRows(emb, token_ids, m3, &.{img_id}, st.media_offset, s);
+        } else {
+            emb = try splice.spliceRows(emb, token_ids, raw_media, &.{img_id}, st.media_offset, s);
+        }
+    }
     const esh = mlx.getShape(emb); // [B, S, D]
     const batch = esh[0];
     const seq_len = esh[1];

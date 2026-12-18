@@ -7,6 +7,7 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const log = @import("../../sdk/util/log.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
 pub const config = @import("config.zig");
@@ -17,8 +18,17 @@ pub const trunk = @import("trunk.zig");
 pub const fwd = @import("forward.zig");
 pub const head = @import("head.zig");
 pub const fixture = @import("fixture.zig");
+pub const media = @import("media.zig");
 
 pub const plugin = config.plugin;
+
+const media_lifecycle: abi.MediaLifecycleHooks = .{
+    .resident_bytes = &mediaResidentBytes,
+    .evict = &mediaEvict,
+    .maybe_evict_idle = &mediaMaybeEvictIdle,
+    .pixel_budget = &mediaPixelBudget,
+    .tower_weight_bytes = &mediaTowerWeightBytes,
+};
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
@@ -30,9 +40,11 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = &layout },
-    .weights = &.{ .resident_bytes = &residentBytes },
+    .media = &media.hooks,
+    .weights = &.{ .keep_key = &keepKey, .resident_bytes = &residentBytes },
     .spec = &.{ .trunk_weight = &trunk.trunkWeight, .head = &head.hooks },
     .passes = &.{ .widest = &passWidest, .chunk = &passChunk },
+    .media_lifecycle = &media_lifecycle,
 };
 
 const Verdict = abi.Verdict;
@@ -123,14 +135,16 @@ fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
     };
 }
 
-fn skippedWeightBytes(alloc: std.mem.Allocator, dir_path: []const u8, keep_vision: bool) !u64 {
-    if (dir_path.len == 0) return 0;
+const WeightByteScan = struct { kept: u64 = 0, skipped: u64 = 0 };
+
+fn scanWeightBytes(alloc: std.mem.Allocator, dir_path: []const u8, keep_vision: bool) !WeightByteScan {
+    if (dir_path.len == 0) return .{};
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.Io.Threaded.global_single_threaded.io();
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch |e|
-        return if (e == error.NotDir or e == error.FileNotFound) 0 else e;
+        return if (e == error.NotDir or e == error.FileNotFound) .{} else e;
     defer dir.close(io);
 
     var files: std.StringArrayHashMapUnmanaged(void) = .empty;
@@ -145,7 +159,7 @@ fn skippedWeightBytes(alloc: std.mem.Allocator, dir_path: []const u8, keep_visio
     } else |_| {}
     if (files.count() == 0) try files.put(a, "model.safetensors", {});
 
-    var skipped: u64 = 0;
+    var out: WeightByteScan = .{};
     for (files.keys()) |name| {
         const f = dir.openFile(io, name, .{}) catch continue;
         defer f.close(io);
@@ -161,28 +175,107 @@ fn skippedWeightBytes(alloc: std.mem.Allocator, dir_path: []const u8, keep_visio
         while (it.next()) |e| {
             const key = e.key_ptr.*;
             if (std.mem.eql(u8, key, "__metadata__")) continue;
+            const off = (if (e.value_ptr.* == .object) e.value_ptr.object.get("data_offsets") else null) orelse continue;
+            if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) continue;
+            const nbytes: u64 = @intCast(@max(off.array.items[1].integer - off.array.items[0].integer, 0));
             const foreign = if (weight_map) |wm| blk: {
                 const owner = wm.get(key);
                 break :blk owner != null and owner.? == .string and !std.mem.eql(u8, owner.?.string, name);
             } else false;
-            if (!foreign and weights_load.shouldKeepWeightKey(key, keep_vision)) continue;
-            const off = (if (e.value_ptr.* == .object) e.value_ptr.object.get("data_offsets") else null) orelse continue;
-            if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) continue;
-            skipped += @intCast(@max(off.array.items[1].integer - off.array.items[0].integer, 0));
+            if (!foreign and weights_load.shouldKeepWeightKey(key, keep_vision)) {
+                out.kept += nbytes;
+            } else {
+                out.skipped += nbytes;
+            }
         }
     }
-    return skipped;
+    return out;
 }
 
-fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    const skipped = skippedWeightBytes(gpa, model_dir.slice(), p.caps.images) catch |e|
+fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+    return weights_load.shouldKeepWeightKey(key.slice(), false);
+}
+
+fn residentBytes(_: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
+    // Vision tower weights load lazily on first cache miss: exclude all Pixtral prefixes from boot residency
+    // even when caps.images is true.
+    const scan = scanWeightBytes(gpa, model_dir.slice(), false) catch |e|
         return Verdict.named(.failed, @errorName(e));
-    out.* = shards -| skipped;
+    out.* = shards -| scan.skipped;
     return .ok;
 }
 
+const TIGHT_VISION_HEADROOM_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+fn parseNoVision(settings_json: abi.Str) bool {
+    const raw = settings_json.slice();
+    if (raw.len == 0) return false;
+    const doc = std.json.parseFromSlice(std.json.Value, gpa, raw, .{}) catch return false;
+    defer doc.deinit();
+    if (doc.value != .object) return false;
+    const v = doc.value.object.get("no_vision") orelse return false;
+    return v == .bool and v.bool;
+}
+
+fn mtpCoarseReserveBytes(c: *const config.Config) u64 {
+    if (c.mtp_depth == 0) return 0;
+    const rows: u64 = c.vocab_size;
+    const cols: u64 = c.hidden_size;
+    const groups: u64 = (cols + 63) / 64;
+    return rows * ((cols * 3 + 7) / 8 + groups * 4);
+}
+
+fn tightVisionModeFor(ceiling: u64, active: u64, planned_trunk: u64) bool {
+    if (ceiling == 0) return false;
+    const used = @max(active, planned_trunk);
+    return (ceiling -| used) < TIGHT_VISION_HEADROOM_BYTES;
+}
+
+fn computeTightVisionMode(ctx: *const abi.LoadCtx, c: *const config.Config) bool {
+    const ceiling = ctx.gpuCeiling();
+    if (ceiling == 0) return false;
+    var active: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    const scan = scanWeightBytes(gpa, ctx.model_dir.slice(), false) catch WeightByteScan{};
+    const planned_trunk = scan.kept +| mtpCoarseReserveBytes(c);
+    return tightVisionModeFor(ceiling, @as(u64, active), planned_trunk);
+}
+
+fn mediaResidentBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m = trunk.of(mp);
+    if (m.vision) |*v| return v.residentBytes();
+    return 0;
+}
+
+fn mediaEvict(mp: *anyopaque) callconv(.c) u64 {
+    const m = trunk.of(mp);
+    if (m.vision) |*v| return v.evict();
+    return 0;
+}
+
+fn mediaMaybeEvictIdle(mp: *anyopaque, now_ns: i64, idle_ttl_ns: u64) callconv(.c) u64 {
+    const m = trunk.of(mp);
+    if (m.vision) |*v| {
+        const clamped_now: u64 = if (now_ns > 0) @intCast(now_ns) else 0;
+        return v.maybeEvictIdle(@as(i128, clamped_now), @as(i128, idle_ttl_ns));
+    }
+    return 0;
+}
+
+fn mediaPixelBudget(mp: *anyopaque) callconv(.c) u64 {
+    const m = trunk.of(mp);
+    if (!m.tight_vision_mode) return 0;
+    const ps: u64 = m.c.vision.patch_size;
+    return @as(u64, media.MAX_PATCHES_TIGHT) * ps * ps;
+}
+
+fn mediaTowerWeightBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m = trunk.of(mp);
+    return m.c.vision.tower_bytes;
+}
+
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
-    return trunk.load(ctx) catch |e| {
+    const m = trunk.load(ctx) catch |e| {
         out.* = switch (e) {
             error.OutOfMemory => Verdict.refuse(.failed, "nemochonk: out of memory"),
             error.MissingWeight => Verdict.refuse(.failed, "MissingWeight"),
@@ -191,6 +284,23 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         };
         return null;
     };
+    const no_vision = parseNoVision(ctx.settings_json);
+    if (ctx.parsed.caps.images and !no_vision and ctx.model_dir.len > 0) {
+        m.tight_vision_mode = computeTightVisionMode(ctx, m.c);
+        m.vision = media.State.init(gpa, ctx.model_dir.slice(), m.c.vision, m.c.hidden_size) catch |e| {
+            m.deinit();
+            gpa.destroy(m);
+            out.* = Verdict.named(.failed, @errorName(e));
+            return null;
+        };
+        log.info(
+            "[nemochonk] vision=lazy bf16 resident=0 tight={s}\n",
+            .{if (m.tight_vision_mode) "true" else "false"},
+        );
+    } else if (ctx.parsed.caps.images and no_vision) {
+        log.info("[nemochonk] vision=disabled reason=no_vision\n", .{});
+    }
+    return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -256,6 +366,8 @@ fn forwardOne(m: *const trunk.Model, ops: *const abi.CacheOps, f: *const abi.For
         .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() },
         .capture = f.mode == .verify,
         .eval_every = f.eval_every,
+        .media = f.media,
+        .media_offset = f.media_offset,
     };
     try finish(m, f, try fwd.hidden(m, &st, ids), out);
 }
@@ -317,10 +429,12 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const m = trunk.of(mp);
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "nemochonk: forward mode not declared");
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "nemochonk: forward without cache_ops");
-    if (f.capture_layers.len > 0 or f.media.ctx != null)
-        return Verdict.refuse(.unsupported, "nemochonk: no DFlash captures or media rows");
+    if (f.capture_layers.len > 0)
+        return Verdict.refuse(.unsupported, "nemochonk: no DFlash captures");
 
     if (f.mode == .batched_rows) {
+        if (f.media.ctx != null)
+            return Verdict.refuse(.unsupported, "nemochonk: batched_rows does not accept media rows");
         if (f.rows != 1 or f.tokens.len != f.caches.len or f.positions.len != f.caches.len)
             return Verdict.refuse(.unsupported, "nemochonk: batched_rows expects one token per slot");
         forwardBatched(m, ops, f, out) catch |e| {
@@ -400,11 +514,18 @@ test "nemochonk plugin: residentBytes excludes skipped vision tower weights" {
         const expected_vision: u64 = 8192 + 2048 + 128 + 4096;
         try testing.expectEqual(@as(u64, bytes.len) - expected_vision, billed);
 
-        // With images enabled in caps, the vision weights stay billed.
+        // Lazy vision: vision weights remain excluded from boot residency even when caps.images is true.
         const p_vis: abi.Parsed = .{ .caps = .{ .images = true } };
         var billed_vis: u64 = 0;
         try testing.expect(residentBytes(&p_vis, .of(root), .{}, bytes.len, &billed_vis).isOk());
-        try testing.expectEqual(@as(u64, bytes.len), billed_vis);
+        try testing.expectEqual(@as(u64, bytes.len) - expected_vision, billed_vis);
+
+        // WeightHooks.keep_key always excludes all four Pixtral prefixes at boot.
+        try testing.expect(!keepKey(&p_vis, .of("vision_encoder.patch_conv.weight")));
+        try testing.expect(!keepKey(&p_vis, .of("patch_merger.merging_layer.weight")));
+        try testing.expect(!keepKey(&p_vis, .of("pre_mm_projector_norm.weight")));
+        try testing.expect(!keepKey(&p_vis, .of("vision_language_adapter.w_in.weight")));
+        try testing.expect(keepKey(&p_vis, .of("tok_embeddings.weight")));
     }
 
     // Sharded pack with model.safetensors.index.json across two shards.
@@ -440,6 +561,11 @@ test "nemochonk plugin: residentBytes excludes skipped vision tower weights" {
         var billed: u64 = 0;
         try testing.expect(residentBytes(&p, .of(root), .{}, total_shards, &billed).isOk());
         try testing.expectEqual(total_shards - (16384 + 8192), billed);
+
+        const p_vis: abi.Parsed = .{ .caps = .{ .images = true } };
+        var billed_vis: u64 = 0;
+        try testing.expect(residentBytes(&p_vis, .of(root), .{}, total_shards, &billed_vis).isOk());
+        try testing.expectEqual(total_shards - (16384 + 8192), billed_vis);
     }
 }
 
@@ -458,6 +584,233 @@ test "nemochonk plugin: BG4v3 2-tier pack passes plugin conformance suite" {
         .fixture = .{ .files = try fixture.tinyBg4Files(arena.allocator(), 9508) },
     };
     try conf.expectSubject(std.testing.io, arena.allocator(), subject);
+}
+
+test "nemochonk plugin: single-slot media splice replaces only token 10, honours media_offset, and refuses batched_rows" {
+    const testing = std.testing;
+    const Resident = @import("../../sdk/weights/resident.zig").Resident;
+    const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
+    const test_cache = @import("../../sdk/testing/cache_ops.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = try fixture.tinyFiles(a, 9511);
+    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var p: abi.Parsed = .{};
+    const mem: sdk.fixture.MemDir = .{ .files = files };
+    const pdir = mem.packDir();
+    try testing.expect(config.parse(&pdir, abi.Str.of(fixture.tiny_config), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+
+    const stream = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(stream);
+
+    var weights = Resident.adopt(try loadWeightsOpt(io, gpa, dir_path, .{ .vision = false, .audio_tower = false }));
+    defer weights.deinit();
+    const src = weights.source();
+
+    var verdict: Verdict = .ok;
+    const mp = load(&.{
+        .model_dir = abi.Str.of(dir_path),
+        .dir = &pdir,
+        .parsed = &p,
+        .weights = &src,
+        .stream = .{ .ctx = stream.ctx },
+    }, &verdict) orelse return error.FixtureLoadFailed;
+    defer unload(mp);
+    const m = trunk.of(mp);
+    const d: usize = m.c.hidden_size;
+
+    // Two distinct visual rows [1, 2, D] in float32 (spliceRows casts to emb dtype).
+    const vis_data = try a.alloc(f32, 2 * d);
+    for (0..d) |j| {
+        vis_data[j] = 0.75 + @as(f32, @floatFromInt(j % 7)) * 0.05;
+        vis_data[d + j] = -0.65 - @as(f32, @floatFromInt(j % 5)) * 0.05;
+    }
+    const vis_arr = mlx.mlx_array_new_data(vis_data.ptr, &[_]c_int{ 1, 2, @intCast(d) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(vis_arr);
+
+    // 1) Batched rows must refuse media rows.
+    {
+        var c0 = try test_cache.TestCache.init(a, m.c.num_blocks);
+        defer c0.deinit();
+        var c1 = try test_cache.TestCache.init(a, m.c.num_blocks);
+        defer c1.deinit();
+        var caches = [_]abi.Handle{ c0.handle(), c1.handle() };
+        var pos = [_]u32{ 0, 0 };
+        const toks = [_]u32{ 10, 10 };
+        var fout: abi.ForwardOut = .{};
+        defer clearOut(&fout);
+        const bv = forward(mp, &.{
+            .mode = .batched_rows,
+            .rows = 1,
+            .tokens = .{ .ptr = &toks, .len = toks.len },
+            .caches = .{ .ptr = &caches, .len = caches.len },
+            .positions = .{ .ptr = &pos, .len = pos.len },
+            .cache_ops = &test_cache.ops,
+            .media = .{ .ctx = vis_arr.ctx },
+        }, &fout);
+        try testing.expectEqual(Verdict.Code.unsupported, bv.code);
+    }
+
+    // 2) [IMG_BREAK] (12) and [IMG_END] (13) are NOT spliced: passing media on [3, 12, 13] matches no-media exactly.
+    {
+        const brk_toks = [_]u32{ 3, 12, 13 };
+        var c_plain = try test_cache.TestCache.init(a, m.c.num_blocks);
+        defer c_plain.deinit();
+        var c_media = try test_cache.TestCache.init(a, m.c.num_blocks);
+        defer c_media.deinit();
+        var ch1 = [_]abi.Handle{c_plain.handle()};
+        var ch2 = [_]abi.Handle{c_media.handle()};
+        var pos = [_]u32{0};
+        var out_plain: abi.ForwardOut = .{};
+        defer clearOut(&out_plain);
+        var out_media: abi.ForwardOut = .{};
+        defer clearOut(&out_media);
+        try testing.expect(forward(mp, &.{
+            .mode = .prefill,
+            .rows = 3,
+            .tokens = .{ .ptr = &brk_toks, .len = brk_toks.len },
+            .caches = .{ .ptr = &ch1, .len = 1 },
+            .positions = .{ .ptr = &pos, .len = 1 },
+            .cache_ops = &test_cache.ops,
+            .logits = .last_row,
+        }, &out_plain).isOk());
+        try testing.expect(forward(mp, &.{
+            .mode = .prefill,
+            .rows = 3,
+            .tokens = .{ .ptr = &brk_toks, .len = brk_toks.len },
+            .caches = .{ .ptr = &ch2, .len = 1 },
+            .positions = .{ .ptr = &pos, .len = 1 },
+            .cache_ops = &test_cache.ops,
+            .logits = .last_row,
+            .media = .{ .ctx = vis_arr.ctx },
+        }, &out_media).isOk());
+        const lp: Array = .{ .ctx = out_plain.logits.ctx };
+        const lm_a: Array = .{ .ctx = out_media.logits.ctx };
+        try mlx.check(mlx.mlx_array_eval(lp));
+        try mlx.check(mlx.mlx_array_eval(lm_a));
+        const p_ptr = mlx.mlx_array_data_float32(lp).?;
+        const m_ptr = mlx.mlx_array_data_float32(lm_a).?;
+        for (0..m.c.vocab_size) |vi| try testing.expectEqual(p_ptr[vi], m_ptr[vi]);
+    }
+
+    // 3) Full prompt [3, 10, 12, 10, 13] with media differs from plain text, and matches chunked prefill
+    //    including a 1-token tail on token 10 with media_offset=1 followed by token 13 with media_offset=2.
+    {
+        const full_toks = [_]u32{ 3, 10, 12, 10, 13 };
+        var c_plain = try test_cache.TestCache.init(a, m.c.num_blocks);
+        defer c_plain.deinit();
+        var c_whole = try test_cache.TestCache.init(a, m.c.num_blocks);
+        defer c_whole.deinit();
+        var c_chunk = try test_cache.TestCache.init(a, m.c.num_blocks);
+        defer c_chunk.deinit();
+
+        var ch_p = [_]abi.Handle{c_plain.handle()};
+        var ch_w = [_]abi.Handle{c_whole.handle()};
+        var ch_c = [_]abi.Handle{c_chunk.handle()};
+        var pos0 = [_]u32{0};
+
+        var out_plain: abi.ForwardOut = .{};
+        defer clearOut(&out_plain);
+        try testing.expect(forward(mp, &.{
+            .mode = .prefill,
+            .rows = 5,
+            .tokens = .{ .ptr = &full_toks, .len = 5 },
+            .caches = .{ .ptr = &ch_p, .len = 1 },
+            .positions = .{ .ptr = &pos0, .len = 1 },
+            .cache_ops = &test_cache.ops,
+            .logits = .last_row,
+        }, &out_plain).isOk());
+
+        var out_whole: abi.ForwardOut = .{};
+        defer clearOut(&out_whole);
+        try testing.expect(forward(mp, &.{
+            .mode = .prefill,
+            .rows = 5,
+            .tokens = .{ .ptr = &full_toks, .len = 5 },
+            .caches = .{ .ptr = &ch_w, .len = 1 },
+            .positions = .{ .ptr = &pos0, .len = 1 },
+            .cache_ops = &test_cache.ops,
+            .logits = .last_row,
+            .media = .{ .ctx = vis_arr.ctx },
+            .media_offset = 0,
+        }, &out_whole).isOk());
+
+        // Chunk 1: [3, 10, 12] at pos 0, media_offset=0 (consumes visual row 0).
+        var out_c1: abi.ForwardOut = .{};
+        defer clearOut(&out_c1);
+        try testing.expect(forward(mp, &.{
+            .mode = .prefill,
+            .rows = 3,
+            .tokens = .{ .ptr = full_toks[0..3].ptr, .len = 3 },
+            .caches = .{ .ptr = &ch_c, .len = 1 },
+            .positions = .{ .ptr = &pos0, .len = 1 },
+            .cache_ops = &test_cache.ops,
+            .logits = .none,
+            .media = .{ .ctx = vis_arr.ctx },
+            .media_offset = 0,
+        }, &out_c1).isOk());
+
+        // Chunk 2 (1-token tail on [IMG] token 10): [10] at pos 3, media_offset=1 (consumes visual row 1).
+        var pos3 = [_]u32{3};
+        var out_c2: abi.ForwardOut = .{};
+        defer clearOut(&out_c2);
+        try testing.expect(forward(mp, &.{
+            .mode = .decode,
+            .rows = 1,
+            .tokens = .{ .ptr = full_toks[3..4].ptr, .len = 1 },
+            .caches = .{ .ptr = &ch_c, .len = 1 },
+            .positions = .{ .ptr = &pos3, .len = 1 },
+            .cache_ops = &test_cache.ops,
+            .logits = .none,
+            .media = .{ .ctx = vis_arr.ctx },
+            .media_offset = 1,
+        }, &out_c2).isOk());
+
+        // Chunk 3 (1-token [IMG_END]): [13] at pos 4, media_offset=2.
+        var pos4 = [_]u32{4};
+        var out_c3: abi.ForwardOut = .{};
+        defer clearOut(&out_c3);
+        try testing.expect(forward(mp, &.{
+            .mode = .decode,
+            .rows = 1,
+            .tokens = .{ .ptr = full_toks[4..5].ptr, .len = 1 },
+            .caches = .{ .ptr = &ch_c, .len = 1 },
+            .positions = .{ .ptr = &pos4, .len = 1 },
+            .cache_ops = &test_cache.ops,
+            .logits = .last_row,
+            .media = .{ .ctx = vis_arr.ctx },
+            .media_offset = 2,
+        }, &out_c3).isOk());
+
+        const lp: Array = .{ .ctx = out_plain.logits.ctx };
+        const lw: Array = .{ .ctx = out_whole.logits.ctx };
+        const lc: Array = .{ .ctx = out_c3.logits.ctx };
+        try mlx.check(mlx.mlx_array_eval(lp));
+        try mlx.check(mlx.mlx_array_eval(lw));
+        try mlx.check(mlx.mlx_array_eval(lc));
+        const p_ptr = mlx.mlx_array_data_float32(lp).?;
+        const w_ptr = mlx.mlx_array_data_float32(lw).?;
+        const c_ptr = mlx.mlx_array_data_float32(lc).?;
+
+        var diff_plain: f32 = 0.0;
+        var diff_chunk: f32 = 0.0;
+        for (0..m.c.vocab_size) |vi| {
+            diff_plain = @max(diff_plain, @abs(w_ptr[vi] - p_ptr[vi]));
+            diff_chunk = @max(diff_chunk, @abs(w_ptr[vi] - c_ptr[vi]));
+        }
+        try testing.expect(diff_plain > 1e-3);
+        try testing.expect(diff_chunk < 2e-2);
+    }
 }
 
 fn readBinSlice(comptime E: type, io: std.Io, a: std.mem.Allocator, path: []const u8) ![]E {
@@ -710,4 +1063,29 @@ test {
     _ = fwd;
     _ = head;
     _ = fixture;
+    _ = media;
+}
+
+test "nemochonk: tightVisionModeFor accounts for planned materialized trunk + MTP coarse weights" {
+    const testing = std.testing;
+    const gib: u64 = 1024 * 1024 * 1024;
+    // 48 GB Mac (36 GiB cap) with Nano 48GB (31.33 GiB planned, lazy active 29 GiB): must enter tight mode.
+    try testing.expect(tightVisionModeFor(36 * gib, 29 * gib, 31_330 * 1024 * 1024));
+    // 64 GB Mac (48 GiB cap) with Nano 64GB (40.93 GiB planned): normal mode (>= 6 GiB headroom).
+    try testing.expect(!tightVisionModeFor(48 * gib, 39 * gib, 40_930 * 1024 * 1024));
+    // Flash Lossless (237.96 GiB planned) at 243 GiB ceiling (5.04 GiB headroom): tight mode.
+    try testing.expect(tightVisionModeFor(243 * gib, 231 * gib, 238 * gib));
+    // Flash Lossless at 456 GiB ceiling: normal mode.
+    try testing.expect(!tightVisionModeFor(456 * gib, 231 * gib, 238 * gib));
+
+    // Lifecycle pixel_budget and tower_weight_bytes hooks reflect tight mode and validated tower size.
+    var c: config.Config = .{};
+    c.vision = .{ .present = true, .patch_size = 14, .tower_bytes = 3_339_169_792 };
+    var m: trunk.Model = undefined;
+    m.c = &c;
+    m.tight_vision_mode = true;
+    try testing.expectEqual(@as(u64, 5_336 * 14 * 14), mediaPixelBudget(@ptrCast(&m)));
+    try testing.expectEqual(@as(u64, 3_339_169_792), mediaTowerWeightBytes(@ptrCast(&m)));
+    m.tight_vision_mode = false;
+    try testing.expectEqual(@as(u64, 0), mediaPixelBudget(@ptrCast(&m)));
 }

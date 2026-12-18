@@ -244,6 +244,9 @@ pub const Scheduler = struct {
 
     /// The part of the above an eviction can prove it will return (residency minus the largest entry).
     reclaimable_hot_cache_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Resident bytes held by reclaimable lazy media towers, published on load/evict for the
+    /// connection-thread admission guard.
+    resident_vision_tower_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Set on unload: the OS hands freed pages back lazily, so the budget revise repeats
     /// before each prefill batch while this is armed and settles as the ceiling recovers.
     budget_revise_sw: ?io_util.Stopwatch = null,

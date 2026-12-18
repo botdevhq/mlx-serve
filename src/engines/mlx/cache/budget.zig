@@ -100,6 +100,7 @@ fn followMemoryPressureAt(sch: *Scheduler, now_ms: i64) ?u32 {
     const gauge = &sch.memory_pressure;
     if (gauge.sampleAt(now_ms)) |move| {
         log.info("[hot-cache] memory pressure {s}: {s}, re-clamping the budgets\n", .{ @tagName(move), gauge.levelName() });
+        if (move == .worse) _ = @import("../media_encode.zig").evictAllVisionTowersNoRevise(sch, null);
         reviseHotCacheBudgets(sch, move == .eased);
     }
     if (!gauge.readable) return null;

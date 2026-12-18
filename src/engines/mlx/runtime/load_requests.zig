@@ -21,6 +21,7 @@ const loadRamRoom = @import("preflight.zig").loadRamRoom;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
+const media_encode = @import("../media_encode.zig");
 
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
@@ -44,6 +45,7 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     // BEFORE the load: its preflight reads OS-level availability, and the
     // parked pool would make it refuse a load that fits.
     _ = mlx.mlx_clear_cache();
+    media_encode.publishVisionTowerResidency(sch);
 }
 
 /// Unloads idle models, oldest first, when that lets a load of `weights` fit in RAM: as few as fit
@@ -225,6 +227,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     sch.registry.accountEvictedLocked(bytes);
     sch.registry.finalizeEvictionLocked(entry);
     sch.registry.mutex.unlock(sch.io);
+    media_encode.publishVisionTowerResidency(sch);
 
     // Shrink `fit` capacity back to the surviving live set — leaving the
     // freed model's headroom in place is exactly the per-transient-commit

@@ -1185,7 +1185,7 @@ fn configuredPackFiles(a: std.mem.Allocator, names: *std.ArrayList([]const u8), 
 
 /// The towers of a plugin that declares media hooks, over its loaded model.
 fn pluginMedia(a: std.mem.Allocator, config: *const model_mod.ModelConfig, xfm: *const Transformer) ?plugin_media.PluginMedia {
-    if (!config.plugin_media) return null;
+    if (!config.plugin_media or !config.has_vision) return null;
     const b = config.plugin orelse return null;
     const hooks = b.table.media orelse return null;
     const bound = xfm.plugin orelse return null;

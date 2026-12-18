@@ -41,6 +41,25 @@ pub const BlockSpec = struct {
 
 pub const QuantMode = enum(u8) { none, affine, nvfp4, mxfp4, mxfp8 };
 
+pub const VisionConfig = struct {
+    present: bool = false,
+    image_token_id: u32 = 10,
+    image_break_token_id: u32 = 12,
+    image_end_token_id: u32 = 13,
+    hidden_size: u32 = 2048,
+    intermediate_size: u32 = 6144,
+    num_hidden_layers: u32 = 30,
+    num_attention_heads: u32 = 16,
+    patch_size: u32 = 14,
+    image_size: u32 = 1540,
+    spatial_merge_size: u32 = 2,
+    rope_theta: f32 = 10000.0,
+    add_pre_mm_projector_layer_norm: bool = true,
+    adapter_bias: bool = false,
+    projector_gelu_tanh_approximate: bool = true,
+    tower_bytes: u64 = 0,
+};
+
 pub const Config = struct {
     model_type: []const u8 = "nemochonk",
     weight_prefix: []const u8 = "",
@@ -112,7 +131,9 @@ pub const Config = struct {
     mtp_dsa_fp8_indexer: bool = true,
     mtp_dsa_fp8_kv_cache: bool = false,
 
-    // Vision placeholder metadata (text-first: tower ignored while caps.images = false)
+    // Vision encoder configuration and placeholder metadata.
+    vision: VisionConfig = .{},
+    vision_configured: bool = false,
     image_token_id: u32 = 0,
     image_break_token_id: u32 = 0,
     image_end_token_id: u32 = 0,
@@ -600,12 +621,9 @@ fn parseBody(c: *Config, root: std.json.ObjectMap) ParseError!void {
         }
     }
 
-    // Vision token placeholders (recorded so the sampler reserves them if needed).
+    // Vision encoder config: invalid or unsupported vision options degrade gracefully to text-only.
     if (pickField(cfg, root, "vision_encoder") orelse pickField(cfg, root, "vision_config")) |vv| {
-        const vo = try objv(vv);
-        if (field(vo, "image_token_id")) |v| c.image_token_id = try u32v(v);
-        if (field(vo, "image_break_token_id")) |v| c.image_break_token_id = try u32v(v);
-        if (field(vo, "image_end_token_id")) |v| c.image_end_token_id = try u32v(v);
+        if (vv == .object) parseVisionObj(c, vv.object);
     }
 
     // Quantization summary
@@ -667,6 +685,272 @@ fn parseBody(c: *Config, root: std.json.ObjectMap) ParseError!void {
         if (c.moe_latent_size % c.bg4_rot_w1 != 0 or c.moe_intermediate_size % c.bg4_rot_w2 != 0) return error.InvalidConfigField;
     }
     if (c.has_mtp and (c.mtp_n_layers == 0 or c.mtp_n_layers > 4)) return error.Unsupported;
+
+    if (c.vision_configured and !visionBoundsOk(c)) c.vision_configured = false;
+}
+
+fn parseVisionObj(c: *Config, vo: std.json.ObjectMap) void {
+    var v: VisionConfig = .{};
+    if (field(vo, "image_token_id")) |fv| {
+        v.image_token_id = u32v(fv) catch return;
+        c.image_token_id = v.image_token_id;
+    }
+    if (field(vo, "image_break_token_id")) |fv| {
+        v.image_break_token_id = u32v(fv) catch return;
+        c.image_break_token_id = v.image_break_token_id;
+    }
+    if (field(vo, "image_end_token_id")) |fv| {
+        v.image_end_token_id = u32v(fv) catch return;
+        c.image_end_token_id = v.image_end_token_id;
+    }
+    if (field(vo, "hidden_size")) |fv| v.hidden_size = u32v(fv) catch return;
+    if (field(vo, "intermediate_size")) |fv| v.intermediate_size = u32v(fv) catch return;
+    if (field(vo, "num_hidden_layers")) |fv| v.num_hidden_layers = u32v(fv) catch return;
+    if (field(vo, "num_attention_heads")) |fv| v.num_attention_heads = u32v(fv) catch return;
+    if (field(vo, "patch_size")) |fv| v.patch_size = u32v(fv) catch return;
+    if (field(vo, "spatial_merge_size")) |fv| v.spatial_merge_size = u32v(fv) catch return;
+    if (field(vo, "rope_theta")) |fv| v.rope_theta = f32v(fv) catch return;
+    if (field(vo, "add_pre_mm_projector_layer_norm")) |fv| v.add_pre_mm_projector_layer_norm = boolv(fv) catch return;
+    if (field(vo, "adapter_bias")) |fv| v.adapter_bias = boolv(fv) catch return;
+    if (field(vo, "projector_gelu_tanh_approximate")) |fv| v.projector_gelu_tanh_approximate = boolv(fv) catch return;
+
+    var has_img_sz = false;
+    if (field(vo, "image_size")) |fv| {
+        v.image_size = u32v(fv) catch return;
+        has_img_sz = true;
+    }
+    if (field(vo, "max_image_size")) |fv| {
+        const mx = u32v(fv) catch return;
+        if (mx == 0) return;
+        v.image_size = if (has_img_sz) @min(v.image_size, mx) else mx;
+    }
+    if (field(vo, "mm_projector_id")) |fv| {
+        const s = strv(fv) catch return;
+        if (!std.mem.eql(u8, s, "patch_merge")) return;
+    }
+    if (field(vo, "num_channels")) |fv| {
+        if ((u32v(fv) catch return) != 3) return;
+    }
+
+    c.vision = v;
+    c.vision_configured = true;
+}
+
+fn visionBoundsOk(c: *const Config) bool {
+    const v = c.vision;
+    if (v.adapter_bias) return false;
+    if (v.hidden_size == 0 or v.intermediate_size == 0) return false;
+    if (v.num_hidden_layers == 0 or v.num_hidden_layers > 128) return false;
+    if (v.num_attention_heads == 0 or v.hidden_size % v.num_attention_heads != 0) return false;
+    const hd = v.hidden_size / v.num_attention_heads;
+    if (hd < 4 or hd % 4 != 0) return false;
+    if (v.patch_size == 0 or v.image_size < v.patch_size or v.spatial_merge_size == 0) return false;
+    if (!(v.rope_theta > 0.0)) return false;
+    if (v.image_token_id == 0 or v.image_token_id >= c.vocab_size) return false;
+    if (v.image_break_token_id == 0 or v.image_break_token_id >= c.vocab_size) return false;
+    if (v.image_end_token_id == 0 or v.image_end_token_id >= c.vocab_size) return false;
+    if (v.image_token_id == v.image_break_token_id or
+        v.image_token_id == v.image_end_token_id or
+        v.image_break_token_id == v.image_end_token_id) return false;
+    return true;
+}
+
+const ExpectedVisionTensor = struct {
+    ndim: u8,
+    shape: [4]u64,
+
+    fn byteLen(self: ExpectedVisionTensor) ?u64 {
+        var elems: u64 = 1;
+        for (self.shape[0..self.ndim]) |d| {
+            const p = @mulWithOverflow(elems, d);
+            if (p[1] != 0) return null;
+            elems = p[0];
+        }
+        const b = @mulWithOverflow(elems, 2); // BF16 = 2 bytes per element
+        if (b[1] != 0) return null;
+        return b[0];
+    }
+};
+
+const ByteSpan = struct {
+    begin: u64,
+    end: u64,
+
+    fn lessThan(_: void, a: ByteSpan, b: ByteSpan) bool {
+        return a.begin < b.begin or (a.begin == b.begin and a.end < b.end);
+    }
+};
+
+fn isSafeRelPath(rel: []const u8) bool {
+    if (rel.len == 0 or std.fs.path.isAbsolute(rel)) return false;
+    if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn buildExpectedVisionTensors(a: std.mem.Allocator, c: *const Config) !std.StringHashMapUnmanaged(ExpectedVisionTensor) {
+    const v = c.vision;
+    const h: u64 = v.hidden_size;
+    const inter: u64 = v.intermediate_size;
+    const patch: u64 = v.patch_size;
+    const merge: u64 = v.spatial_merge_size;
+    const text_h: u64 = c.hidden_size;
+    const merged_in: u64 = h * merge * merge;
+
+    var map: std.StringHashMapUnmanaged(ExpectedVisionTensor) = .empty;
+    const count: u32 = 5 + v.num_hidden_layers * 9 + @as(u32, if (v.add_pre_mm_projector_layer_norm) 1 else 0);
+    try map.ensureTotalCapacity(a, count);
+
+    try map.put(a, "vision_encoder.patch_conv.weight", .{ .ndim = 4, .shape = .{ h, 3, patch, patch } });
+    try map.put(a, "vision_encoder.ln_pre.weight", .{ .ndim = 1, .shape = .{ h, 0, 0, 0 } });
+    for (0..v.num_hidden_layers) |i| {
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.attention_norm.weight", .{i}), .{ .ndim = 1, .shape = .{ h, 0, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.ffn_norm.weight", .{i}), .{ .ndim = 1, .shape = .{ h, 0, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.attention.wq.weight", .{i}), .{ .ndim = 2, .shape = .{ h, h, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.attention.wk.weight", .{i}), .{ .ndim = 2, .shape = .{ h, h, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.attention.wv.weight", .{i}), .{ .ndim = 2, .shape = .{ h, h, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.attention.wo.weight", .{i}), .{ .ndim = 2, .shape = .{ h, h, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.feed_forward.w1.weight", .{i}), .{ .ndim = 2, .shape = .{ inter, h, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.feed_forward.w2.weight", .{i}), .{ .ndim = 2, .shape = .{ h, inter, 0, 0 } });
+        try map.put(a, try std.fmt.allocPrint(a, "vision_encoder.transformer.layers.{d}.feed_forward.w3.weight", .{i}), .{ .ndim = 2, .shape = .{ inter, h, 0, 0 } });
+    }
+    if (v.add_pre_mm_projector_layer_norm) {
+        try map.put(a, "pre_mm_projector_norm.weight", .{ .ndim = 1, .shape = .{ h, 0, 0, 0 } });
+    }
+    try map.put(a, "patch_merger.merging_layer.weight", .{ .ndim = 2, .shape = .{ h, merged_in, 0, 0 } });
+    try map.put(a, "vision_language_adapter.w_in.weight", .{ .ndim = 2, .shape = .{ text_h, h, 0, 0 } });
+    try map.put(a, "vision_language_adapter.w_out.weight", .{ .ndim = 2, .shape = .{ text_h, text_h, 0, 0 } });
+    return map;
+}
+
+fn validateVisionShardHeader(
+    a: std.mem.Allocator,
+    dir: *const abi.PackDir,
+    shard_name: []const u8,
+    expected: *const std.StringHashMapUnmanaged(ExpectedVisionTensor),
+    owner_map: ?std.json.ObjectMap,
+    seen: *std.StringHashMapUnmanaged(void),
+) bool {
+    const max_header_bytes: u64 = 16 << 20;
+    const file_size = dir.fileBytes(shard_name);
+    if (file_size <= 8) return false;
+    const cap: usize = @intCast(@min(file_size - 8, max_header_bytes));
+    const hbuf = a.alloc(u8, cap) catch return false;
+    var hlen: usize = 0;
+    if (!dir.safetensors_header(dir.ctx, abi.Str.of(shard_name), hbuf.ptr, hbuf.len, &hlen).isOk()) return false;
+    if (hlen == 0 or 8 + @as(u64, hlen) > file_size) return false;
+    const data_limit: u64 = file_size - 8 - @as(u64, hlen);
+
+    const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf[0..hlen], .{
+        .duplicate_field_behavior = .@"error",
+    }) catch return false;
+    if (hdr != .object) return false;
+
+    var spans: std.ArrayList(ByteSpan) = .empty;
+    var it = hdr.object.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (std.mem.eql(u8, key, "__metadata__")) continue;
+        if (e.value_ptr.* != .object) return false;
+        const obj = e.value_ptr.object;
+
+        const off_v = obj.get("data_offsets") orelse return false;
+        if (off_v != .array or off_v.array.items.len != 2) return false;
+        const begin = u64v(off_v.array.items[0]) catch return false;
+        const end = u64v(off_v.array.items[1]) catch return false;
+        if (end < begin or end > data_limit) return false;
+        spans.append(a, .{ .begin = begin, .end = end }) catch return false;
+
+        if (expected.get(key)) |exp| {
+            if (owner_map) |om| {
+                const owner = om.get(key) orelse return false;
+                if (owner != .string or !std.mem.eql(u8, owner.string, shard_name)) return false;
+            }
+            if (seen.contains(key)) return false;
+            const dt_v = obj.get("dtype") orelse return false;
+            if (dt_v != .string or !std.mem.eql(u8, dt_v.string, "BF16")) return false;
+            const sh_v = obj.get("shape") orelse return false;
+            if (sh_v != .array or sh_v.array.items.len != exp.ndim) return false;
+            for (sh_v.array.items, 0..) |dim_v, d| {
+                const dim = u64v(dim_v) catch return false;
+                if (dim != exp.shape[d]) return false;
+            }
+            const want_bytes = exp.byteLen() orelse return false;
+            if (end - begin != want_bytes) return false;
+            seen.put(a, key, {}) catch return false;
+        }
+    }
+
+    std.mem.sort(ByteSpan, spans.items, {}, ByteSpan.lessThan);
+    for (1..spans.items.len) |i| {
+        if (spans.items[i].begin < spans.items[i - 1].end) return false;
+    }
+    return true;
+}
+
+/// Header-only validation of all expected Pixtral vision tensors (zero weight payload reads).
+/// Certifies exact BF16 dtype, shapes, unique owners, and non-overlapping in-bounds offsets.
+fn validateVisionPack(dir: *const abi.PackDir, c: *const Config, out_tower_bytes: *u64) bool {
+    out_tower_bytes.* = 0;
+    if (!c.vision_configured) return false;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const expected = buildExpectedVisionTensors(a, c) catch return false;
+    var total_bytes: u64 = 0;
+    var vit = expected.valueIterator();
+    while (vit.next()) |exp| total_bytes +|= exp.byteLen() orelse return false;
+
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    seen.ensureTotalCapacity(a, expected.count()) catch return false;
+
+    if (dir.has("model.safetensors.index.json")) {
+        const max_index_bytes: u64 = 64 << 20;
+        const idx_sz = dir.fileBytes("model.safetensors.index.json");
+        if (idx_sz == 0 or idx_sz > max_index_bytes) return false;
+        const ibuf = a.alloc(u8, @intCast(idx_sz)) catch return false;
+        var why: abi.Verdict = .{};
+        const raw = dir.readFile("model.safetensors.index.json", ibuf, &why) orelse return false;
+        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{
+            .duplicate_field_behavior = .@"error",
+        }) catch return false;
+        if (idx != .object) return false;
+        const wm_v = idx.object.get("weight_map") orelse return false;
+        if (wm_v != .object) return false;
+        const wm = wm_v.object;
+
+        var shards: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var it = expected.keyIterator();
+        while (it.next()) |kp| {
+            const owner_v = wm.get(kp.*) orelse return false;
+            if (owner_v != .string) return false;
+            const shard_name = owner_v.string;
+            if (!isSafeRelPath(shard_name) or !dir.has(shard_name)) return false;
+            shards.put(a, shard_name, {}) catch return false;
+        }
+        for (shards.keys()) |shard_name| {
+            if (!validateVisionShardHeader(a, dir, shard_name, &expected, wm, &seen)) return false;
+        }
+        if (seen.count() == expected.count()) {
+            out_tower_bytes.* = total_bytes;
+            return true;
+        }
+        return false;
+    }
+
+    if (dir.has("model.safetensors")) {
+        if (!validateVisionShardHeader(a, dir, "model.safetensors", &expected, null, &seen)) return false;
+        if (seen.count() == expected.count()) {
+            out_tower_bytes.* = total_bytes;
+            return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
@@ -684,13 +968,15 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         else => abi.Verdict.refuse(.failed, "nemochonk: invalid config.json field"),
     };
 
+    tmp.vision.present = validateVisionPack(dir, &tmp, &tmp.vision.tower_bytes);
+
     var p: abi.Parsed = .{};
     p.caps = .{
         .batches_decode = true,
         .batch_pads_kv = false,
         .prompt_last_row = true,
         .moe = tmp.has_moe,
-        .images = false,
+        .images = tmp.vision.present,
     };
     p.shell = .{
         .vocab_size = tmp.vocab_size,
@@ -738,7 +1024,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .policy = .{ .mtp_group_solo = true },
         };
     }
-    p.placeholder_ids.image = tmp.image_token_id;
+    p.placeholder_ids.image = if (tmp.vision.present) tmp.vision.image_token_id else tmp.image_token_id;
+    p.media_max_pixels = if (tmp.vision.present) @as(u64, tmp.vision.image_size) * @as(u64, tmp.vision.image_size) else 0;
     p.weights.prefix = abi.Str.of(tmp.weight_prefix);
 
     if (!stub) generation.apply(dir, &p.shell);
@@ -865,4 +1152,236 @@ test "nemochonk config: nemochonk_bg4_v3 parses valid schema and refuses invalid
     ;
     var br512: abi.Parsed = .{};
     try testing.expectEqual(abi.Verdict.Code.unsupported, parseJson(bad_rot_512, true, &br512).code);
+}
+
+const HeaderOnlyFile = struct {
+    name: []const u8,
+    raw: []const u8 = "",
+    st_header: []const u8 = "",
+    file_size: u64 = 0,
+};
+
+const HeaderOnlyDir = struct {
+    files: []const HeaderOnlyFile,
+
+    fn packDir(self: *const HeaderOnlyDir) abi.PackDir {
+        return .{
+            .ctx = @constCast(self),
+            .exists = exists,
+            .read = read,
+            .safetensors_header = header,
+            .list = list,
+            .file_bytes = fileBytes,
+        };
+    }
+
+    fn find(ctx: ?*anyopaque, rel: abi.Str) ?HeaderOnlyFile {
+        const self: *const HeaderOnlyDir = @ptrCast(@alignCast(ctx.?));
+        for (self.files) |f| if (std.mem.eql(u8, f.name, rel.slice())) return f;
+        return null;
+    }
+
+    fn exists(ctx: ?*anyopaque, rel: abi.Str) callconv(.c) bool {
+        return find(ctx, rel) != null;
+    }
+
+    fn read(ctx: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+        const f = find(ctx, rel) orelse return abi.Verdict.refuse(.failed, "missing");
+        if (f.raw.len > cap) return abi.Verdict.refuse(.too_large, "too large");
+        @memcpy(buf[0..f.raw.len], f.raw);
+        len.* = f.raw.len;
+        return .ok;
+    }
+
+    fn header(ctx: ?*anyopaque, rel: abi.Str, buf: [*]u8, cap: usize, len: *usize) callconv(.c) abi.Verdict {
+        const f = find(ctx, rel) orelse return abi.Verdict.refuse(.failed, "missing");
+        if (f.st_header.len == 0) return abi.Verdict.refuse(.failed, "not safetensors");
+        if (f.st_header.len > cap) return abi.Verdict.refuse(.too_large, "too large");
+        @memcpy(buf[0..f.st_header.len], f.st_header);
+        len.* = f.st_header.len;
+        return .ok;
+    }
+
+    fn list(_: ?*anyopaque, _: abi.Str, _: [*]u8, _: usize, len: *usize) callconv(.c) abi.Verdict {
+        len.* = 0;
+        return .ok;
+    }
+
+    fn fileBytes(ctx: ?*anyopaque, rel: abi.Str) callconv(.c) u64 {
+        const f = find(ctx, rel) orelse return 0;
+        return if (f.file_size > 0) f.file_size else f.raw.len;
+    }
+};
+
+const MutateMode = enum { none, drop_pre_norm, wrong_dtype, wrong_adapter_dim, oob_offset, overlap_offset, dup_owner };
+
+fn buildSyntheticVisionPack(a: std.mem.Allocator, text_hidden: u32, sharded: bool, mode: MutateMode) !struct {
+    cfg_json: []u8,
+    files: []HeaderOnlyFile,
+    key_count: usize,
+} {
+    const cfg_json = try std.fmt.allocPrint(a,
+        \\{{"model_type":"nemochonk","dim":{d},"n_layers":2,"hybrid_layer_pattern":"M-","n_heads":16,"n_kv_heads":1,"head_dim":256,"vocab_size":262144,
+        \\"vision_encoder":{{"image_token_id":10,"image_break_token_id":12,"image_end_token_id":13,"intermediate_size":6144,"num_hidden_layers":30,
+        \\"num_attention_heads":16,"mm_projector_id":"patch_merge","spatial_merge_size":2,"hidden_size":2048,"num_channels":3,
+        \\"image_size":1540,"max_image_size":1540,"patch_size":14,"rope_theta":10000.0,
+        \\"add_pre_mm_projector_layer_norm":true,"adapter_bias":false,"projector_gelu_tanh_approximate":true}}}}
+    , .{text_hidden});
+
+    var tmp: Config = .{ .hidden_size = text_hidden, .vision_configured = true };
+    const expected = try buildExpectedVisionTensors(a, &tmp);
+
+    var hdr1: std.ArrayList(u8) = .empty;
+    var hdr2: std.ArrayList(u8) = .empty;
+    var idx: std.ArrayList(u8) = .empty;
+    try hdr1.append(a, '{');
+    try hdr2.append(a, '{');
+    try idx.appendSlice(a, "{\"weight_map\":{");
+
+    var off1: u64 = 0;
+    var off2: u64 = 0;
+    var first1 = true;
+    var first2 = true;
+    var first_idx = true;
+    var key_count: usize = 0;
+
+    var it = expected.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        var exp = e.value_ptr.*;
+        if (mode == .drop_pre_norm and std.mem.eql(u8, key, "pre_mm_projector_norm.weight")) continue;
+        key_count += 1;
+
+        var dt: []const u8 = "BF16";
+        if (mode == .wrong_dtype and std.mem.eql(u8, key, "vision_encoder.ln_pre.weight")) dt = "F16";
+        if (mode == .wrong_adapter_dim and std.mem.eql(u8, key, "vision_language_adapter.w_in.weight")) {
+            exp.shape[0] = if (text_hidden == 3072) 5632 else 3072;
+        }
+        const nbytes = exp.byteLen().?;
+        const to_second = sharded and (std.mem.startsWith(u8, key, "patch_merger.") or
+            std.mem.startsWith(u8, key, "pre_mm_projector_norm.") or
+            std.mem.startsWith(u8, key, "vision_language_adapter."));
+        const shard_name = if (!sharded) "model.safetensors" else if (to_second) "shard2.safetensors" else "shard1.safetensors";
+
+        if (!first_idx) try idx.append(a, ',');
+        first_idx = false;
+        try idx.print(a, "\"{s}\":\"{s}\"", .{ key, shard_name });
+
+        const target_hdr = if (to_second) &hdr2 else &hdr1;
+        const target_off = if (to_second) &off2 else &off1;
+        const target_first = if (to_second) &first2 else &first1;
+
+        const begin = if (mode == .overlap_offset and !target_first.* and std.mem.eql(u8, key, "vision_encoder.ln_pre.weight"))
+            target_off.* -| 2
+        else
+            target_off.*;
+        const end = begin + nbytes;
+        target_off.* = @max(target_off.*, end);
+
+        if (!target_first.*) try target_hdr.append(a, ',');
+        target_first.* = false;
+        try target_hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ key, dt });
+        for (exp.shape[0..exp.ndim], 0..) |d, di| {
+            if (di > 0) try target_hdr.append(a, ',');
+            try target_hdr.print(a, "{d}", .{d});
+        }
+        try target_hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ begin, end });
+
+        if (mode == .dup_owner and sharded and std.mem.eql(u8, key, "pre_mm_projector_norm.weight")) {
+            // Put a duplicate copy in shard1 even though weight_map assigns it to shard2.
+            const b1 = off1;
+            const e1 = b1 + nbytes;
+            off1 = e1;
+            if (!first1) try hdr1.append(a, ',');
+            first1 = false;
+            try hdr1.print(a, "\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ key, exp.shape[0], b1, e1 });
+        }
+    }
+
+    try hdr1.append(a, '}');
+    try hdr2.append(a, '}');
+    try idx.appendSlice(a, "}}");
+
+    const oob_trim: u64 = if (mode == .oob_offset) 2 else 0;
+    if (!sharded) {
+        const files = try a.dupe(HeaderOnlyFile, &.{
+            .{ .name = "config.json", .raw = cfg_json },
+            .{ .name = "model.safetensors", .st_header = hdr1.items, .file_size = 8 + hdr1.items.len + off1 -| oob_trim },
+        });
+        return .{ .cfg_json = cfg_json, .files = files, .key_count = key_count };
+    }
+    const files = try a.dupe(HeaderOnlyFile, &.{
+        .{ .name = "config.json", .raw = cfg_json },
+        .{ .name = "model.safetensors.index.json", .raw = idx.items },
+        .{ .name = "shard1.safetensors", .st_header = hdr1.items, .file_size = 8 + hdr1.items.len + off1 -| oob_trim },
+        .{ .name = "shard2.safetensors", .st_header = hdr2.items, .file_size = 8 + hdr2.items.len + off2 },
+    });
+    return .{ .cfg_json = cfg_json, .files = files, .key_count = key_count };
+}
+
+test "nemochonk config: header-only 276-key vision validation certifies Nano and Flash and degrades gracefully on defects" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Valid 276-key sharded Nano (3072) and Flash (5632), both stub=true and stub=false.
+    for ([_]u32{ 3072, 5632 }) |text_h| {
+        const pack = try buildSyntheticVisionPack(a, text_h, true, .none);
+        try testing.expectEqual(@as(usize, 276), pack.key_count);
+        const hdir: HeaderOnlyDir = .{ .files = pack.files };
+        const dir = hdir.packDir();
+        for ([_]bool{ true, false }) |stub| {
+            var p: abi.Parsed = .{};
+            try testing.expect(parse(&dir, abi.Str.of(pack.cfg_json), .{}, null, stub, &p).isOk());
+            defer freeParsed(&p);
+            const c = of(&p);
+            try testing.expect(p.caps.images);
+            try testing.expect(c.vision.present);
+            try testing.expectEqual(@as(u32, 10), p.placeholder_ids.image);
+            try testing.expectEqual(@as(u64, 1540 * 1540), p.mediaMaxPixelsOf());
+            try testing.expectEqual(@as(u32, 2048), c.vision.hidden_size);
+            try testing.expectEqual(@as(u32, 30), c.vision.num_hidden_layers);
+            try testing.expect(c.vision.add_pre_mm_projector_layer_norm);
+        }
+    }
+
+    // Valid single-shard fallback (model.safetensors without index).
+    {
+        const pack = try buildSyntheticVisionPack(a, 3072, false, .none);
+        const hdir: HeaderOnlyDir = .{ .files = pack.files };
+        const dir = hdir.packDir();
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, abi.Str.of(pack.cfg_json), .{}, null, true, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expect(p.caps.images);
+    }
+
+    // Stripped text-only pack (config declares vision_encoder, no safetensors vision keys): healthy text, images=false.
+    {
+        const pack = try buildSyntheticVisionPack(a, 3072, true, .none);
+        const stripped_files = [_]HeaderOnlyFile{
+            .{ .name = "config.json", .raw = pack.cfg_json },
+            .{ .name = "model.safetensors.index.json", .raw = "{\"weight_map\":{\"tok_embeddings.weight\":\"s1.safetensors\"}}" },
+        };
+        const hdir: HeaderOnlyDir = .{ .files = &stripped_files };
+        const dir = hdir.packDir();
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, abi.Str.of(pack.cfg_json), .{}, null, true, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expect(!p.caps.images);
+        try testing.expect(!of(&p).vision.present);
+        try testing.expectEqual(@as(u64, 0), p.mediaMaxPixelsOf());
+    }
+
+    // Every header defect degrades gracefully to caps.images=false while preserving text parse.
+    for ([_]MutateMode{ .drop_pre_norm, .wrong_dtype, .wrong_adapter_dim, .oob_offset, .overlap_offset, .dup_owner }) |mode| {
+        const pack = try buildSyntheticVisionPack(a, 3072, true, mode);
+        const hdir: HeaderOnlyDir = .{ .files = pack.files };
+        const dir = hdir.packDir();
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, abi.Str.of(pack.cfg_json), .{}, null, true, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expect(!p.caps.images);
+        try testing.expect(!of(&p).vision.present);
+    }
 }

@@ -41,7 +41,9 @@ const MAX_BATCH_ROWS = @import("batched/layered.zig").MAX_BATCH_ROWS;
 const publishFirstToken = @import("spec/wiring.zig").publishFirstToken;
 const hasWorkPendingLocked = @import("runtime/loop.zig").hasWorkPendingLocked;
 const warm_requests = @import("warm_requests.zig");
-const drainSideQueues = @import("runtime/loop.zig").drainSideQueues;
+const drainSideQueuesFor = @import("runtime/loop.zig").drainSideQueuesFor;
+const media_encode = @import("media_encode.zig");
+const crt = @import("../../sdk/util/crt.zig");
 
 /// Caller holds queue_mu. Recheck arrivals under the lock before the short, wakeable retry wait.
 fn waitForDiskRetryLocked(sch: *Scheduler, ms: u32) void {
@@ -55,7 +57,11 @@ fn waitForWorkLocked(sch: *Scheduler) void {
     var disk_owed = true;
     while (!hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire)) {
         sch.queue_mu.unlock(sch.io);
-        const wake_ms = followMemoryPressure(sch);
+        _ = media_encode.evictIdleVisionTowers(sch, crt.monotonicNs(), media_encode.VISION_TOWER_IDLE_TTL_NS);
+        var wake_ms = followMemoryPressure(sch);
+        if (media_encode.hasResidentVisionTower(sch)) {
+            wake_ms = if (wake_ms) |ms| @min(ms, 5000) else 5000;
+        }
         const flushed: prefix_cache_mod.FlushResult = if (disk_owed) flushOwedDiskSlices(sch) else .done;
         if (flushed == .done) noteIdle(sch);
         sch.queue_mu.lockUncancelable(sch.io);
@@ -349,7 +355,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 1. Wait for work. Drain pending slots into a local list under lock,
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
-    var ran = mode == .yield and drainSideQueues(sch);
+    var ran = mode == .yield and drainSideQueuesFor(sch, false);
     var to_prefill: [MAX_BATCH_ROWS]*Slot = undefined;
     var n_prefill: usize = 0;
     {

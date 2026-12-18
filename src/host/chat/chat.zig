@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const ToolCall = @import("types.zig").ToolCall;
+pub const ContentPart = @import("types.zig").ContentPart;
 pub const ImageData = @import("types.zig").ImageData;
 pub const VisionPreproc = @import("types.zig").VisionPreproc;
 pub const AudioData = @import("types.zig").AudioData;

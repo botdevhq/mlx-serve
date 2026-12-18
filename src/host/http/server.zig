@@ -237,6 +237,8 @@ pub const Launch = struct {
     ssm_checkpoint_max: u32 = 16,
     /// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine.
     ane: bool = false,
+    /// `--no-vision`: disable vision tower initialization and mask vision/image capabilities.
+    no_vision: bool = false,
 };
 pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{}, @This());
 pub inline fn launch() *Launch {

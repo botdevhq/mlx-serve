@@ -134,6 +134,14 @@ pub fn foldSystemMessages(allocator: std.mem.Allocator, messages: *std.ArrayList
     return text;
 }
 
+/// One ordered part of a multipart message (`content: [...]`), preserving text/image interleaving
+/// for native renderers while keeping `Message.content` and `Message.images` intact for template
+/// renderers and `collectMediaItems()`.
+pub const ContentPart = union(enum) {
+    text: []const u8,
+    image,
+};
+
 pub const Message = struct {
     role: []const u8,
     content: []const u8,
@@ -142,6 +150,8 @@ pub const Message = struct {
     images: ?[]const ImageData = null, // Preprocessed image data for vision
     videos: ?[]const VideoData = null, // Preprocessed video data for vision
     audio: ?[]const AudioData = null, // Raw PCM for the unified audio embedder
+    /// Optional ordered text/image parts when parsed from a multipart content array carrying images.
+    parts: ?[]const ContentPart = null,
     /// Reasoning the client round-trips on assistant HISTORY messages
     /// (`reasoning_content`/`reasoning` on chat completions, `thinking`
     /// blocks on /v1/messages). Templates that persist reasoning across

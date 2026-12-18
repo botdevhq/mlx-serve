@@ -79,6 +79,7 @@ pub fn clusterJson(gpa: std.mem.Allocator) ?[]u8 {
 /// The launch flags that set the engine's own globals.
 pub fn apply(f: *const host.Flags) void {
     scheduler_mod.no_vision_global = f.no_vision;
+    @import("../../host/http/server.zig").launch().no_vision = f.no_vision;
     sleep_inhibit.setEnabled(f.prevent_sleep);
     scheduler_mod.skip_mem_preflight = f.skip_mem_preflight;
     ple_gpu_mod.pleGpu().mode = switch (f.ple_gpu) {

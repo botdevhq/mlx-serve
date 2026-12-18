@@ -306,6 +306,9 @@ pub const VisionEncodeRequest = struct {
     result: ?mlx.mlx_array = null,
     /// Output: error name on failure. Owned by `allocator`; caller frees.
     error_name: ?[]const u8 = null,
+    /// Optional human-readable refusal detail (e.g. image dimensions and cap guidance).
+    /// Owned by `allocator`; caller frees.
+    error_detail: ?[]const u8 = null,
     /// RADIO video only, parallel to `items`. A mask is the full pre-EVS row
     /// count (true = keep). Null entries are not video. Owned by `allocator`
     /// on success; the caller frees each mask and the array.
@@ -316,6 +319,8 @@ pub const VisionEncodeRequest = struct {
     /// Done flag (under done_mu). Caller's wait-loop drains the cond when
     /// this flips true.
     done: bool = false,
+    /// Monotonic enqueue timestamp (ms) used to bound quiescent deferral waits.
+    enqueued_ms: i64 = 0,
     allocator: std.mem.Allocator,
     done_mu: std.Io.Mutex = .init,
     done_cond: std.Io.Condition = .init,

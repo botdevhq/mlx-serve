@@ -218,6 +218,13 @@ pub fn handleChatCompletions(
         content_allocs.deinit(allocator);
     }
 
+    // Ordered typed content parts for multipart messages carrying images.
+    var parts_allocs = std.ArrayList([]const chat_mod.ContentPart).empty;
+    defer {
+        for (parts_allocs.items) |ps| allocator.free(ps);
+        parts_allocs.deinit(allocator);
+    }
+
     for (messages_val.array.items) |msg_val| {
         // A non-object array element (e.g. `messages:[1,2,3]`) would panic on
         // `.object`. Skip it rather than crash — consistent with how malformed
@@ -232,12 +239,15 @@ pub fn handleChatCompletions(
         var msg_images: ?[]const chat_mod.ImageData = null;
         var msg_videos: ?[]const chat_mod.VideoData = null;
         var msg_audio: ?[]const chat_mod.AudioData = null;
+        var msg_parts: ?[]const chat_mod.ContentPart = null;
         const content: []const u8 = if (content_val) |cv| switch (cv) {
             .string => |s| s,
             .array => |arr| blk: {
                 const img_slot = try media.openImages();
                 const vid_slot = try media.openVideos();
                 const aud_slot = try media.openAudio();
+                var ordered_parts = std.ArrayList(chat_mod.ContentPart).empty;
+                defer ordered_parts.deinit(allocator);
                 for (arr.items) |part| {
                     if (part != .object) continue;
                     const ptype = part.object.get("type") orelse continue;
@@ -246,12 +256,23 @@ pub fn handleChatCompletions(
                         try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "Cache export does not support media content", 422);
                         return;
                     }
-                    if (std.mem.eql(u8, ptype.string, "image_url")) {
+                    if (std.mem.eql(u8, ptype.string, "text")) {
+                        if (part.object.get("text")) |tv| {
+                            if (tv == .string and tv.string.len > 0) {
+                                try ordered_parts.append(allocator, .{ .text = tv.string });
+                            }
+                        }
+                    } else if (std.mem.eql(u8, ptype.string, "image_url")) {
                         const url = imageUrlOfPart(part.object) orelse {
                             image_decode_failed = true;
                             continue;
                         };
-                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config))) image_decode_failed = true;
+                        const before_imgs = media.images(img_slot).items.len;
+                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config))) {
+                            image_decode_failed = true;
+                        } else if (media.images(img_slot).items.len > before_imgs) {
+                            try ordered_parts.append(allocator, .image);
+                        }
                     } else if (std.mem.eql(u8, ptype.string, "video_url")) {
                         // A video is, on the wire, an ordered array of already-
                         // decoded frame images — no video codec exists anywhere
@@ -295,6 +316,11 @@ pub fn handleChatCompletions(
                 msg_images = media.imagesSlice(img_slot);
                 msg_videos = media.videosSlice(vid_slot);
                 msg_audio = media.audioSlice(aud_slot);
+                if (msg_images != null and ordered_parts.items.len > 0) {
+                    const owned_parts = try ordered_parts.toOwnedSlice(allocator);
+                    try parts_allocs.append(allocator, owned_parts);
+                    msg_parts = owned_parts;
+                }
                 const joined = try joinedTextParts(allocator, arr.items);
                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                 break :blk joined.text;
@@ -374,6 +400,7 @@ pub fn handleChatCompletions(
             .images = msg_images,
             .videos = msg_videos,
             .audio = msg_audio,
+            .parts = msg_parts,
             .reasoning_content = msg_reasoning,
         });
     }

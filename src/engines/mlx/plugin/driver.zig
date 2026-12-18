@@ -154,8 +154,13 @@ fn headMxfp8Setting(config: *const ModelConfig) ?bool {
 }
 
 /// `LoadCtx.settings_json`: the load settings stated for this model (a plugin that serves them reads them): the lossy
-/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, the model's `ctx_size` and a declined accelerator. `buf` holds 256 bytes.
+/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, the model's `ctx_size`, `no_vision`,
+/// and a declined accelerator. `buf` holds at least 320 bytes.
 pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
+    return loadSettingsWith(buf, config, false);
+}
+
+pub fn loadSettingsWith(buf: []u8, config: *const ModelConfig, no_vision: bool) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
@@ -176,8 +181,52 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
         const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
         w.print("{s}\"kv_quant\":\"{s}\"", .{ if (w.end > 1) "," else "", kv.wireName() }) catch unreachable;
     }
+    if (no_vision) w.print("{s}\"no_vision\":true", .{if (w.end > 1) "," else ""}) catch unreachable;
     w.writeByte('}') catch unreachable;
     return w.buffered();
+}
+
+/// Whether this loaded plugin declares lazy media tower lifecycle hooks.
+pub fn hasMediaLifecycle(xfm: *const Transformer) bool {
+    const b = xfm.plugin orelse return false;
+    return b.table.mediaLifecycleOf() != null;
+}
+
+/// Bytes currently resident in a plugin's lazy media tower (0 when cold or absent).
+pub fn mediaTowerResidentBytes(xfm: *const Transformer) u64 {
+    const b = xfm.plugin orelse return 0;
+    const lc = b.table.mediaLifecycleOf() orelse return 0;
+    return lc.resident_bytes(b.model);
+}
+
+/// Evicts a plugin's lazy media tower immediately; returns bytes freed (0 when cold or absent).
+pub fn evictMediaTower(xfm: *const Transformer) u64 {
+    const b = xfm.plugin orelse return 0;
+    const lc = b.table.mediaLifecycleOf() orelse return 0;
+    return lc.evict(b.model);
+}
+
+/// Evicts a plugin's lazy media tower when idle at least `idle_ttl_ns`; returns bytes freed.
+pub fn maybeEvictIdleMediaTower(xfm: *const Transformer, now_ns: i64, idle_ttl_ns: u64) u64 {
+    const b = xfm.plugin orelse return 0;
+    const lc = b.table.mediaLifecycleOf() orelse return 0;
+    return lc.maybe_evict_idle(b.model, now_ns, idle_ttl_ns);
+}
+
+/// Active per-frame pixel budget override from a plugin's lazy media lifecycle (0 = use Parsed.media_max_pixels).
+pub fn mediaPixelBudget(xfm: *const Transformer) u64 {
+    const b = xfm.plugin orelse return 0;
+    const lc = b.table.mediaLifecycleOf() orelse return 0;
+    const f = lc.pixelBudgetOf() orelse return 0;
+    return f(b.model);
+}
+
+/// Validated cold weight footprint in bytes for a plugin's lazy media tower (0 = use engine default estimate).
+pub fn mediaTowerWeightBytes(xfm: *const Transformer) u64 {
+    const b = xfm.plugin orelse return 0;
+    const lc = b.table.mediaLifecycleOf() orelse return 0;
+    const f = lc.towerWeightBytesOf() orelse return 0;
+    return f(b.model);
 }
 
 /// The record once a plugin's load returned: its grant when it declares `Caps.served_context`, else the context it
@@ -1088,19 +1137,20 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: [
 pub fn loadWithDist(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, dist_ops: ?*const abi.DistOps) !Transformer {
     if (config.plugin == null) return error.NotPluginServed;
     if (!distributed.serves(model_dir) and dist_ops == null and !keepsAny(io, a, config.plugin.?, model_dir))
-        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, dist_ops);
-    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, null), true, dist_ops);
+        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, dist_ops, false);
+    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, null), true, dist_ops, false);
 }
 
 /// `load`; with `tower`, the vision tower's tensors load too and move into it (the engine's encoder reads them, the
 /// plugin never sees them).
 pub fn loadWith(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, tower: ?*model.Weights) !Transformer {
     if (config.plugin == null) return error.NotPluginServed;
+    const no_vision = tower == null;
     // A table that keeps none of the pack's tensors reads its own (`LoadCtx.weights` null). A pack the cluster serves
     // still loads here: the load plans its split.
     if (tower == null and !distributed.serves(model_dir) and !keepsAny(io, a, config.plugin.?, model_dir))
-        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, null);
-    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true, null);
+        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, null, no_vision);
+    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true, null, no_vision);
 }
 
 /// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook or no index: it does.
@@ -1123,11 +1173,11 @@ pub fn loadMap(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         m.deinit();
         return error.NotPluginServed;
     }
-    return loadTensors(io, a, config, model_dir, s, map, true, null);
+    return loadTensors(io, a, config, model_dir, s, map, true, null, false);
 }
 
 /// `lend`: the plugin is handed `map` (`LoadCtx.weights`), else null.
-fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool, worker_dist: ?*const abi.DistOps) !Transformer {
+fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool, worker_dist: ?*const abi.DistOps, no_vision: bool) !Transformer {
     const b = config.plugin.?;
     var res = Resident.adopt(map);
     // The model holds its own references: the map's go once the plugin has read it.
@@ -1140,7 +1190,8 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var why: abi.Verdict = .{};
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
-    var settings_buf: [256]u8 = undefined;
+    var settings_buf: [320]u8 = undefined;
+    const effective_no_vision = no_vision or @import("../../../host/http/server.zig").launch().no_vision;
     const ceiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling();
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
@@ -1160,7 +1211,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
         .parsed = &b.parsed,
-        .settings_json = abi.Str.of(loadSettings(&settings_buf, config)),
+        .settings_json = abi.Str.of(loadSettingsWith(&settings_buf, config, effective_no_vision)),
         .span = if (config.dist_span != null) &abi_span else null,
         .stream = .{ .ctx = s.ctx },
         .stream_kind = .of(mlx.streamIsGpu(s)),

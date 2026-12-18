@@ -46,7 +46,7 @@ fn runOrErr(o: *const host.Offline) !void {
     }
 
     var xfm = if (served)
-        try plugin_driver.loadWith(io, allocator, config, model_dir, mlx.gpuStream(), if (load_vision) &weights else null)
+        try plugin_driver.loadWith(io, allocator, config, model_dir, mlx.gpuStream(), null)
     else
         try transformer_mod.Transformer.init(io, allocator, config.*);
     defer xfm.deinit();

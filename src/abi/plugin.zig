@@ -381,6 +381,8 @@ pub const Parsed = extern struct {
     scaling: ScalingFacts = .{},
     /// Coarse readout width for MTP draft rerank (0 = engine default `DRAFT_HEAD_BITS`). Read through `mtpCoarseBitsOf`.
     mtp_coarse_bits: u8 = 0,
+    /// Max input pixels per image frame the plugin's processor budgets (0 = engine default). Read through `mediaMaxPixelsOf`.
+    media_max_pixels: u64 = 0,
 
     /// `engine_config`; false for a plugin built before it (its `size` ends before the field).
     pub fn wantsEngineConfig(p: *const Parsed) bool {
@@ -397,6 +399,12 @@ pub const Parsed = extern struct {
     pub fn mtpCoarseBitsOf(p: *const Parsed) u8 {
         if (p.size < @offsetOf(Parsed, "mtp_coarse_bits") + @sizeOf(u8)) return 0;
         return p.mtp_coarse_bits;
+    }
+
+    /// `media_max_pixels`; 0 for a plugin built before it (its `size` ends before the field).
+    pub fn mediaMaxPixelsOf(p: *const Parsed) u64 {
+        if (p.size < @offsetOf(Parsed, "media_max_pixels") + @sizeOf(u64)) return 0;
+        return p.media_max_pixels;
     }
 };
 
@@ -1334,6 +1342,37 @@ pub const MediaHooks = extern struct {
     diarize: ?*const fn (m: *anyopaque, pcm: Span(f32), speakers: *u32, out: *Span(f32)) callconv(.c) Verdict = null,
 };
 
+/// Optional lifecycle hooks for a plugin's lazy media tower: residency accounting, explicit pressure eviction, and
+/// periodic idle-TTL eviction. Every hook runs on the inference thread.
+pub const MediaLifecycleHooks = extern struct {
+    size: u32 = @sizeOf(MediaLifecycleHooks),
+    /// Bytes currently resident in the plugin's media tower (0 when cold/unloaded).
+    resident_bytes: *const fn (m: *anyopaque) callconv(.c) u64,
+    /// Evicts the resident media tower immediately and returns bytes freed (0 when already cold).
+    evict: *const fn (m: *anyopaque) callconv(.c) u64,
+    /// Evicts the media tower if idle at least `idle_ttl_ns` relative to `now_ns`; returns bytes freed.
+    maybe_evict_idle: *const fn (m: *anyopaque, now_ns: i64, idle_ttl_ns: u64) callconv(.c) u64,
+    /// Active per-frame pixel budget override for `prepare` (0 = use `Parsed.media_max_pixels`).
+    pixel_budget: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// Validated cold weight footprint in bytes for the lazy media tower (0 = engine default estimate).
+    tower_weight_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+
+    pub const min_size: u32 = @offsetOf(MediaLifecycleHooks, "maybe_evict_idle") +
+        @sizeOf(@FieldType(MediaLifecycleHooks, "maybe_evict_idle"));
+
+    /// `pixel_budget`, or null from a hooks struct whose `size` ends before it.
+    pub fn pixelBudgetOf(h: *const MediaLifecycleHooks) @FieldType(MediaLifecycleHooks, "pixel_budget") {
+        if (h.size < @offsetOf(MediaLifecycleHooks, "pixel_budget") + @sizeOf(@FieldType(MediaLifecycleHooks, "pixel_budget"))) return null;
+        return h.pixel_budget;
+    }
+
+    /// `tower_weight_bytes`, or null from a hooks struct whose `size` ends before it.
+    pub fn towerWeightBytesOf(h: *const MediaLifecycleHooks) @FieldType(MediaLifecycleHooks, "tower_weight_bytes") {
+        if (h.size < @offsetOf(MediaLifecycleHooks, "tower_weight_bytes") + @sizeOf(@FieldType(MediaLifecycleHooks, "tower_weight_bytes"))) return null;
+        return h.tower_weight_bytes;
+    }
+};
+
 /// How one frame samples (`SpeechFacts` holds the defaults). `order` empty = MaskGIT reveals codebooks in a random
 /// order drawn from `key`; else the codebook permutation it reveals in.
 pub const SpeechSampling = extern struct {
@@ -1465,6 +1504,10 @@ pub const ModelTable = extern struct {
     /// `.prefill` rows, and rows may carry different `adapter_id`s.
     forward_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
 
+    /// Optional lazy media tower lifecycle hooks; null when the plugin does not manage a lazy media tower.
+    /// Read through `mediaLifecycleOf`.
+    media_lifecycle: ?*const MediaLifecycleHooks = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
@@ -1482,6 +1525,13 @@ pub const ModelTable = extern struct {
     pub fn forwardGroupOf(t: *const ModelTable) @FieldType(ModelTable, "forward_group") {
         if (t.size < @offsetOf(ModelTable, "forward_group") + @sizeOf(@FieldType(ModelTable, "forward_group"))) return null;
         return t.forward_group;
+    }
+
+    /// `media_lifecycle`, or null from a plugin whose table ends before it.
+    pub fn mediaLifecycleOf(t: *const ModelTable) ?*const MediaLifecycleHooks {
+        if (t.size < @offsetOf(ModelTable, "media_lifecycle") + @sizeOf(?*const MediaLifecycleHooks)) return null;
+        const h = t.media_lifecycle orelse return null;
+        return if (h.size >= MediaLifecycleHooks.min_size) h else null;
     }
 
     /// The smallest table the loader admits: one built before `ready`, which reads as absent.
@@ -1557,7 +1607,7 @@ test "abi plugin: every struct opens with its size, set by default" {
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ LoadCtx, Forward, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, DistHooks, ModelTable, SpeechHooks, PassHooks }) |T|
+    inline for (.{ LoadCtx, Forward, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, MediaLifecycleHooks, DistHooks, ModelTable, SpeechHooks, PassHooks }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 
@@ -1655,4 +1705,54 @@ test "abi plugin: KvView.packedVerify honours packed_reads, packed_verify, and t
     try testing.expect(!v.packedVerify());
     v.packed_reads = true;
     try testing.expect(v.packedVerify());
+}
+
+test "abi plugin: Parsed.mediaMaxPixelsOf and ModelTable.mediaLifecycleOf honour size gates" {
+    var p: Parsed = .{ .media_max_pixels = 1540 * 1540 };
+    try testing.expectEqual(@as(u64, 1540 * 1540), p.mediaMaxPixelsOf());
+    p.size = @offsetOf(Parsed, "media_max_pixels");
+    try testing.expectEqual(@as(u64, 0), p.mediaMaxPixelsOf());
+
+    const H = struct {
+        fn res(_: *anyopaque) callconv(.c) u64 {
+            return 1024;
+        }
+        fn ev(_: *anyopaque) callconv(.c) u64 {
+            return 1024;
+        }
+        fn idle(_: *anyopaque, _: i64, _: u64) callconv(.c) u64 {
+            return 512;
+        }
+        fn budget(_: *anyopaque) callconv(.c) u64 {
+            return 1_045_856;
+        }
+        fn weightBytes(_: *anyopaque) callconv(.c) u64 {
+            return 3_339_169_792;
+        }
+    };
+    var hooks: MediaLifecycleHooks = .{
+        .resident_bytes = &H.res,
+        .evict = &H.ev,
+        .maybe_evict_idle = &H.idle,
+        .pixel_budget = &H.budget,
+        .tower_weight_bytes = &H.weightBytes,
+    };
+    var t: ModelTable = undefined;
+    t.size = @sizeOf(ModelTable);
+    t.media_lifecycle = &hooks;
+    try testing.expect(t.mediaLifecycleOf() == &hooks);
+    try testing.expect(hooks.pixelBudgetOf() != null);
+    try testing.expect(hooks.towerWeightBytesOf() != null);
+    hooks.size = MediaLifecycleHooks.min_size;
+    try testing.expect(t.mediaLifecycleOf() == &hooks);
+    try testing.expect(hooks.pixelBudgetOf() == null);
+    try testing.expect(hooks.towerWeightBytesOf() == null);
+    hooks.size = MediaLifecycleHooks.min_size - 1;
+    try testing.expect(t.mediaLifecycleOf() == null);
+    hooks.size = @sizeOf(MediaLifecycleHooks);
+    t.size = @offsetOf(ModelTable, "media_lifecycle");
+    try testing.expect(t.mediaLifecycleOf() == null);
+    t.size = @sizeOf(ModelTable);
+    t.media_lifecycle = null;
+    try testing.expect(t.mediaLifecycleOf() == null);
 }

@@ -58,6 +58,12 @@ fn isOutputOnlySpecial(content: []const u8) bool {
     return false;
 }
 
+fn isMediaInputOnlySpecial(content: []const u8) bool {
+    return std.mem.eql(u8, content, "[IMG]") or
+        std.mem.eql(u8, content, "[IMG_BREAK]") or
+        std.mem.eql(u8, content, "[IMG_END]");
+}
+
 pub fn reservedOutputIds(
     allocator: std.mem.Allocator,
     flagged: []const FlaggedSpecial,
@@ -66,17 +72,25 @@ pub fn reservedOutputIds(
     /// Media placeholder ids (0 = none): reserved though the template spells them, only the host places one.
     placeholder_ids: []const u32,
 ) ![]u32 {
-    if (template_source.len == 0) return allocator.alloc(u32, 0);
     var out = std.ArrayList(u32).empty;
     errdefer out.deinit(allocator);
     for (placeholder_ids) |id| {
-        if (id != 0 and std.mem.indexOfScalar(u32, exempt_ids, id) == null) try out.append(allocator, id);
+        if (id != 0 and std.mem.indexOfScalar(u32, exempt_ids, id) == null and std.mem.indexOfScalar(u32, out.items, id) == null)
+            try out.append(allocator, id);
+    }
+    if (template_source.len == 0) {
+        for (flagged) |sp| {
+            if (std.mem.indexOfScalar(u32, exempt_ids, sp.id) != null) continue;
+            if (std.mem.indexOfScalar(u32, out.items, sp.id) != null) continue;
+            if (isMediaInputOnlySpecial(sp.content)) try out.append(allocator, sp.id);
+        }
+        return out.toOwnedSlice(allocator);
     }
     outer: for (flagged) |sp| {
         for (exempt_ids) |e| {
             if (sp.id == e) continue :outer;
         }
-        if (sp.id != 0 and std.mem.indexOfScalar(u32, placeholder_ids, sp.id) != null) continue;
+        if (sp.id != 0 and std.mem.indexOfScalar(u32, out.items, sp.id) != null) continue;
         if (std.mem.indexOf(u8, template_source, sp.content) != null) continue;
         if (isOutputOnlySpecial(sp.content)) continue;
         try out.append(allocator, sp.id);
