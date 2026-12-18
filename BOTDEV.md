@@ -1,33 +1,57 @@
 # botdevhq/mlx-serve (`v26.12.4-botdev.6`)
 
-`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 Nano 95B (`nemochonk`): 21 Metal kernels, the Tekken v15 tokenizer, native reasoning and tool-call parsing, and 3-step MTP. It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
+`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 Nano 95B (`nemochonk`): 21 Metal kernels (15 native + 6 `BG4v3` compressed), the Tekken v15 tokenizer, native reasoning and tool-call parsing, and 3-step MTP. It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
 
 Setup guide, 660-run prompt study, and 1-line agent installer: **[`https://bot.dev/local`](https://bot.dev/local)** · **[DeepSeek Prompt Guide](https://bot.dev/local/deepseek-prompting)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
 
-## Verified Mistral 5 Nano 95B Lossless Results (256 GB M5 Ultra, Prompt Cache Off)
+## Verified Mistral 5 Nano 95B Results (`v26.12.4-botdev.6`, Prompt Cache Off)
 
-Measured on one 256 GB M5 Ultra with `v26.12.4-botdev.6` and the prompt cache off (`--prefix-cache-entries 0 --no-pld --no-drafter --max-concurrent 8`). The pack is 57.6 GiB on disk and loads 54.5 GiB for text, because the server skips the 3.11 GiB vision tower.
+All three builds keep all `512/512` routed experts and the full native 3-step MTP head intact in RAM with zero SSD offloading, and skip the `3.11 GiB` Pixtral vision tower when serving text-only.
 
-> **Tested hardware:** Every number here comes from one 256 GB Mac with an M5 Ultra. We have not run this model on a 96 GB or 128 GB Mac yet. On the test machine, wired memory was 57.9 GiB after loading and 59.7 GiB at the peak of all tests, counting about 4.3 GiB macOS had wired before the model loaded, with no swapping. By our math that is under the default GPU memory limit of a 96 GB Mac (about 72 GiB), so it should fit without changing system settings. M3, M4 and M5 Max chips have less memory bandwidth than the M5 Ultra, so expect lower speeds. We have not measured how much.
+> **Tested hardware:**
+> - **64 GB build (`38.9 GiB` loaded):** Measured live on a **stock 64 GB Apple M4 Pro Mac mini** (macOS `26.7.1`, `iogpu.wired_limit_mb = 0`, zero `sysctl` changes, `nax off`, `40.4 GiB` wired after load, `42.1 GiB` peak wired, `0` swapouts, `0` Metal errors) AND on a **256 GB Apple M5 Ultra** (full 64-doc quality check, 12-task check, 129K planted-fact check, `0` pageouts, `0` swapouts).
+> - **48 GB build (`31.0 GiB` loaded):** Measured live on the **stock 64 GB Apple M4 Pro Mac mini** (`32.5 GiB` wired after MTP load, `34.3 GiB` peak wired, `0` swapouts on MTP / `16` swapouts ~256 KiB during plain 32K) AND on the **256 GB Apple M5 Ultra** (`34.3 GiB` wired after load, `36.1 GiB` peak after 129K, `0` swapouts). Not yet tested on physical 48 GB Mac hardware.
+> - **Lossless build (`54.5 GiB` loaded):** Measured on one **256 GB Apple M5 Ultra** (`57.9 GiB` wired after load, `59.7 GiB` peak, `0` swapouts). Not yet tested on physical 96 GB or 128 GB Macs; M3, M4, and M5 Max chips have less memory bandwidth than M5 Ultra, so expect lower speeds.
 
-| Check (256 GB M5 Ultra, prompt cache off) | Mistral 5 Nano 95B (`v26.12.4-botdev.6`) |
-|---|---:|
-| Startup time (MTP off / on) | 6.1s / 5.1s |
-| Wired memory after load / peak of all tests | 57.9 GiB / 59.7 GiB (0 pageouts, 0 swapouts) |
-| One request, MTP off (Python / code completion / prose / reasoning) | 80.4 / 79.7 / 79.6 / 80.0 tok/s |
-| One request, MTP on (same four) | 122.7 / 138.4 / 111.8 / 125.4 tok/s (median 124.0 vs 79.9, 1.55x) |
-| 4 requests at once (total / each) | 220.8 / 58.2 tok/s |
-| 8 requests at once (total / each) | 288.2 / 38.6 tok/s |
-| Find a planted fact at 4K tokens | Pass, prompt read at 3,712 tok/s (1.10s) |
-| Find a planted fact at 32K tokens | Pass, prompt read at 4,042 tok/s (8.11s) |
-| Find a planted fact at 129K tokens | Pass, prompt read at 2,842 tok/s (46.48s) |
-| 12-task coding, reasoning and tool check (high / low effort) | 10/12 / 11/12 |
-| Prompt format vs Mistral's reference encoder | 7/7 live token counts match; tool calls pass with and without streaming |
+### A. Physical Stock 64 GB Apple M4 Pro Mac Mini (`iogpu.wired_limit_mb = 0`, Zero `sysctl`, `nax off`)
 
-With more than one request decoding, MTP mostly sits idle, so the 4- and 8-request rows are plain batched decoding.
+| Check (Stock 64 GB M4 Pro, `--ctx-size 65536`, `0` cached tok) | 64 GB BG4v3 (`38.9 GiB`) | 48 GB BG4v3 (`31.0 GiB`) |
+|---|---:|---:|
+| Startup time (`--no-mtp` / `--mtp`) | `10.2s` / `8.0s` | `6.5s` / `6.0s` |
+| Wired memory (`vm_stat`, after MTP load / peak) | `40.4` / `42.1 GiB` | `32.5` / `34.3 GiB` |
+| Swapping (`vm_stat` swapouts, plain / MTP) | `0` / `0` | `16` (~256 KiB) / `0` |
+| One request, MTP off (Python / code / prose / reasoning) | `23.5 / 21.5 / 23.4 / 23.5 tok/s` | `23.8 / 22.7 / 23.8 / 23.8 tok/s` |
+| One request, MTP on (same four) | **`30.6 / 36.0 / 28.1 / 34.6 tok/s`** (`1.39x` med) | **`33.6 / 35.9 / 30.8 / 32.8 tok/s`** (`1.39x` med) |
+| 4 requests at once (`c=4`, total / each) | **`46.7`** (`13.7` each) tok/s | **`47.2`** (`13.9` each) tok/s |
+| Planted fact at `4,453` / `36,313` tokens | Pass (`90.3` / `89.8 tok/s`) | Pass (`92.1` / `91.3 tok/s`) |
+| Streaming tool call (`reasoning_effort: "medium"`) | Pass (`0` Metal errors) | Pass (`0` Metal errors) |
 
-Compatible `botdevhq` Mistral 5 Nano 95B pack (licensed under Mistral 5 Ecosystem Open-Weight License, see `LICENSE.md`, attribution notice `2026 - Mistral`):
-- [`botdevhq/Mistral-5-Nano-95B-MLX-Lossless`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-Lossless): same weights as Mistral's runtime, 57.6 GiB on disk, 54.5 GiB loaded. Made for 96-128 GB Macs, tested on 256 GB.
+With more than one request decoding, MTP mostly sits idle, so the 4-request row reflects plain batched decoding.
+
+### B. 256 GB Apple M5 Ultra (Full Quality, Long-Context, and Throughput Comparison)
+
+| Check (256 GB M5 Ultra, `0` cached tok) | Lossless (`54.5 GiB`) | 64 GB BG4v3 (`38.9 GiB`) | 48 GB BG4v3 (`31.0 GiB`) |
+|---|---:|---:|---:|
+| Total / text loaded tensors | `57.6` / `54.5 GiB` | `42.0` / `38.9 GiB` | `34.1` / `31.0 GiB` |
+| Quality vs Lossless (`1,449` pos, KL / TV lower bound) | Baseline | **`0.0484`** / `0.0772` | `0.1665` / `0.1513` |
+| Top-1 / Top-5 match vs Lossless | Baseline | **`88.34%`** / **`99.45%`** | `79.16%` / `96.96%` |
+| Confident flips (`p >= 0.90`, `n=518`) | Baseline | **`1 / 518` (`0.19%`)** | `18 / 518` (`3.47%`) |
+| Startup time (`--no-mtp` / `--mtp`) | `6.1s` / `5.1s` | `5.3s` / `3.4s` | `3.2s` / `2.9s` |
+| Wired memory (`vm_stat`, after MTP load / peak) | `57.9` / `59.7 GiB` (`0` swap) | `42.2` / `44.0 GiB` (`0` swap) | `34.3` / `36.1 GiB` (`0` swap) |
+| One request, MTP off (Python / code / prose / reasoning) | `80.4 / 79.7 / 79.6 / 80.0` | `76.1 / 75.8 / 76.0 / 76.0` | `77.7 / 77.6 / 77.8 / 77.8` |
+| One request, MTP on (same four) | **`122.7 / 138.4 / 111.8 / 125.4`** | **`101.7 / 102.9 / 97.7 / 102.2`** | **`107.5 / 114.3 / 105.4 / 109.4`** |
+| 4 requests at once (`c=4`, total / each) | `220.8` / `58.2 tok/s` | `185.5` / `49.1 tok/s` | `191.3` / `50.7 tok/s` |
+| 8 requests at once (`c=8`, total / each) | `288.2` / `38.6 tok/s` | `234.1` / `31.4 tok/s` | `241.4` / `32.4 tok/s` |
+| Planted fact at 4K / 32K / 129K | Pass x3 (`2,842 t/s` @ 129K) | Pass x3 (`2,684 t/s` @ 129K) | Pass x3 (`2,756 t/s` @ 129K) |
+| 12-task coding, reasoning, tool check (`high` / `low`) | `10/12` / `11/12` | **`10/12` / `11/12`** | `9/12` / **`11/12`** |
+| Live prompt format & tools (`chat-check`) | `7/7` exact, tools pass | `7/7` exact, tools pass | `7/7` exact, tools pass |
+
+With more than one request decoding, MTP mostly sits idle, so the 4- and 8-request rows reflect plain batched decoding. Calibration note: `64 GB BG4v3` selected its 384 high-tier experts (`3.0/3.0` bpw) from live routing counts over the 64-doc corpus (in-sample for logprobs, held-out for all tasks and NIAH); `48 GB BG4v3` (`2.0/2.0` uniform) uses zero calibration (fully out-of-sample).
+
+Compatible `botdevhq` Mistral 5 Nano 95B packs (licensed under Mistral 5 Ecosystem Open-Weight License, see `LICENSE.md`, attribution notice `2026 - Mistral`; Section 2 requires a separate Mistral license for MaaS operators or groups over $1B revenue, Section 3 exempts short internal testing):
+- [`botdevhq/Mistral-5-Nano-95B-MLX-Lossless`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-Lossless): same weights as Mistral's runtime, `57.6 GiB` on disk, `54.5 GiB` text loaded. Built for 96-128 GB Macs, tested on 256 GB M5 Ultra.
+- [`botdevhq/Mistral-5-Nano-95B-MLX-64GB`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-64GB): `BG4v3` mixed 2-tier (`384@3.0 + 128@2.0`), `42.0 GiB` on disk, `38.9 GiB` text loaded, `0.0484` KL. Verified live on stock 64 GB M4 Pro Mac mini and 256 GB M5 Ultra.
+- [`botdevhq/Mistral-5-Nano-95B-MLX-48GB`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-48GB): `BG4v3` uniform `2.0/2.0` bpw, `34.1 GiB` on disk, `31.0 GiB` text loaded, `0.1665` KL. Verified live on 64 GB M4 Pro Mac mini and 256 GB M5 Ultra; not yet tested on physical 48 GB hardware.
 
 ## Verified 256 GB M5 Ultra Results (`v3` vs `v2`, Same Machine & Binary, Prefix-Uncached)
 
