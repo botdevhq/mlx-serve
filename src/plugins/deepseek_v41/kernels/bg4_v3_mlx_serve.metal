@@ -556,6 +556,115 @@ for (uint j = 0; j < BM; ++j) if (j < live) {
     const float total = simd_sum(acc[j]);
     if (lane == 0u) y[size_t(pair[j]) * N + n] = T(total * scale);
 }
+// @section qmm_mv
+// Non-NAX BG4v3 cold prefill: grouped GEMM on 8x8 simdgroup matrix ops (FP32 accumulate).
+// One threadgroup owns 32 output columns of one expert group; 4 simdgroups x 8 tokens
+// share the decoded weight tile and the activation tile through threadgroup memory.
+// Same schedule layout as qmv_batch: group = {expert, live, pair[0..live)}.
+const uint tid = thread_position_in_threadgroup.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint ns = threadgroup_position_in_grid.x * 32u;
+if (ns >= uint(N)) return;
+const device uint* group = groups + size_t(threadgroup_position_in_grid.y) * size_t(BM + 2);
+const uint live = group[1];
+if (live == 0u) return;
+const uint expert = group[0];
+if (expert >= uint(NBANK)) {
+    if (tid < 32u) {
+        const uint col = ns + tid;
+        if (col < uint(N)) {
+            for (uint m = 0; m < live; ++m) y[size_t(group[2u + m]) * uint(N) + col] = T(0);
+        }
+    }
+    return;
+}
+constexpr uint SW = bg4v3::sw_words<RATE>(uint(K));
+constexpr uint RW = bg4v3::rw_words<RATE>(uint(K));
+threadgroup T tg_W[64][32];
+threadgroup T tg_X[32][64];
+threadgroup float tg_scale[32];
+threadgroup uint tg_pair[32];
+const uint lane_w = tid & 15u;
+const uint row_g = tid >> 4u;
+if (tid < 32u) {
+    const uint col = ns + tid;
+    tg_scale[tid] = (col < uint(N)) ? float(srow[size_t(expert) * uint(N) + col]) * bg4v3::unit<RATE>() : 0.0f;
+}
+const uint n_row_blocks = (live + 31u) / 32u;
+for (uint rb = 0u; rb < n_row_blocks; ++rb) {
+    const uint m0 = rb * 32u;
+    const uint valid = min(32u, live - m0);
+    if (tid < 32u) tg_pair[tid] = (tid < valid) ? group[2u + m0 + tid] : group[2u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Load the 32-token x 64-K activation tile once per row block and K-tile.
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint kb = 0u; kb < uint(K) / 64u; ++kb) {
+        const uint row_m = tid >> 2u;
+        const uint q4 = tid & 3u;
+        const bool row_valid = row_m < valid;
+        const uint xrow = tg_pair[row_m];
+        const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + size_t(xrow) * uint(K));
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 4u; ++u) {
+            const uint k0 = q4 * 16u + u * 4u;
+            const vec<T, 4> v = row_valid ? xp[(kb * 64u + k0) >> 2u] : vec<T, 4>(T(0.0f));
+            *(threadgroup vec<T, 4>*)(&tg_X[row_m][k0]) = v;
+        }
+        // Decode 32 output rows x 64 K into tg_W[k][row]: 16 weight chunks x 8 row lanes.
+        // The row scale is applied once to the MMA result (it is constant along K).
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < 4u; ++rr) {
+            const uint row_l = row_g + rr * 8u;
+            const uint col = ns + row_l;
+            if (col < uint(N)) {
+                const size_t wrow = size_t(expert) * uint(N) + col;
+                const uint packed = bg4v3::decode_i8_at<RATE>(stream + wrow * RW, SW, kb * 16u + lane_w);
+                const char4 wv = as_type<char4>(packed);
+                tg_W[lane_w * 4u + 0u][row_l] = T(float(wv.x));
+                tg_W[lane_w * 4u + 1u][row_l] = T(float(wv.y));
+                tg_W[lane_w * 4u + 2u][row_l] = T(float(wv.z));
+                tg_W[lane_w * 4u + 3u][row_l] = T(float(wv.w));
+            } else {
+                tg_W[lane_w * 4u + 0u][row_l] = T(0.0f);
+                tg_W[lane_w * 4u + 1u][row_l] = T(0.0f);
+                tg_W[lane_w * 4u + 2u][row_l] = T(0.0f);
+                tg_W[lane_w * 4u + 3u][row_l] = T(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_matrix<T, 8, 8> a_mat, b0, b1, b2, b3;
+            simdgroup_load(a_mat, &tg_X[sg * 8u][kk], 64);
+            simdgroup_load(b0, &tg_W[kk][0],  32);
+            simdgroup_load(b1, &tg_W[kk][8],  32);
+            simdgroup_load(b2, &tg_W[kk][16], 32);
+            simdgroup_load(b3, &tg_W[kk][24], 32);
+            simdgroup_multiply_accumulate(acc0, a_mat, b0, acc0);
+            simdgroup_multiply_accumulate(acc1, a_mat, b1, acc1);
+            simdgroup_multiply_accumulate(acc2, a_mat, b2, acc2);
+            simdgroup_multiply_accumulate(acc3, a_mat, b3, acc3);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* tg_C = (threadgroup float*)&tg_X[0][0];
+    simdgroup_store(acc0, tg_C + (sg * 8u) * 32u +  0u, 32);
+    simdgroup_store(acc1, tg_C + (sg * 8u) * 32u +  8u, 32);
+    simdgroup_store(acc2, tg_C + (sg * 8u) * 32u + 16u, 32);
+    simdgroup_store(acc3, tg_C + (sg * 8u) * 32u + 24u, 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < valid * 32u; idx += 128u) {
+        const uint m = idx >> 5u;
+        const uint c = idx & 31u;
+        const uint col = ns + c;
+        if (col < uint(N)) y[size_t(tg_pair[m]) * uint(N) + col] = T(tg_C[m * 32u + c] * tg_scale[c]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 // @section swiglu_rht256_fused
 const uint lane = thread_index_in_simdgroup;
 const uint p    = threadgroup_position_in_grid.y;
