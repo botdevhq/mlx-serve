@@ -161,7 +161,7 @@ Profile binary size: 66.8 MB generic → 38.0 MB `-Dtarget-m3ultra` (2026-12-18,
   `applegpu_g17d`; unrelated to this branch's kernel changes)
 - [x] GitHub Actions equivalent steps are in `scripts/check-m3-profile.sh`; the `.github/workflows/m3-profile.yml`
   file is not pushed because the fork's push token lacks the `workflow` scope
-- [x] upstream PR opened: https://github.com/botdevhq/mlx-serve/pull/1 (fork branch `ytetsuwo:m3-ultra-phase1`)
+- [x] upstream PR opened: https://github.com/botdevhq/mlx-serve/pull/2 (fork branch `ytetsuwo:m3-ultra-phase1`)
 
 The branch is rebased onto upstream `152389f2` (v26.12.4-botdev.5); `check-m3-profile.sh`, `zig build check`,
 the upstream lossless filtered tests (37 pass / 1 skip) and the gather-attention tests (35/35) pass there, with the
