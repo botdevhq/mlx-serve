@@ -3,7 +3,7 @@
 // into a 4 KB float threadgroup slab once per strip, cutting global DRAM traffic by 8x (16x with half).
 // Grid: (NSG * 32, DV / (NSG * 8), B * H), Threadgroup: (NSG * 32, 1, 1).
 // Template args: T (bf16/f16/f32), H, DK (mult of 8, <=128), DV (mult of 8), C (8), M (mult of 8, <=24),
-//                SEQ, NC, NSG (1..8, divides DV/8).
+//                NSG (1..8, divides DV/8). SEQ is read from seq_arr[0] and NC from W_in_shape[1].
 const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -12,6 +12,8 @@ const uint bh = threadgroup_position_in_grid.z;
 const uint b = bh / uint(H);
 const uint h = bh % uint(H);
 const uint v0 = (v_tile * uint(NSG) + sg) * 8u;
+const int SEQ = seq_arr[0];
+const int NC = W_in_shape[1];
 
 constexpr int NK = DK / 8;
 constexpr int NM = M / 8;

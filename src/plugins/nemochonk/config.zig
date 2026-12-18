@@ -657,8 +657,12 @@ fn parseBody(c: *Config, root: std.json.ObjectMap) ParseError!void {
     }
     if (c.bg4_enabled) {
         if (!c.has_moe) return error.InvalidConfigField;
-        if (c.bg4_rot_w1 == 0 or c.bg4_rot_w1 > 1024 or !std.math.isPowerOfTwo(c.bg4_rot_w1)) return error.Unsupported;
-        if (c.bg4_rot_w2 == 0 or c.bg4_rot_w2 > 1024 or !std.math.isPowerOfTwo(c.bg4_rot_w2)) return error.Unsupported;
+        const valid_rot = struct {
+            fn ok(r: u32) bool {
+                return r == 64 or r == 128 or r == 256 or r == 1024;
+            }
+        }.ok;
+        if (!valid_rot(c.bg4_rot_w1) or !valid_rot(c.bg4_rot_w2)) return error.Unsupported;
         if (c.moe_latent_size % 64 != 0 or c.moe_intermediate_size % 64 != 0) return error.Unsupported;
         if (c.moe_latent_size % c.bg4_rot_w1 != 0 or c.moe_intermediate_size % c.bg4_rot_w2 != 0) return error.InvalidConfigField;
     }
@@ -852,4 +856,12 @@ test "nemochonk config: nemochonk_bg4_v3 parses valid schema and refuses invalid
     ;
     var br: abi.Parsed = .{};
     try testing.expectEqual(abi.Verdict.Code.unsupported, parseJson(bad_rot, true, &br).code);
+
+    const bad_rot_512 =
+        \\{"model_type":"nemochonk","dim":5632,"n_layers":2,"hybrid_layer_pattern":"ME","n_heads":32,"n_kv_heads":1,"head_dim":256,"vocab_size":64,
+        \\"moe":{"num_experts":8,"num_experts_per_tok":2,"expert_latent_dim":1536,"expert_hidden_dim":7168},
+        \\"nemochonk_bg4_v3":{"version":1,"rot_w1":512,"rot_w2":1024,"scale_folded":true,"meta_index":"moe_ordinal"}}
+    ;
+    var br512: abi.Parsed = .{};
+    try testing.expectEqual(abi.Verdict.Code.unsupported, parseJson(bad_rot_512, true, &br512).code);
 }

@@ -2,13 +2,14 @@
 // Computes neg_scores[q, k] = (k > past + q) ? +inf : -sum_{h=0..IH-1} max(0, dot(iq[q, h], k_cache[k, HD..])) * iw[q, h].
 // Eliminates materializing [Q, IH, T_KV] intermediate buffers during long-context prefill and decode.
 // Grid: (((T_KV + 31) / 32) * 128, (Q + 31) / 32, 1), Threadgroup: (128, 1, 1) (4 simdgroups, 32x32 tile).
-// Template args: T (bf16/f16/f32), Q, IH, IHD (mult of 8), HD, K_STRIDE.
+// Template args: T (bf16/f16/f32), IH, IHD (mult of 8), HD, K_STRIDE. Q is read from iq_shape[0].
 const uint tid = thread_index_in_threadgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint k0 = threadgroup_position_in_grid.x * 32u;
 const uint q0 = threadgroup_position_in_grid.y * 32u;
 const int past = params[0];
 const uint t_kv = uint(params[1]);
+const int Q = iq_shape[0];
 
 const uint r_load = tid / 4u;
 const uint c_load = (tid % 4u) * 8u;

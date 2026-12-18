@@ -806,7 +806,8 @@ fn dsaSlotAttn(
     try mlx.check(mlx.mlx_reshape(&v_cache2, view.v, &[_]c_int{ total_kv, hd }, 2, s));
 
     const score_elems: i64 = @as(i64, rows) * @as(i64, total_kv);
-    const q_chunk: c_int = 512;
+    // Cap neg_scores to <= 64 MiB (16M f32 elems) even at 256K-1M context lengths.
+    const q_chunk: c_int = @max(@as(c_int, 16), @min(@as(c_int, 512), @divTrunc(@as(c_int, 16_000_000), @max(total_kv, 1))));
     var top_i = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(top_i);
     if (score_elems <= 16_000_000 or rows <= q_chunk) {
@@ -825,6 +826,7 @@ fn dsaSlotAttn(
             try mlx.check(mlx.mlx_slice(&iw_sl, iw, &[_]c_int{ q0, 0 }, 2, &[_]c_int{ q1, ih }, 2, &[_]c_int{ 1, 1 }, 2, s));
             const part = try dsaSelectTopKChunk(s, iq_sl, iw_sl, k_cache2, hd, ih, ihd, q1 - q0, total_kv, past + q0, topk);
             defer _ = mlx.mlx_array_free(part);
+            if (total_kv >= 65536) try mlx.check(mlx.mlx_array_eval(part));
             _ = mlx.mlx_vector_array_append_value(idx_parts, part);
         }
         try mlx.check(mlx.mlx_concatenate_axis(&top_i, idx_parts, 0, s));
@@ -985,43 +987,55 @@ pub fn shortcutMoe(m: *const Model, moe: *const trunk.ShortcutMoe, shortcut: Arr
     // 1. Exact FP32 sigmoid routing with score-space (Nano) or logit-space (Flash) bias.
     const logits = try kernels.lmHeadF32(s, shortcut, moe.gate_w); // [R, E] exact f32
     defer _ = mlx.mlx_array_free(logits);
-    var scores = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(scores);
-    try mlx.check(mlx.mlx_sigmoid(&scores, logits, s));
+    var inds: Array = .{};
+    defer if (inds.ctx != null) {
+        _ = mlx.mlx_array_free(inds);
+    };
+    var weights: Array = .{};
+    defer if (weights.ctx != null) {
+        _ = mlx.mlx_array_free(weights);
+    };
 
-    var keys = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(keys);
-    const base_keys = if (c.router_bias_space == .logit) logits else scores;
-    if (moe.router_biases.ctx != null) {
-        try mlx.check(mlx.mlx_add(&keys, base_keys, moe.router_biases, s));
+    if (try prefill_kernels.moeRouterTopk(s, logits, moe.router_biases, topk, c.routed_scale, c.router_bias_space == .logit)) |fused| {
+        inds = fused.inds;
+        weights = fused.weights;
     } else {
-        _ = mlx.mlx_array_set(&keys, base_keys);
+        var scores = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores);
+        try mlx.check(mlx.mlx_sigmoid(&scores, logits, s));
+
+        var keys = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(keys);
+        const base_keys = if (c.router_bias_space == .logit) logits else scores;
+        if (moe.router_biases.ctx != null) {
+            try mlx.check(mlx.mlx_add(&keys, base_keys, moe.router_biases, s));
+        } else {
+            _ = mlx.mlx_array_set(&keys, base_keys);
+        }
+
+        var neg_keys = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(neg_keys);
+        try mlx.check(mlx.mlx_negative(&neg_keys, keys, s));
+        var sorted_e = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sorted_e);
+        try mlx.check(mlx.mlx_argsort_axis(&sorted_e, neg_keys, -1, s));
+        inds = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&inds, sorted_e, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ rows, topk }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+        var top_scores = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(top_scores);
+        try mlx.check(mlx.mlx_take_along_axis(&top_scores, scores, inds, -1, s));
+        var denom = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(denom);
+        try mlx.check(mlx.mlx_sum_axis(&denom, top_scores, -1, true, s));
+        var norm_w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(norm_w);
+        try mlx.check(mlx.mlx_divide(&norm_w, top_scores, denom, s));
+        const rs = mlx.mlx_array_new_float(c.routed_scale);
+        defer _ = mlx.mlx_array_free(rs);
+        weights = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_multiply(&weights, norm_w, rs, s)); // [R, K] f32
     }
-
-    var neg_keys = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg_keys);
-    try mlx.check(mlx.mlx_negative(&neg_keys, keys, s));
-    var sorted_e = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sorted_e);
-    try mlx.check(mlx.mlx_argsort_axis(&sorted_e, neg_keys, -1, s));
-    var inds = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(inds);
-    try mlx.check(mlx.mlx_slice(&inds, sorted_e, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ rows, topk }, 2, &[_]c_int{ 1, 1 }, 2, s));
-
-    var top_scores = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(top_scores);
-    try mlx.check(mlx.mlx_take_along_axis(&top_scores, scores, inds, -1, s));
-    var denom = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(denom);
-    try mlx.check(mlx.mlx_sum_axis(&denom, top_scores, -1, true, s));
-    var norm_w = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(norm_w);
-    try mlx.check(mlx.mlx_divide(&norm_w, top_scores, denom, s));
-    const rs = mlx.mlx_array_new_float(c.routed_scale);
-    defer _ = mlx.mlx_array_free(rs);
-    var weights = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weights);
-    try mlx.check(mlx.mlx_multiply(&weights, norm_w, rs, s)); // [R, K] f32
 
     // 2. Down-project shortcut into expert latent space.
     const latent = try m.mm(&moe.down_proj, shortcut);

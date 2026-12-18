@@ -9,6 +9,7 @@ const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const kernels = @import("kernels.zig");
 const prefill_kernels = @import("prefill_kernels.zig");
 const bg4_v3 = @import("bg4_v3.zig");
+const bg4_decode = @import("bg4_v3_decode.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -92,8 +93,8 @@ const ClampedRelu2 = struct {
         self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(shape.rows), @intCast(shape.k) }, self.x);
         const pvals = [_]f64{ 16.0, 1.0 / 16.0 };
         self.args[1] = try self.rig.input(.float32, &.{2}, &pvals);
-        const nval = [_]f64{@floatFromInt(total)};
-        self.args[2] = try self.rig.input(.uint32, &.{1}, &nval);
+        const nval: i64 = @intCast(total);
+        self.args[2] = try self.rig.inputRaw(.int64, &.{1}, std.mem.asBytes(&nval));
         return true;
     }
 
@@ -685,7 +686,7 @@ const gdp_wy_prep_launch: metal.Launch = .{
 
 const gdp_wy_scan_launch: metal.Launch = .{
     .name = "mlxserve_nemochonk_gdp_wy_scan",
-    .inputs = &.{ "W_in", "U_in", "K_dec_in", "Q_dec_in", "P_in", "g_end_in", "state_in" },
+    .inputs = &.{ "W_in", "U_in", "K_dec_in", "Q_dec_in", "P_in", "g_end_in", "state_in", "seq_arr" },
     .outputs = &.{ "o_out", "state_out" },
     .source = prefill_kernels.GDP_WY_SCAN_SOURCE,
     .header = prefill_kernels.SIMDGROUP_MATRIX_HEADER,
@@ -796,6 +797,89 @@ const bg4_rht_quant_launch: metal.Launch = .{
     .outputs = &.{ "xq", "ascale" },
     .source = bg4_v3.BG4_RHT_QUANT_SOURCE,
     .tg_bytes = 4112,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const bg4_rht_half_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_bg4_rht_half",
+    .inputs = &.{ "x", "signs", "params", "meta" },
+    .outputs = &.{ "xh", "ascale" },
+    .source = bg4_v3.BG4_RHT_HALF_SOURCE,
+    .tg_bytes = 4112,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const bg4_simd_qmm_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_bg4_simd_qmm",
+    .inputs = &.{ "xh", "ascale", "stream", "srow", "tiles", "src_rows", "nbank" },
+    .outputs = &.{"y"},
+    .source = bg4_v3.BG4_SIMD_QMM_SOURCE,
+    .header = bg4_v3.BG4_SIMD_QMM_HEADER_SOURCE,
+    .tg_bytes = 18432,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const bg4_prefill_reduce_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_bg4_prefill_reduce",
+    .inputs = &.{ "p0", "p1", "p2", "p3", "ends", "inverse", "weights" },
+    .outputs = &.{"out"},
+    .source = bg4_v3.BG4_PREFILL_REDUCE_SOURCE,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const bg4_decode_prep_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_bg4_decode_prep",
+    .inputs = &.{ "x", "signs", "bg4_map", "inds" },
+    .outputs = &.{ "x_rot", "groups" },
+    .source = bg4_decode.BG4_DECODE_PREP_SOURCE,
+    .tg_bytes = 5640,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const bg4_w1_grouped_rht256_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_bg4_w1_grouped_rht256",
+    .inputs = &.{ "x_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "bg4_map", "inds", "groups", "signs_w2", "params" },
+    .outputs = &.{"act_rot"},
+    .source = bg4_decode.BG4_W1_GROUPED_RHT256_SOURCE,
+    .header = bg4_v3.BG4_HEADER_SOURCE,
+    .tg_bytes = 4096,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const bg4_w2_grouped_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_bg4_w2_grouped",
+    .inputs = &.{ "act_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "groups" },
+    .outputs = &.{"y"},
+    .source = bg4_decode.BG4_W2_GROUPED_SOURCE,
+    .header = bg4_v3.BG4_HEADER_SOURCE,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const bg4_decode_reduce_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_bg4_decode_reduce",
+    .inputs = &.{ "y_pairs", "scores" },
+    .outputs = &.{"out"},
+    .source = bg4_decode.BG4_DECODE_REDUCE_SOURCE,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const moe_router_topk_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_moe_router_topk",
+    .inputs = &.{ "logits", "biases", "params" },
+    .outputs = &.{ "inds", "weights" },
+    .source = prefill_kernels.MOE_ROUTER_TOPK_SOURCE,
+    .tg_bytes = 48,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -933,7 +1017,7 @@ const SparseMqa = struct {
         const s_dim: c_int = @intCast(shape.rows);
         const h: c_int = @intCast(shape.n);
         const hd: c_int = @intCast(shape.k);
-        const nsg: c_int = if (h >= 8) 8 else 4;
+        const nsg: c_int = if (h >= 24) 16 else if (h >= 8) 8 else 4;
         const h_per_sg: c_int = @divTrunc(h + nsg - 1, nsg);
         var g = metal.Geometry{ .grid = .{ nsg * 32, 1, s_dim }, .tg = .{ nsg * 32, 1, 1 } };
         g.out(&.{ s_dim, h, hd }, .bfloat16);
@@ -1049,7 +1133,7 @@ pub fn register(set: *kc.Set) !void {
         .mids = 2,
         .out = .bf16,
         .tiles = .{ .{}, .{}, .{ .size = 256, .step = 64, .min = 64 } },
-        .served = &.{ .{ .rows = 1, .n = 1, .k = 3072 }, .{ .rows = 4, .n = 1, .k = 128 } },
+        .served = &.{ .{ .rows = 1, .n = 1, .k = 3072 }, .{ .rows = 1, .n = 1, .k = 5632 }, .{ .rows = 4, .n = 1, .k = 128 } },
         .sums = .{ .f16 = 0, .bf16 = 0, .why = "bf16 norm output rounds away low-order sum-of-squares ULP differences" },
     }, null);
     try set.add(GdpConv, .init(a), .{
@@ -1067,7 +1151,7 @@ pub fn register(set: *kc.Set) !void {
         .ops = 12,
         .out = .bf16,
         .tiles = .{ .{}, .{}, .{ .size = 32, .step = 16, .min = 16 } },
-        .served = &.{ .{ .rows = 1, .n = 24, .k = 64 }, .{ .rows = 4, .n = 4, .k = 16 } },
+        .served = &.{ .{ .rows = 1, .n = 24, .k = 64 }, .{ .rows = 1, .n = 40, .k = 64 }, .{ .rows = 4, .n = 4, .k = 16 } },
         .sums = .{ .f16 = 0, .bf16 = 0, .why = "bf16 norm output rounds away low-order sum-of-squares ULP differences" },
     }, null);
     try set.add(LmHeadF32, .init(a), .{
@@ -1096,7 +1180,7 @@ pub fn register(set: *kc.Set) !void {
         .ops = 16,
         .out = .bf16,
         .tiles = .{ .{}, .{}, .{ .size = 32, .step = 32, .min = 32 } },
-        .served = &.{ .{ .rows = 1, .n = 16, .k = 256 }, .{ .rows = 4, .n = 4, .k = 32 } },
+        .served = &.{ .{ .rows = 1, .n = 16, .k = 256 }, .{ .rows = 1, .n = 32, .k = 256 }, .{ .rows = 4, .n = 4, .k = 32 } },
     }, null);
 }
 
@@ -1114,8 +1198,8 @@ test "kernel contract nemochonk: declared launches match shipped wrappers and fi
         .{ .l = gdp_rec_launch, .thr = 128 },
         .{ .l = mamba2_launch, .thr = 32 },
         .{ .l = fp8_launch, .thr = 32 },
-        .{ .l = sparse_mqa_launch, .thr = 256 },
-        .{ .l = sparse_mqa_split_launch, .thr = 256 },
+        .{ .l = sparse_mqa_launch, .thr = 512 },
+        .{ .l = sparse_mqa_split_launch, .thr = 512 },
         .{ .l = gdp_wy_prep_launch, .thr = 128 },
         .{ .l = gdp_wy_scan_launch, .thr = 256 },
         .{ .l = dsa_indexer_launch, .thr = 128 },
@@ -1124,9 +1208,17 @@ test "kernel contract nemochonk: declared launches match shipped wrappers and fi
         .{ .l = lm_head_launch, .thr = 128 },
         .{ .l = dense_linear_launch, .thr = 128 },
         .{ .l = bg4_rht_launch, .thr = 128 },
+        .{ .l = bg4_rht_half_launch, .thr = 128 },
         .{ .l = bg4_w1_simd_launch, .thr = 128 },
         .{ .l = bg4_w2_simd_launch, .thr = 160 },
         .{ .l = bg4_qmv_batch_launch, .thr = 128 },
+        .{ .l = bg4_simd_qmm_launch, .thr = 128 },
+        .{ .l = bg4_prefill_reduce_launch, .thr = 128 },
+        .{ .l = bg4_decode_prep_launch, .thr = 128 },
+        .{ .l = bg4_w1_grouped_rht256_launch, .thr = 256 },
+        .{ .l = bg4_w2_grouped_launch, .thr = 128 },
+        .{ .l = bg4_decode_reduce_launch, .thr = 128 },
+        .{ .l = moe_router_topk_launch, .thr = 128 },
         .{ .l = bg4_rht_quant_launch, .thr = 128 },
         .{ .l = bg4_nax_qmm_launch, .thr = 128 },
     };

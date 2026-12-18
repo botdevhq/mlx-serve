@@ -3,7 +3,7 @@
 // and U in float32 (exact for arbitrary V scale). All exp(G_hi - G_lo) arguments are <= 0.
 // Grid: (128, NC, B * H), Threadgroup: (128, 1, 1) (4 simdgroups).
 // Template args: T (bf16/f16/f32), H, DK (<=128, mult of 32), DV, NH (1..3), C (8), M (C * NH <= 24),
-//                SEQ, NC, HAS_LB (0/1).
+//                HAS_LB (0/1). SEQ and NC are read at runtime from q_in_shape[1].
 const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -11,6 +11,8 @@ const uint c_idx = threadgroup_position_in_grid.y;
 const uint bh = threadgroup_position_in_grid.z;
 const uint b = bh / uint(H);
 const uint h = bh % uint(H);
+const int SEQ = q_in_shape[1];
+const int NC = (SEQ + C - 1) / C;
 
 constexpr int K_PER_LANE = DK / 32;
 const float a_exp = metal::precise::exp(float(a_log[h]));

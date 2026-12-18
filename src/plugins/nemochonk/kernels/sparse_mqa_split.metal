@@ -53,26 +53,28 @@ for (int k0 = k_start; k0 < k_end; k0 += 4) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (NSG == 8) {
-        const uint b_id = sg & 3u;
-        const int pos = idx_sh[b_id];
-        if (pos >= 0) {
-            if (sg < 4u) {
-                const uint64_t k_off = uint64_t(pos) * uint64_t(K_STRIDE);
-                if (vec_k) {
-                    for (uint d4 = lane; d4 < D4; d4 += 32u) {
-                        *((threadgroup vec<T, 4>*)(&K_sh[b_id][d4 * 4u])) = *((const device vec<T, 4>*)(k_cache + k_off + d4 * 4u));
+    if (NSG >= 8) {
+        if (sg < 8u) {
+            const uint b_id = sg & 3u;
+            const int pos = idx_sh[b_id];
+            if (pos >= 0) {
+                if (sg < 4u) {
+                    const uint64_t k_off = uint64_t(pos) * uint64_t(K_STRIDE);
+                    if (vec_k) {
+                        for (uint d4 = lane; d4 < D4; d4 += 32u) {
+                            *((threadgroup vec<T, 4>*)(&K_sh[b_id][d4 * 4u])) = *((const device vec<T, 4>*)(k_cache + k_off + d4 * 4u));
+                        }
+                    } else {
+                        for (int j = 0; j < D_PER_LANE; ++j) {
+                            const uint d = lane + uint(j) * 32u;
+                            K_sh[b_id][d] = k_cache[k_off + d];
+                        }
                     }
                 } else {
-                    for (int j = 0; j < D_PER_LANE; ++j) {
-                        const uint d = lane + uint(j) * 32u;
-                        K_sh[b_id][d] = k_cache[k_off + d];
+                    const uint64_t v_off = uint64_t(pos) * uint64_t(HD);
+                    for (uint d4 = lane; d4 < D4; d4 += 32u) {
+                        *((threadgroup vec<T, 4>*)(&V_sh[b_id][d4 * 4u])) = *((const device vec<T, 4>*)(v_cache + v_off + d4 * 4u));
                     }
-                }
-            } else {
-                const uint64_t v_off = uint64_t(pos) * uint64_t(HD);
-                for (uint d4 = lane; d4 < D4; d4 += 32u) {
-                    *((threadgroup vec<T, 4>*)(&V_sh[b_id][d4 * 4u])) = *((const device vec<T, 4>*)(v_cache + v_off + d4 * 4u));
                 }
             }
         }

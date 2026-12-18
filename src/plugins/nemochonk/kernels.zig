@@ -1098,7 +1098,7 @@ pub fn sparseMqaAttn(
         const sc_arr = mlx.mlx_array_new_data(&scale, &[_]c_int{1}, 1, .float32);
         defer _ = mlx.mlx_array_free(sc_arr);
 
-        const nsg: c_int = if (h >= 8) 8 else 4;
+        const nsg: c_int = if (h >= 24) 16 else if (h >= 8) 8 else 4;
         const h_per_sg: c_int = @divTrunc(h + nsg - 1, nsg);
         const bk: c_int = if (dt == .float32) 4 else 8;
         const cfg = mlx.mlx_fast_metal_kernel_config_new();

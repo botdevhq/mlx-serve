@@ -9,6 +9,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const device = @import("../../mlx/device.zig");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const config = @import("config.zig");
+const bg4_decode = @import("bg4_v3_decode.zig");
 
 const Array = mlx.mlx_array;
 const Stream = mlx.mlx_stream;
@@ -18,18 +19,25 @@ pub const MAGIC_VER: i32 = 3001;
 pub const ALL_RATES = [_]u8{ 15, 20, 25, 30, 35 };
 
 pub const BG4_HEADER_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_v3_header.metal");
+pub const BG4_SIMD_QMM_HEADER_SOURCE = "#include <metal_simdgroup_matrix>\n" ++ BG4_HEADER_SOURCE;
 pub const BG4_NAX_HEADER_SOURCE = BG4_HEADER_SOURCE ++ "\n" ++ kernelSource("plugins/nemochonk/kernels/bg4_v3_nax_header.metal");
 pub const BG4_RHT_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_rht.metal");
+pub const BG4_RHT_HALF_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_rht_half.metal");
 pub const BG4_W1_SIMD_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_w1_simd.metal");
 pub const BG4_W2_SIMD_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_w2_simd.metal");
 pub const BG4_QMV_BATCH_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_qmv_batch.metal");
+pub const BG4_SIMD_QMM_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_v3_simd_qmm.metal");
+pub const BG4_PREFILL_REDUCE_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_prefill_reduce.metal");
 pub const BG4_RHT_QUANT_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_rht_quant.metal");
 pub const BG4_NAX_QMM_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_v3_nax_qmm.metal");
 
 var rht_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var rht_half_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var w1_simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var w2_simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qmv_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var simd_qmm_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var prefill_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var rht_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_qmm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -791,13 +799,153 @@ fn launchNaxQmm(
     return out[0];
 }
 
-fn canUseNax(layer: *const Layer) bool {
-    if (!device.naxAvailable()) return false;
+const HalfOut = struct { xh: Array, ascale: Array };
+
+fn launchRhtHalf(s: Stream, x: Array, signs: Array, rot: u32, act: bool, clamp_scale: f32, pad_rows: c_int) !HalfOut {
+    if (rht_half_kernel == null) {
+        const ins = [_][*:0]const u8{ "x", "signs", "params", "meta" };
+        const outs = [_][*:0]const u8{ "xh", "ascale" };
+        rht_half_kernel = try makeKernel("mlxserve_nemochonk_bg4_rht_half", &ins, &outs, BG4_RHT_HALF_SOURCE, "");
+    }
+    const xc = try ensureContig(x, s);
+    defer _ = mlx.mlx_array_free(xc);
+    const sh = mlx.getShape(xc);
+    const rows = sh[0];
+    const m_out = rows + pad_rows;
+    const k = sh[1];
+    const dt = mlx.mlx_array_dtype(xc);
+    const pvals = [_]f32{ clamp_scale, 1.0 / clamp_scale };
+    const p_arr = mlx.mlx_array_new_data(&pvals, &[_]c_int{2}, 1, .float32);
+    defer _ = mlx.mlx_array_free(p_arr);
+    const meta_vals = [_]u32{@intCast(rows)};
+    const m_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(m_arr);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, m_out, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_out, k }, 2, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{m_out}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROT", @intCast(rot)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ACT", @intFromBool(act)));
+
+    var out: [2]Array = undefined;
+    try runKernel(rht_half_kernel.?, cfg, &.{ xc, signs, p_arr, m_arr }, s, &out);
+    return .{ .xh = out[0], .ascale = out[1] };
+}
+
+fn launchSimdQmm(
+    s: Stream,
+    xh: Array,
+    ascale: Array,
+    bank: *const BankProj,
+    tiles: []const Tile,
+    src_rows: Array,
+    use_src: bool,
+    max_live: u32,
+    m_out: c_int,
+    n: c_int,
+    k: c_int,
+    out_dt: mlx.mlx_dtype,
+) !Array {
+    if (simd_qmm_kernel == null) {
+        const ins = [_][*:0]const u8{ "xh", "ascale", "stream", "srow", "tiles", "src_rows", "nbank" };
+        const outs = [_][*:0]const u8{"y"};
+        simd_qmm_kernel = try makeKernel("mlxserve_nemochonk_bg4_simd_qmm", &ins, &outs, BG4_SIMD_QMM_SOURCE, BG4_SIMD_QMM_HEADER_SOURCE);
+    }
+    const tile_u32: [*]const u32 = @ptrCast(tiles.ptr);
+    const tile_arr = mlx.mlx_array_new_data(tile_u32, &[_]c_int{@intCast(tiles.len * 3)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(tile_arr);
+    const nb_val = [_]u32{bank.count};
+    const nb_arr = mlx.mlx_array_new_data(&nb_val, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(nb_arr);
+    const src_arg = if (use_src) src_rows else nb_arr;
+
+    const bm: c_int = if (max_live <= 32) 32 else 64;
+    const n_tiles_x: c_int = @divTrunc(n + 63, 64);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles_x * 128, @intCast(tiles.len), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_out, n }, 2, out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RATE", bank.rate));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", n));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USE_SRC", @intFromBool(use_src)));
+
+    var out: [1]Array = undefined;
+    try runKernel(simd_qmm_kernel.?, cfg, &.{ xh, ascale, bank.stream, bank.scale, tile_arr, src_arg, nb_arr }, s, &out);
+    return out[0];
+}
+
+fn launchPrefillReduce(
+    s: Stream,
+    part_arrs: [4]Array,
+    ends: [4]usize,
+    inverse: []const u32,
+    weights_f32: Array,
+    rows: c_int,
+    topk: c_int,
+    l_dim: c_int,
+    out_dt: mlx.mlx_dtype,
+) !Array {
+    if (prefill_reduce_kernel == null) {
+        const ins = [_][*:0]const u8{ "p0", "p1", "p2", "p3", "ends", "inverse", "weights" };
+        const outs = [_][*:0]const u8{"out"};
+        prefill_reduce_kernel = try makeKernel("mlxserve_nemochonk_bg4_prefill_reduce", &ins, &outs, BG4_PREFILL_REDUCE_SOURCE, "");
+    }
+    var fallback_arr: Array = .{};
+    for (part_arrs) |a| {
+        if (a.ctx != null) {
+            fallback_arr = a;
+            break;
+        }
+    }
+    const p0 = if (part_arrs[0].ctx != null) part_arrs[0] else fallback_arr;
+    const p1 = if (part_arrs[1].ctx != null) part_arrs[1] else fallback_arr;
+    const p2 = if (part_arrs[2].ctx != null) part_arrs[2] else fallback_arr;
+    const p3 = if (part_arrs[3].ctx != null) part_arrs[3] else fallback_arr;
+
+    const end_u32 = [_]u32{ @intCast(ends[0]), @intCast(ends[1]), @intCast(ends[2]), @intCast(ends[3]) };
+    const ends_arr = mlx.mlx_array_new_data(&end_u32, &[_]c_int{4}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(ends_arr);
+    const inv_arr = mlx.mlx_array_new_data(inverse.ptr, &[_]c_int{@intCast(inverse.len)}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(inv_arr);
+
+    const l4 = @divExact(l_dim, 4);
+    const tg_x: c_int = @divTrunc(l4 + 127, 128) * 128;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg_x, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, l_dim }, 2, out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "L", l_dim));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", topk));
+
+    var out: [1]Array = undefined;
+    try runKernel(prefill_reduce_kernel.?, cfg, &.{ p0, p1, p2, p3, ends_arr, inv_arr, weights_f32 }, s, &out);
+    return out[0];
+}
+
+fn canUseTiledPrefill(layer: *const Layer) bool {
     if (layer.latent_dim % 128 != 0 or layer.inter_dim % 128 != 0) return false;
     const r1_ok = layer.rot_w1 == 256 or layer.rot_w1 == 1024;
     const r2_ok = layer.rot_w2 == 256 or layer.rot_w2 == 1024;
     return r1_ok and r2_ok;
 }
+
+fn canUseNax(layer: *const Layer) bool {
+    return device.naxAvailable() and canUseTiledPrefill(layer);
+}
+
+const PrefillMode = enum { qmv_only, simd_qmm, nax_qmm };
 
 fn forwardPrefillGpu(
     s: Stream,
@@ -806,8 +954,9 @@ fn forwardPrefillGpu(
     inds_u32: Array,
     weights_f32: Array,
     clamp_scale: f32,
-    use_nax: bool,
-    nax_thresh: usize,
+    mode: PrefillMode,
+    tile_thresh: usize,
+    tile_m: usize,
 ) !Array {
     const sh = mlx.getShape(latent);
     const rows = sh[0];
@@ -829,10 +978,12 @@ fn forwardPrefillGpu(
     defer arena.deinit();
     const aa = arena.allocator();
 
-    const thresh: usize = if (use_nax) nax_thresh else 0;
-    const plan = try PrefillPlan.build(aa, layer.map_host, layer.n_hi, id_ptr[0..total_pairs], @intCast(topk), thresh, 64);
+    const thresh: usize = if (mode == .qmv_only) 0 else tile_thresh;
+    const plan = try PrefillPlan.build(aa, layer.map_host, layer.n_hi, id_ptr[0..total_pairs], @intCast(topk), thresh, tile_m);
 
     const has_small = plan.ends[0] > 0 or (plan.ends[2] > plan.ends[1]);
+    const has_tiled = (plan.ends[1] > plan.ends[0]) or (plan.ends[3] > plan.ends[2]);
+
     var x_rot: Array = .{};
     defer if (x_rot.ctx != null) {
         _ = mlx.mlx_array_free(x_rot);
@@ -841,8 +992,21 @@ fn forwardPrefillGpu(
         x_rot = try launchRht(s, latent, layer.sign_w1, layer.rot_w1, false, clamp_scale);
     }
 
-    const parts = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(parts);
+    var x_half: HalfOut = .{ .xh = .{}, .ascale = .{} };
+    defer if (x_half.xh.ctx != null) {
+        _ = mlx.mlx_array_free(x_half.xh);
+    };
+    defer if (x_half.ascale.ctx != null) {
+        _ = mlx.mlx_array_free(x_half.ascale);
+    };
+    if (has_tiled and mode == .simd_qmm) {
+        x_half = try launchRhtHalf(s, latent, layer.sign_w1, layer.rot_w1, false, clamp_scale, 0);
+    }
+
+    var part_arrs: [4]Array = .{ .{}, .{}, .{}, .{} };
+    defer for (part_arrs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
 
     var prev: usize = 0;
     for (0..4) |part| {
@@ -852,21 +1016,29 @@ fn forwardPrefillGpu(
         if (count == 0) continue;
 
         const is_hi = (part == 0 or part == 1);
-        const is_nax = (part == 1 or part == 3);
+        const is_tiled = (part == 1 or part == 3);
         const b1 = if (is_hi) &layer.w1.hi else &layer.w1.lo;
         const b2 = if (is_hi) &layer.w2.hi else &layer.w2.lo;
         const m_part: c_int = @intCast(count);
         const src_arr = mlx.mlx_array_new_data(plan.src[prev..end].ptr, &[_]c_int{m_part}, 1, .uint32);
         defer _ = mlx.mlx_array_free(src_arr);
 
-        var y_part: Array = .{};
-        if (!is_nax) {
+        if (!is_tiled) {
             const grp = try Groups.fromSortedSlots(aa, plan.slots[prev..end]);
             const h1 = try launchQmvBatch(s, x_rot, b1, grp, src_arr, true, m_part, u_dim, l_dim);
             defer _ = mlx.mlx_array_free(h1);
             const act_rot = try launchRht(s, h1, layer.sign_w2, layer.rot_w2, true, clamp_scale);
             defer _ = mlx.mlx_array_free(act_rot);
-            y_part = try launchQmvBatch(s, act_rot, b2, grp, src_arr, false, m_part, l_dim, u_dim);
+            part_arrs[part] = try launchQmvBatch(s, act_rot, b2, grp, src_arr, false, m_part, l_dim, u_dim);
+        } else if (mode == .simd_qmm) {
+            const tiles = if (is_hi) plan.tiles_hi else plan.tiles_lo;
+            const max_live = if (is_hi) plan.max_hi_tile else plan.max_lo_tile;
+            const h1 = try launchSimdQmm(s, x_half.xh, x_half.ascale, b1, tiles, src_arr, true, max_live, m_part, u_dim, l_dim, dt);
+            defer _ = mlx.mlx_array_free(h1);
+            const act_h = try launchRhtHalf(s, h1, layer.sign_w2, layer.rot_w2, true, clamp_scale, 64);
+            defer _ = mlx.mlx_array_free(act_h.xh);
+            defer _ = mlx.mlx_array_free(act_h.ascale);
+            part_arrs[part] = try launchSimdQmm(s, act_h.xh, act_h.ascale, b2, tiles, src_arr, false, max_live, m_part, l_dim, u_dim, dt);
         } else {
             const tiles = if (is_hi) plan.tiles_hi else plan.tiles_lo;
             const max_live = if (is_hi) plan.max_hi_tile else plan.max_lo_tile;
@@ -878,12 +1050,19 @@ fn forwardPrefillGpu(
             const q2 = try launchRhtQuant(s, h1, layer.sign_w2, src_arr, false, m_part, u_dim, layer.rot_w2, true, clamp_scale);
             defer _ = mlx.mlx_array_free(q2.xq);
             defer _ = mlx.mlx_array_free(q2.ascale);
-            y_part = try launchNaxQmm(s, q2.xq, q2.ascale, b2, tiles, max_live, m_part, l_dim, u_dim, dt);
+            part_arrs[part] = try launchNaxQmm(s, q2.xq, q2.ascale, b2, tiles, max_live, m_part, l_dim, u_dim, dt);
         }
-        defer _ = mlx.mlx_array_free(y_part);
-        _ = mlx.mlx_vector_array_append_value(parts, y_part);
     }
 
+    if (@rem(l_dim, 4) == 0) {
+        return launchPrefillReduce(s, part_arrs, plan.ends, plan.inverse, weights_f32, rows, topk, l_dim, dt);
+    }
+
+    const parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    for (part_arrs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(parts, a);
+    }
     var sorted_y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sorted_y);
     if (mlx.mlx_vector_array_size(parts) == 1) {
@@ -891,7 +1070,6 @@ fn forwardPrefillGpu(
     } else {
         try mlx.check(mlx.mlx_concatenate_axis(&sorted_y, parts, 0, s));
     }
-
     const inv_arr = mlx.mlx_array_new_data(plan.inverse.ptr, &[_]c_int{@intCast(total_pairs)}, 1, .uint32);
     defer _ = mlx.mlx_array_free(inv_arr);
     var uns = mlx.mlx_array_new();
@@ -900,7 +1078,6 @@ fn forwardPrefillGpu(
     var y3 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y3);
     try mlx.check(mlx.mlx_reshape(&y3, uns, &[_]c_int{ rows, topk, l_dim }, 3, s));
-
     var yf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(yf);
     try mlx.check(mlx.mlx_astype(&yf, y3, .float32, s));
@@ -1163,10 +1340,20 @@ pub fn forward(
         return forwardCpu(s, layer, latent, inds_u32, wts_f32, clamp_scale);
     }
 
-    // Fast zero-sort SIMD path for solo decode, MTP verify, and batched decode (R <= 16).
+    // Zero-sync GPU-grouped decode for MTP verify (R=2..4) and batched decode (R=2..32).
+    if (bg4_decode.canUseGroupedDecode(layer, rows, topk)) {
+        return bg4_decode.forwardGroupedDecode(s, layer, latent, inds_u32, wts_f32, rows, topk, clamp_scale);
+    }
+
+    // Fast zero-sort SIMD path for solo decode (R=1) and non-grouped small batches (R <= 16).
     if (rows <= 16 or rows * topk < 64) {
         const x_rot = try launchRht(s, latent, layer.sign_w1, layer.rot_w1, false, clamp_scale);
         defer _ = mlx.mlx_array_free(x_rot);
+        if (bg4_decode.canUseFusedW1Rht256(layer)) {
+            const act_rot = try bg4_decode.launchW1GroupedRht256(s, layer, x_rot, inds_u32, null, rows, topk, 1, clamp_scale);
+            defer _ = mlx.mlx_array_free(act_rot);
+            return launchW2Simd(s, layer, act_rot, inds_u32, wts_f32, rows, topk);
+        }
         const h1 = try launchW1Simd(s, layer, x_rot, inds_u32, rows, topk);
         defer _ = mlx.mlx_array_free(h1);
         const act_rot = try launchRht(s, h1, layer.sign_w2, layer.rot_w2, true, clamp_scale);
@@ -1174,8 +1361,10 @@ pub fn forward(
         return launchW2Simd(s, layer, act_rot, inds_u32, wts_f32, rows, topk);
     }
 
-    // Wide prefill path: sorted 2-tier dispatch using M5/M6 NAX GEMM (when available) + batched SIMD.
-    return forwardPrefillGpu(s, layer, latent, inds_u32, wts_f32, clamp_scale, canUseNax(layer), 4);
+    // Wide prefill path: sorted 2-tier dispatch using M5/M6 NAX GEMM (when available) or universal
+    // M1-M5+ simdgroup_half8x8 tiled GEMM (on non-NAX GPUs / fallback), plus batched SIMD tails.
+    const mode: PrefillMode = if (canUseNax(layer)) .nax_qmm else if (canUseTiledPrefill(layer)) .simd_qmm else .qmv_only;
+    return forwardPrefillGpu(s, layer, latent, inds_u32, wts_f32, clamp_scale, mode, 4, 64);
 }
 
 // ── tests ──
@@ -1395,11 +1584,162 @@ test "nemochonk bg4_v3: GPU SIMD decode and batched prefill match exact CPU refe
         const tol = @max(@as(f32, 0.05), diff.max_ref * 0.02);
         try testing.expect(diff.max_abs <= tol);
 
-        // Also test batched SIMD prefill path (`use_nax = false`) directly.
-        const y_batch = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, false, 0);
+        // Also test batched SIMD prefill path (`qmv_only`) directly.
+        const y_batch = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .qmv_only, 0, 64);
         defer _ = mlx.mlx_array_free(y_batch);
         const bdiff = try maxAbsDiff(s, y_batch, y_cpu);
         try testing.expect(bdiff.max_abs <= tol);
+    }
+}
+
+test "nemochonk bg4_v3: M1-M5 simd_qmm prefill matches exact CPU/SIMD reference across all 5 rates and RHT-256/1024" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    const rate_pairs = [_][4]u8{
+        .{ 20, 20, 20, 20 },
+        .{ 30, 30, 20, 20 },
+        .{ 25, 30, 15, 35 },
+    };
+    const rots_w2 = [_]u32{ 256, 1024 };
+    const row_counts = [_]u32{ 12, 40, 96 }; // exercises BM=16, BM=32, BM=64 tiles + tail rows
+
+    for (rate_pairs, 0..) |rp, ri| {
+        for (rots_w2, 0..) |rw2, wi| {
+            var owned: std.ArrayList(Array) = .empty;
+            defer freeOwned(&owned);
+            const e: u32 = 8;
+            const topk: u32 = 4;
+            const rows: u32 = row_counts[(ri + wi) % row_counts.len];
+            var layer = try makeSynthLayer(a, 0x51D0 + ri * 16 + wi, e, 5, 768, 4096, 256, rw2, rp[0], rp[1], rp[2], rp[3], &owned);
+            defer layer.deinit();
+
+            var prng = std.Random.DefaultPrng.init(0x51D1 + ri * 16 + wi);
+            const rng = prng.random();
+            const x_f = try a.alloc(f32, rows * 768);
+            defer a.free(x_f);
+            for (x_f) |*v| v.* = (rng.float(f32) - 0.5) * 1.4;
+            const x_raw = mlx.mlx_array_new_data(x_f.ptr, &[_]c_int{ @intCast(rows), 768 }, 2, .float32);
+            defer _ = mlx.mlx_array_free(x_raw);
+            var x_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_bf);
+            try mlx.check(mlx.mlx_astype(&x_bf, x_raw, .bfloat16, s));
+
+            const inds_buf = try a.alloc(u32, rows * topk);
+            defer a.free(inds_buf);
+            const wts_buf = try a.alloc(f32, rows * topk);
+            defer a.free(wts_buf);
+            for (0..rows) |r| {
+                var wsum: f32 = 0;
+                for (0..topk) |k| {
+                    inds_buf[r * topk + k] = @intCast((r + k) % e);
+                    const w = 0.2 + rng.float(f32);
+                    wts_buf[r * topk + k] = w;
+                    wsum += w;
+                }
+                for (0..topk) |k| wts_buf[r * topk + k] *= 3.16 / wsum;
+            }
+            const inds_a = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{ @intCast(rows), @intCast(topk) }, 2, .uint32);
+            defer _ = mlx.mlx_array_free(inds_a);
+            const wts_a = mlx.mlx_array_new_data(wts_buf.ptr, &[_]c_int{ @intCast(rows), @intCast(topk) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(wts_a);
+
+            const y_tiled = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .simd_qmm, 1, 64);
+            defer _ = mlx.mlx_array_free(y_tiled);
+            const y_ref = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .qmv_only, 0, 64);
+            defer _ = mlx.mlx_array_free(y_ref);
+
+            const af = try evalAsF32(s, y_tiled);
+            defer _ = mlx.mlx_array_free(af);
+            const bf = try evalAsF32(s, y_ref);
+            defer _ = mlx.mlx_array_free(bf);
+            const n = mlx.mlx_array_size(af);
+            const ap = mlx.mlx_array_data_float32(af).?;
+            const bp = mlx.mlx_array_data_float32(bf).?;
+            var err2: f64 = 0;
+            var ref2: f64 = 0;
+            for (0..n) |i| {
+                const d = @as(f64, ap[i]) - @as(f64, bp[i]);
+                err2 += d * d;
+                ref2 += @as(f64, bp[i]) * @as(f64, bp[i]);
+            }
+            const rel_l2 = @sqrt(err2 / @max(ref2, 1e-12));
+            try testing.expect(rel_l2 < 1e-3);
+        }
+    }
+}
+
+test "nemochonk bg4_v3: zero-sync GPU-grouped decode (R=2,4,8,16,32) matches exact CPU reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+
+    const rows_list = [_]u32{ 2, 4, 8, 16, 32 };
+    for (rows_list, 0..) |rows, ri| {
+        var owned: std.ArrayList(Array) = .empty;
+        defer freeOwned(&owned);
+        const e: u32 = 16;
+        const topk: u32 = 10;
+        const rw1: u8 = if (ri % 2 == 0) 30 else 25;
+        const rw2: u8 = if (ri % 2 == 0) 30 else 35;
+        const lw1: u8 = if (ri % 2 == 0) 20 else 15;
+        const lw2: u8 = if (ri % 2 == 0) 20 else 20;
+        var layer = try makeSynthLayer(a, 0x600D + ri, e, 10, 768, 4096, 256, 256, rw1, rw2, lw1, lw2, &owned);
+        defer layer.deinit();
+
+        var prng = std.Random.DefaultPrng.init(0x700D + ri);
+        const rng = prng.random();
+        const x_f = try a.alloc(f32, rows * 768);
+        defer a.free(x_f);
+        for (x_f) |*v| v.* = (rng.float(f32) - 0.5) * 1.2;
+        const x_raw = mlx.mlx_array_new_data(x_f.ptr, &[_]c_int{ @intCast(rows), 768 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_raw);
+        var x_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_bf);
+        try mlx.check(mlx.mlx_astype(&x_bf, x_raw, .bfloat16, s));
+
+        const inds_buf = try a.alloc(u32, rows * topk);
+        defer a.free(inds_buf);
+        const wts_buf = try a.alloc(f32, rows * topk);
+        defer a.free(wts_buf);
+        for (0..rows) |r| {
+            var wsum: f32 = 0;
+            for (0..topk) |k| {
+                // Heavy expert sharing across rows (tests BM chunking when >BM rows hit same expert).
+                inds_buf[r * topk + k] = @intCast((k + (r % 3)) % e);
+                const w = 0.2 + rng.float(f32);
+                wts_buf[r * topk + k] = w;
+                wsum += w;
+            }
+            for (0..topk) |k| wts_buf[r * topk + k] *= 3.16 / wsum;
+        }
+        const inds_a = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{ @intCast(rows), @intCast(topk) }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(inds_a);
+        const wts_a = mlx.mlx_array_new_data(wts_buf.ptr, &[_]c_int{ @intCast(rows), @intCast(topk) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wts_a);
+
+        const y_gpu = try forward(s, &layer, x_bf, inds_a, wts_a, 16.0);
+        defer _ = mlx.mlx_array_free(y_gpu);
+        const y_cpu = try forwardCpu(s, &layer, x_bf, inds_a, wts_a, 16.0);
+        defer _ = mlx.mlx_array_free(y_cpu);
+
+        const af = try evalAsF32(s, y_gpu);
+        defer _ = mlx.mlx_array_free(af);
+        const bf = try evalAsF32(s, y_cpu);
+        defer _ = mlx.mlx_array_free(bf);
+        const n = mlx.mlx_array_size(af);
+        const ap = mlx.mlx_array_data_float32(af).?;
+        const bp = mlx.mlx_array_data_float32(bf).?;
+        var err2: f64 = 0;
+        var ref2: f64 = 0;
+        for (0..n) |i| {
+            const d = @as(f64, ap[i]) - @as(f64, bp[i]);
+            err2 += d * d;
+            ref2 += @as(f64, bp[i]) * @as(f64, bp[i]);
+        }
+        const rel_l2 = @sqrt(err2 / @max(ref2, 1e-12));
+        try testing.expect(rel_l2 < 1e-3);
     }
 }
 
@@ -1455,9 +1795,9 @@ test "nemochonk bg4_v3: M5 NAX prefill matches GPU SIMD across all 5 rates and R
             const wts_a = mlx.mlx_array_new_data(wts_buf.ptr, &[_]c_int{ rows, topk }, 2, .float32);
             defer _ = mlx.mlx_array_free(wts_a);
 
-            const y_nax = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, true, 4);
+            const y_nax = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .nax_qmm, 4, 64);
             defer _ = mlx.mlx_array_free(y_nax);
-            const y_simd = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, false, 0);
+            const y_simd = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .qmv_only, 0, 64);
             defer _ = mlx.mlx_array_free(y_simd);
 
             // INT8 activation quant vs BF16 SIMD: cosine > 0.999 and bounded relative max error.
@@ -1480,6 +1820,77 @@ test "nemochonk bg4_v3: M5 NAX prefill matches GPU SIMD across all 5 rates and R
             }
             const cos = dot_v / (@sqrt(na) * @sqrt(nb));
             try testing.expect(cos > 0.999);
+        }
+    }
+}
+
+test "nemochonk bg4_v3: Flash 422B widths (L=1536, U=7168, 1-tier 30/30) simd_qmm and grouped decode parity" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+
+    for ([_]u32{ 256, 1024 }) |rw2| {
+        var owned: std.ArrayList(Array) = .empty;
+        defer freeOwned(&owned);
+        const e: u32 = 4;
+        const topk: u32 = 2;
+        var layer = try makeSynthLayer(a, 0x422B_3030 + rw2, e, e, 1536, 7168, 256, rw2, 30, 30, 30, 30, &owned);
+        defer layer.deinit();
+
+        var prng = std.Random.DefaultPrng.init(0x422B_BEEF + rw2);
+        const rng = prng.random();
+        const rows: u32 = 8;
+        const x_f = try a.alloc(f32, rows * 1536);
+        defer a.free(x_f);
+        for (x_f) |*v| v.* = (rng.float(f32) - 0.5) * 1.2;
+        const x_raw = mlx.mlx_array_new_data(x_f.ptr, &[_]c_int{ rows, 1536 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x_raw);
+        var x_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_bf);
+        try mlx.check(mlx.mlx_astype(&x_bf, x_raw, .bfloat16, s));
+
+        var inds_buf: [rows * topk]u32 = undefined;
+        var wts_buf: [rows * topk]f32 = undefined;
+        for (0..rows) |r| {
+            inds_buf[r * topk + 0] = @intCast(r % e);
+            inds_buf[r * topk + 1] = @intCast((r + 1) % e);
+            wts_buf[r * topk + 0] = 1.9;
+            wts_buf[r * topk + 1] = 1.26;
+        }
+        const inds_a = mlx.mlx_array_new_data(&inds_buf, &[_]c_int{ rows, topk }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(inds_a);
+        const wts_a = mlx.mlx_array_new_data(&wts_buf, &[_]c_int{ rows, topk }, 2, .float32);
+        defer _ = mlx.mlx_array_free(wts_a);
+
+        const y_ref = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .qmv_only, 0, 64);
+        defer _ = mlx.mlx_array_free(y_ref);
+        const y_simd = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .simd_qmm, 2, 32);
+        defer _ = mlx.mlx_array_free(y_simd);
+
+        const ref_f = try evalAsF32(s, y_ref);
+        defer _ = mlx.mlx_array_free(ref_f);
+        const checkClose = struct {
+            fn f(st: Stream, rf: Array, cand: Array) !void {
+                const cf = try evalAsF32(st, cand);
+                defer _ = mlx.mlx_array_free(cf);
+                const n = mlx.mlx_array_size(rf);
+                const rp = mlx.mlx_array_data_float32(rf).?;
+                const cp = mlx.mlx_array_data_float32(cf).?;
+                var num: f64 = 0;
+                var den: f64 = 0;
+                for (0..n) |i| {
+                    const d = @as(f64, cp[i]) - @as(f64, rp[i]);
+                    num += d * d;
+                    den += @as(f64, rp[i]) * @as(f64, rp[i]);
+                }
+                try testing.expect(@sqrt(num / @max(den, 1e-12)) < 2e-3);
+            }
+        }.f;
+        try checkClose(s, ref_f, y_simd);
+        if (bg4_decode.canUseGroupedDecode(&layer, rows, topk)) {
+            const y_dec = try bg4_decode.forwardGroupedDecode(s, &layer, x_bf, inds_a, wts_a, rows, topk, 16.0);
+            defer _ = mlx.mlx_array_free(y_dec);
+            try checkClose(s, ref_f, y_dec);
         }
     }
 }

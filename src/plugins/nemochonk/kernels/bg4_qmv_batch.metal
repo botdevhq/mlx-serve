@@ -1,5 +1,6 @@
-// NemoChonk BG4v3 universal M1-M5+ batched single-bank matvec for prefill and NAX tail groups.
-// Reads each expert's weights once across up to BM (<= 32) rows routed to that expert.
+// NemoChonk BG4v3 universal M1-M5+ batched single-bank matvec for prefill tails.
+// Reads each expert's weights once across up to BM (<= 16) rows routed to that expert.
+// Hoists source row pointers out of the K loop and uses KSC==4 simd_shuffle prev elimination.
 // TG = (128, 1, 1) -> 4 simdgroups, 1 output row per simdgroup, 0 B TG memory.
 
 const auto group = groups + threadgroup_position_in_grid.y * uint(BM + 2);
@@ -32,9 +33,18 @@ const device uint* r0 = stream + row * RW;
 const device uint* f0 = r0 + SW;
 const device vec<T, 4>* xr = (const device vec<T, 4>*)x;
 
+// Hoist pair indices and activation row pointers once before the K loop.
+uint pj[BM];
+const device vec<T, 4>* xp[BM];
 float acc[BM];
 #pragma clang loop unroll(full)
-for (uint j = 0u; j < uint(BM); ++j) acc[j] = 0.0f;
+for (uint j = 0u; j < uint(BM); ++j) {
+    const uint p = pair[(j < live) ? j : 0u];
+    pj[j] = p;
+    const uint sr = (USE_SRC != 0) ? src_rows[p] : p;
+    xp[j] = xr + size_t(sr) * (uint(K) >> 2u) + lane;
+    acc[j] = 0.0f;
+}
 
 if ((uint(K) & 127u) == 0u) {
     const uint end_l    = (lane + 1u) * KSC;
@@ -47,36 +57,52 @@ if ((uint(K) & 127u) == 0u) {
     const uint fword_l  = (FB == 1u) ? (lane >> 3u) : (lane >> 2u);
     const uint fshift_l = (FB == 1u) ? (lane & 7u)  : ((lane & 3u) << 1u);
 
-    const uint src0 = (USE_SRC != 0) ? src_rows[pair[0]] : pair[0];
-    const device vec<T, 4>* first_x = xr + size_t(src0) * (uint(K) >> 2u) + lane;
-    {
-        const uint p0 = (need_prev && wi_l != 0u) ? r0[wi_l - 1u] : 0u;
-        const uint fw = (FB == 0u) ? 0u : f0[fword_l];
-        const float4 z = float4(as_type<char4>(nc_bg4_decode_hot<RATE>(r0[wi_l], p0, rshift_l, lshift_l, need_prev, fw, fshift_l, c0_l, c1_l)));
-        acc[0] += dot(z, float4(first_x[0]));
-        if (live > 1u) {
-            #pragma clang loop unroll(full)
-            for (uint j = 1u; j < uint(BM); ++j) {
-                if (j < live) {
-                    const uint sr = (USE_SRC != 0) ? src_rows[pair[j]] : pair[j];
-                    acc[j] += dot(z, float4(xr[size_t(sr) * (uint(K) >> 2u) + lane]));
+    if (KSC == 4u) {
+        const uint prev_lane = (lane - 8u) & 31u;
+        const bool hi_lanes = (lane >= 8u);
+        uint prev_carry = 0u;
+        #pragma clang loop unroll_count(2)
+        for (uint g = 0u; g < uint(K) / 128u; ++g) {
+            const uint cw = r0[g * 4u + wi_l];
+            const uint sh_prev = simd_shuffle(cw, prev_lane);
+            const uint p0 = hi_lanes ? sh_prev : prev_carry;
+            prev_carry = simd_shuffle(cw, 24u);
+            const uint fw = (FB == 0u) ? 0u : f0[g * (4u * FB) + fword_l];
+            const float4 z = float4(as_type<char4>(nc_bg4_decode_hot<RATE>(cw, p0, rshift_l, lshift_l, need_prev, fw, fshift_l, c0_l, c1_l)));
+            const uint xoff = g * 32u;
+            acc[0] += dot(z, float4(xp[0][xoff]));
+            if (live > 1u) {
+                #pragma clang loop unroll(full)
+                for (uint j = 1u; j < uint(BM); ++j) {
+                    if (j < live) acc[j] += dot(z, float4(xp[j][xoff]));
                 }
             }
         }
-    }
-    #pragma clang loop unroll_count(2)
-    for (uint g = 1u; g < uint(K) / 128u; ++g) {
-        const uint cidx = g * KSC + wi_l;
-        const uint p0 = need_prev ? r0[cidx - 1u] : 0u;
-        const uint fw = (FB == 0u) ? 0u : f0[g * (4u * FB) + fword_l];
-        const float4 z = float4(as_type<char4>(nc_bg4_decode_hot<RATE>(r0[cidx], p0, rshift_l, lshift_l, need_prev, fw, fshift_l, c0_l, c1_l)));
-        acc[0] += dot(z, float4(first_x[g * 32u]));
-        if (live > 1u) {
-            #pragma clang loop unroll(full)
-            for (uint j = 1u; j < uint(BM); ++j) {
-                if (j < live) {
-                    const uint sr = (USE_SRC != 0) ? src_rows[pair[j]] : pair[j];
-                    acc[j] += dot(z, float4(xr[size_t(sr) * (uint(K) >> 2u) + g * 32u + lane]));
+    } else {
+        {
+            const uint p0 = (need_prev && wi_l != 0u) ? r0[wi_l - 1u] : 0u;
+            const uint fw = (FB == 0u) ? 0u : f0[fword_l];
+            const float4 z = float4(as_type<char4>(nc_bg4_decode_hot<RATE>(r0[wi_l], p0, rshift_l, lshift_l, need_prev, fw, fshift_l, c0_l, c1_l)));
+            acc[0] += dot(z, float4(xp[0][0]));
+            if (live > 1u) {
+                #pragma clang loop unroll(full)
+                for (uint j = 1u; j < uint(BM); ++j) {
+                    if (j < live) acc[j] += dot(z, float4(xp[j][0]));
+                }
+            }
+        }
+        #pragma clang loop unroll_count(2)
+        for (uint g = 1u; g < uint(K) / 128u; ++g) {
+            const uint cidx = g * KSC + wi_l;
+            const uint p0 = need_prev ? r0[cidx - 1u] : 0u;
+            const uint fw = (FB == 0u) ? 0u : f0[g * (4u * FB) + fword_l];
+            const float4 z = float4(as_type<char4>(nc_bg4_decode_hot<RATE>(r0[cidx], p0, rshift_l, lshift_l, need_prev, fw, fshift_l, c0_l, c1_l)));
+            const uint xoff = g * 32u;
+            acc[0] += dot(z, float4(xp[0][xoff]));
+            if (live > 1u) {
+                #pragma clang loop unroll(full)
+                for (uint j = 1u; j < uint(BM); ++j) {
+                    if (j < live) acc[j] += dot(z, float4(xp[j][xoff]));
                 }
             }
         }
@@ -86,10 +112,7 @@ if ((uint(K) & 127u) == 0u) {
         const float4 z = float4(as_type<char4>(nc_bg4_decode_at<RATE>(r0, SW, lane)));
         #pragma clang loop unroll(full)
         for (uint j = 0u; j < uint(BM); ++j) {
-            if (j < live) {
-                const uint sr = (USE_SRC != 0) ? src_rows[pair[j]] : pair[j];
-                acc[j] += dot(z, float4(xr[size_t(sr) * (uint(K) >> 2u) + lane]));
-            }
+            if (j < live) acc[j] += dot(z, float4(xp[j][0]));
         }
     }
 }
@@ -100,7 +123,7 @@ for (uint j = 0u; j < uint(BM); ++j) {
     if (j < live) {
         const float total = simd_sum(acc[j]);
         if (lane == 0u) {
-            y[size_t(pair[j]) * uint(N) + n] = T(total * scale);
+            y[size_t(pj[j]) * uint(N) + n] = T(total * scale);
         }
     }
 }

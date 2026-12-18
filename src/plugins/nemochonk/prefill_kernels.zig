@@ -14,6 +14,7 @@ pub const GDP_WY_PREP_SOURCE = kernelSource("plugins/nemochonk/kernels/gdp_wy_pr
 pub const GDP_WY_SCAN_SOURCE = kernelSource("plugins/nemochonk/kernels/gdp_wy_scan.metal");
 pub const DSA_INDEXER_SCORE_SOURCE = kernelSource("plugins/nemochonk/kernels/dsa_indexer_score.metal");
 pub const SPARSE_MQA_SPLIT_SOURCE = kernelSource("plugins/nemochonk/kernels/sparse_mqa_split.metal");
+pub const MOE_ROUTER_TOPK_SOURCE = kernelSource("plugins/nemochonk/kernels/moe_router_topk.metal");
 pub const SIMDGROUP_MATRIX_HEADER = "#include <metal_simdgroup_matrix>\n";
 
 const WY_CHUNK: c_int = 8;
@@ -23,6 +24,7 @@ var wy_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var dsa_idx_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sparse_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var router_topk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn makeKernel(
     name: [*:0]const u8,
@@ -115,7 +117,7 @@ fn gdpWySlice(
     }
     if (wy_scan_kernel == null) {
         const ins = [_][*:0]const u8{
-            "W_in", "U_in", "K_dec_in", "Q_dec_in", "P_in", "g_end_in", "state_in",
+            "W_in", "U_in", "K_dec_in", "Q_dec_in", "P_in", "g_end_in", "state_in", "seq_arr",
         };
         const outs = [_][*:0]const u8{ "o_out", "state_out" };
         wy_scan_kernel = try makeKernel("mlxserve_nemochonk_gdp_wy_scan", &ins, &outs, GDP_WY_SCAN_SOURCE, SIMDGROUP_MATRIX_HEADER);
@@ -161,8 +163,6 @@ fn gdpWySlice(
         .{ "NH", nh },
         .{ "C", WY_CHUNK },
         .{ "M", m_dim },
-        .{ "SEQ", seq },
-        .{ "NC", nc },
         .{ "HAS_LB", @as(c_int, @intFromBool(has_lower_bound)) },
     }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c1, kv[0], kv[1]));
 
@@ -190,14 +190,15 @@ fn gdpWySlice(
         .{ "DV", dv },
         .{ "C", WY_CHUNK },
         .{ "M", m_dim },
-        .{ "SEQ", seq },
-        .{ "NC", nc },
         .{ "NSG", nsg },
     }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c2, kv[0], kv[1]));
 
+    const seq_i32: i32 = @intCast(seq);
+    const seq_arr = mlx.mlx_array_new_data(&seq_i32, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(seq_arr);
     var scan_outs: [2]Array = undefined;
     try runKernel(wy_scan_kernel.?, c2, &.{
-        prep_outs[0], prep_outs[1], prep_outs[2], prep_outs[3], prep_outs[4], prep_outs[5], stc,
+        prep_outs[0], prep_outs[1], prep_outs[2], prep_outs[3], prep_outs[4], prep_outs[5], stc, seq_arr,
     }, s, &scan_outs);
     return .{ .o = scan_outs[0], .state = scan_outs[1] };
 }
@@ -232,11 +233,12 @@ pub fn gdpWyPrefill(
     if (dk < 32 or dk > 128 or @rem(dk, 32) != 0 or dv < 8 or @rem(dv, 8) != 0) return null;
     if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
 
-    if (seq <= WY_MAX_SLICE) {
+    const max_slice: c_int = if (h >= 32) 2048 else WY_MAX_SLICE;
+    if (seq <= max_slice) {
         return try gdpWySlice(s, q, k, v, decay, beta_logits, a_log, dt_bias, state_in, has_lower_bound, lower_bound);
     }
 
-    // Sub-slice long prefill chunks so per-layer WY workspace stays <= ~430 MiB.
+    // Sub-slice long prefill chunks so per-layer WY workspace stays <= ~245 MiB (Nano H=24 or Flash H=40).
     const parts = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(parts);
     var cur_state = mlx.mlx_array_new();
@@ -244,8 +246,8 @@ pub fn gdpWyPrefill(
     try mlx.check(mlx.mlx_array_set(&cur_state, state_in));
 
     var t0: c_int = 0;
-    while (t0 < seq) : (t0 += WY_MAX_SLICE) {
-        const t1 = @min(seq, t0 + WY_MAX_SLICE);
+    while (t0 < seq) : (t0 += max_slice) {
+        const t1 = @min(seq, t0 + max_slice);
         var qs = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qs);
         var ks = mlx.mlx_array_new();
@@ -337,7 +339,6 @@ pub fn dsaIndexerNegScores(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     inline for (.{
-        .{ "Q", q_len },
         .{ "IH", ih },
         .{ "IHD", ihd },
         .{ "HD", hd },
@@ -374,7 +375,7 @@ pub fn sparseMqaSplitAttn(
     if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
 
     const splits: c_int = if (topk >= 1024) 16 else 8;
-    const nsg: c_int = if (h >= 8) 8 else 4;
+    const nsg: c_int = if (h >= 24) 16 else if (h >= 8) 8 else 4;
     const h_per_sg: c_int = @divTrunc(h + nsg - 1, nsg);
 
     if (sparse_split_kernel == null) {
@@ -478,6 +479,60 @@ pub fn sparseMqaSplitAttn(
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, out_f, dt, s));
     return out;
+}
+
+pub const RouterTopkOut = struct { inds: Array, weights: Array };
+
+/// Fused GPU MoE router sigmoid + bias + top-k selection + renormalization.
+/// Returns contiguous `inds` `[R, TOPK]` (`uint32`) and `weights` `[R, TOPK]` (`float32`), or null for CPU/fallback.
+pub fn moeRouterTopk(
+    s: Stream,
+    logits: Array,
+    biases: Array,
+    topk: c_int,
+    routed_scale: f32,
+    logit_space: bool,
+) !?RouterTopkOut {
+    if (!mlx.streamIsGpu(s)) return null;
+    if (mlx.mlx_array_dtype(logits) != .float32) return null;
+    const sh = mlx.getShape(logits);
+    if (sh.len != 2) return null;
+    const rows = sh[0];
+    const e = sh[1];
+    if (rows <= 0 or e <= 0 or e > 1024 or topk <= 0 or topk > 16 or topk > e) return null;
+    const has_bias = biases.ctx != null;
+    if (has_bias and mlx.mlx_array_dtype(biases) != .float32) return null;
+
+    if (router_topk_kernel == null) {
+        const ins = [_][*:0]const u8{ "logits", "biases", "params" };
+        const outs = [_][*:0]const u8{ "inds", "weights" };
+        router_topk_kernel = try makeKernel("mlxserve_nemochonk_moe_router_topk", &ins, &outs, MOE_ROUTER_TOPK_SOURCE, "");
+    }
+    const lc = try ensureContig(logits, s);
+    defer _ = mlx.mlx_array_free(lc);
+    var bc: Array = .{};
+    defer if (bc.ctx != null) {
+        _ = mlx.mlx_array_free(bc);
+    };
+    if (has_bias) bc = try ensureContig(biases, s);
+    const p_arr = mlx.mlx_array_new_data(&routed_scale, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(p_arr);
+    const bias_arg = if (has_bias) bc else p_arr;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, topk }, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, topk }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", e));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", topk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HAS_BIAS", @intFromBool(has_bias)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "LOGIT_SPACE", @intFromBool(logit_space)));
+
+    var out: [2]Array = undefined;
+    try runKernel(router_topk_kernel.?, cfg, &.{ lc, bias_arg, p_arr }, s, &out);
+    return .{ .inds = out[0], .weights = out[1] };
 }
 
 // ── Parity Tests ──
@@ -673,5 +728,208 @@ test "nemochonk prefill_kernels: fused DSA indexer and split-K sparse MQA match 
         defer _ = mlx.mlx_array_free(ref);
         const diff = try maxAbsDiff(got, ref, s);
         try std.testing.expect(diff < 2e-2);
+    }
+
+    // 3. Fused MoE router top-k parity vs MLX argsort reference (score-space and logit-space)
+    for ([_]bool{ false, true }) |logit_sp| {
+        const logits = try randArray(rnd, &.{ 5, 512 }, .float32, -3.0, 3.0, s);
+        defer _ = mlx.mlx_array_free(logits);
+        const biases = try randArray(rnd, &.{512}, .float32, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(biases);
+        const got = (try moeRouterTopk(s, logits, biases, 10, 3.16, logit_sp)).?;
+        defer _ = mlx.mlx_array_free(got.inds);
+        defer _ = mlx.mlx_array_free(got.weights);
+        try mlx.check(mlx.mlx_array_eval(got.inds));
+        try mlx.check(mlx.mlx_array_eval(got.weights));
+
+        var scores = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(scores);
+        try mlx.check(mlx.mlx_sigmoid(&scores, logits, s));
+        var keys = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(keys);
+        try mlx.check(mlx.mlx_add(&keys, if (logit_sp) logits else scores, biases, s));
+        var nk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(nk);
+        try mlx.check(mlx.mlx_negative(&nk, keys, s));
+        var se = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(se);
+        try mlx.check(mlx.mlx_argsort_axis(&se, nk, -1, s));
+        var ri = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ri);
+        try mlx.check(mlx.mlx_slice(&ri, se, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 5, 10 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var ts = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ts);
+        try mlx.check(mlx.mlx_take_along_axis(&ts, scores, ri, -1, s));
+        var dn = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dn);
+        try mlx.check(mlx.mlx_sum_axis(&dn, ts, -1, true, s));
+        var nw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(nw);
+        try mlx.check(mlx.mlx_divide(&nw, ts, dn, s));
+        const rs_a = mlx.mlx_array_new_float(3.16);
+        defer _ = mlx.mlx_array_free(rs_a);
+        var rw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rw);
+        try mlx.check(mlx.mlx_multiply(&rw, nw, rs_a, s));
+        var ri_c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ri_c);
+        try mlx.check(mlx.mlx_contiguous(&ri_c, ri, false, s));
+        try mlx.check(mlx.mlx_array_eval(ri_c));
+        try mlx.check(mlx.mlx_array_eval(rw));
+
+        const gi = mlx.mlx_array_data_uint32(got.inds).?;
+        const ref_i = mlx.mlx_array_data_uint32(ri_c).?;
+        const gw = mlx.mlx_array_data_float32(got.weights).?;
+        const ref_w = mlx.mlx_array_data_float32(rw).?;
+        for (0..50) |idx| {
+            try std.testing.expectEqual(ref_i[idx], gi[idx]);
+            try std.testing.expect(@abs(ref_w[idx] - gw[idx]) < 1e-5);
+        }
+    }
+}
+
+test "nemochonk prefill_kernels: Flash 422B widths (H_gdp=40, IH=8, H=32 NSG=16) match references" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const nk = @import("kernels.zig");
+    var prng = std.Random.DefaultPrng.init(0x422b_f1a5);
+    const rnd = prng.random();
+
+    // 1. WY GDP with Flash H=40, DK=128, DV=64, NH=3, lower_bound=-20.0, odd tail SEQ=70
+    {
+        const seq: c_int = 70;
+        const h: c_int = 40;
+        const q = try randArray(rnd, &.{ 1, seq, h, 128 }, .bfloat16, -1.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try randArray(rnd, &.{ 1, seq, h, 3, 128 }, .bfloat16, -1.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try randArray(rnd, &.{ 1, seq, h, 3, 64 }, .bfloat16, -1.5, 1.5, s);
+        defer _ = mlx.mlx_array_free(v);
+        const dec = try randArray(rnd, &.{ 1, seq, h }, .bfloat16, -2.0, 2.0, s);
+        defer _ = mlx.mlx_array_free(dec);
+        const bet = try randArray(rnd, &.{ 1, seq, h, 3 }, .bfloat16, -2.0, 2.0, s);
+        defer _ = mlx.mlx_array_free(bet);
+        const a_log = try randArray(rnd, &.{h}, .float32, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(a_log);
+        const dt_bias = try randArray(rnd, &.{h}, .float32, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(dt_bias);
+        const st_in = try randArray(rnd, &.{ 1, h, 64, 128 }, .float32, -0.5, 0.5, s);
+        defer _ = mlx.mlx_array_free(st_in);
+
+        const wy = (try gdpWyPrefill(s, q, k, v, dec, bet, a_log, dt_bias, st_in, true, -20.0)).?;
+        defer {
+            _ = mlx.mlx_array_free(wy.o);
+            _ = mlx.mlx_array_free(wy.state);
+        }
+        const ref = try nk.gdpRecurrenceSequential(s, .{
+            .q = q,
+            .k = k,
+            .v = v,
+            .decay = dec,
+            .beta_logits = bet,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .state_in = st_in,
+            .has_lower_bound = true,
+            .lower_bound = -20.0,
+        }, 1, seq, h, 128, 3, 64, .bfloat16);
+        defer {
+            _ = mlx.mlx_array_free(ref.o);
+            _ = mlx.mlx_array_free(ref.state);
+        }
+        try std.testing.expect((try maxAbsDiff(wy.o, ref.o, s)) < 1e-2);
+        try std.testing.expect((try maxAbsDiff(wy.state, ref.state, s)) < 1e-3);
+    }
+
+    // 2. DSA indexer with Flash IH=8, IHD=128 across two runtime Q sizes (5 and 35)
+    for ([_]c_int{ 5, 35 }) |q_len| {
+        const t_kv: c_int = 97;
+        const ih: c_int = 8;
+        const ihd: c_int = 128;
+        const hd: c_int = 256;
+        const past: c_int = 40;
+        const iq = try randArray(rnd, &.{ q_len, ih, ihd }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(iq);
+        const iw = try randArray(rnd, &.{ q_len, ih }, .float32, 0.1, 1.5, s);
+        defer _ = mlx.mlx_array_free(iw);
+        const kc = try randArray(rnd, &.{ t_kv, hd + ihd }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(kc);
+
+        const got = (try dsaIndexerNegScores(s, iq, iw, kc, hd, past)).?;
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(got));
+
+        var ik = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ik);
+        try mlx.check(mlx.mlx_slice(&ik, kc, &[_]c_int{ 0, hd }, 2, &[_]c_int{ t_kv, hd + ihd }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        var ik_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ik_f);
+        try mlx.check(mlx.mlx_astype(&ik_f, ik, .float32, s));
+        var ik_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ik_t);
+        try mlx.check(mlx.mlx_transpose(&ik_t, ik_f, s));
+        var iq_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(iq_f);
+        try mlx.check(mlx.mlx_astype(&iq_f, iq, .float32, s));
+        var dots = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dots);
+        try mlx.check(mlx.mlx_matmul(&dots, iq_f, ik_t, s));
+        const zf = mlx.mlx_array_new_float(0.0);
+        defer _ = mlx.mlx_array_free(zf);
+        var rel = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rel);
+        try mlx.check(mlx.mlx_maximum(&rel, dots, zf, s));
+        var iw3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(iw3);
+        try mlx.check(mlx.mlx_reshape(&iw3, iw, &[_]c_int{ q_len, ih, 1 }, 3, s));
+        var wtd = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wtd);
+        try mlx.check(mlx.mlx_multiply(&wtd, rel, iw3, s));
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        try mlx.check(mlx.mlx_sum_axis(&sc, wtd, 1, false, s));
+        try mlx.check(mlx.mlx_array_eval(sc));
+
+        const got_ptr = mlx.mlx_array_data_float32(got).?;
+        const ref_ptr = mlx.mlx_array_data_float32(sc).?;
+        var worst: f32 = 0;
+        for (0..@intCast(q_len)) |qi| for (0..@intCast(t_kv)) |ki| {
+            const idx = qi * @as(usize, @intCast(t_kv)) + ki;
+            if (ki > @as(usize, @intCast(past)) + qi) {
+                try std.testing.expect(std.math.isPositiveInf(got_ptr[idx]));
+            } else {
+                const d = @abs(got_ptr[idx] - (-ref_ptr[idx]));
+                if (d > worst) worst = d;
+            }
+        };
+        try std.testing.expect(worst < 1e-4);
+    }
+
+    // 3. Sparse MQA (standard + split-K) with Flash H=32, HD=256 (NSG=16) vs CPU reference
+    {
+        const q = try randArray(rnd, &.{ 2, 32, 256 }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(q);
+        const kc = try randArray(rnd, &.{ 400, 384 }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(kc);
+        const vc = try randArray(rnd, &.{ 400, 256 }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(vc);
+        var idx_buf: [2 * 320]i32 = undefined;
+        for (0..2) |r| for (0..320) |k| {
+            idx_buf[r * 320 + k] = if (k < 290) @intCast((k + r * 37) % 400) else -1;
+        };
+        const inds = mlx.mlx_array_new_data(&idx_buf, &.{ 2, 320 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(inds);
+
+        const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+        const got_split = (try sparseMqaSplitAttn(s, q, kc, vc, inds, scale)).?;
+        defer _ = mlx.mlx_array_free(got_split);
+        const got_full = try nk.sparseMqaAttn(s, q, kc, vc, inds, scale);
+        defer _ = mlx.mlx_array_free(got_full);
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        const ref = try nk.sparseMqaAttn(cpu, q, kc, vc, inds, scale);
+        defer _ = mlx.mlx_array_free(ref);
+        try std.testing.expect((try maxAbsDiff(got_split, ref, s)) < 2e-2);
+        try std.testing.expect((try maxAbsDiff(got_full, ref, s)) < 2e-2);
     }
 }
