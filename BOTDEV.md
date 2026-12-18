@@ -1,32 +1,44 @@
-# botdevhq/mlx-serve (`v26.12.4-botdev.7`)
+# botdevhq/mlx-serve (`v26.12.4-botdev.8`)
 
-`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 Nano 95B (`nemochonk`): 29 Metal kernels (16 native + 13 `BG4v3` compressed), the Tekken v15 tokenizer, native reasoning and tool-call parsing, and 3-step MTP. It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
+`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 Nano 95B (`nemochonk`): 32 Metal kernels (19 native + 13 `BG4v3` compressed), the Tekken v15 tokenizer, native reasoning and tool-call parsing, and 3-step MTP. It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
 
 Setup guide, 660-run prompt study, and 1-line agent installer: **[`https://bot.dev/local`](https://bot.dev/local)** · **[DeepSeek Prompt Guide](https://bot.dev/local/deepseek-prompting)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
 
-## Verified Mistral 5 Nano 95B Results (`v26.12.4-botdev.7` & `botdev.6`, Prompt Cache Off)
+## Verified Mistral 5 Nano 95B Results (`v26.12.4-botdev.8`, `botdev.7` & `botdev.6`, Prompt Cache Off)
 
 All three builds keep all `512/512` routed experts and the full native 3-step MTP head intact in RAM with zero SSD offloading, and skip the `3.11 GiB` Pixtral vision tower when serving text-only.
 
 > **Tested hardware:**
-> - **64 GB build (`38.9 GiB` loaded):** Measured live on a **stock 64 GB Apple M4 Pro Mac mini** (`botdev.6`, macOS `26.7.1`, `iogpu.wired_limit_mb = 0`, zero `sysctl` changes, `nax off`, `40.4 GiB` wired after load, `42.1 GiB` peak wired, `0` swapouts, `0` Metal errors) AND on a **256 GB Apple M5 Ultra** (full 64-doc quality check, 12-task check, 129K planted-fact check, `0` pageouts, `0` swapouts). Not re-measured on the M4 Pro for `botdev.7`.
-> - **48 GB build (`31.0 GiB` loaded):** Measured live on the **stock 64 GB Apple M4 Pro Mac mini** (`botdev.7`, `33.2 GiB` wired after MTP load, `34.8 GiB` peak wired, `0` swapouts in both plain and MTP modes, `0` Metal errors; started with about `0.7 GiB` more wired memory from other apps than the `botdev.6` run, so the server's own memory use is unchanged) AND on the **256 GB Apple M5 Ultra** (`34.3 GiB` wired after load, `36.1 GiB` peak after 129K, `0` swapouts). Not yet tested on physical 48 GB Mac hardware.
-> - **Lossless build (`54.5 GiB` loaded):** Measured on one **256 GB Apple M5 Ultra** (`57.9 GiB` wired after load, `59.7 GiB` peak, `0` swapouts). Not yet tested on physical 96 GB or 128 GB Macs; M3, M4, and M5 Max chips have less memory bandwidth than M5 Ultra, so expect lower speeds.
+> - **64 GB build (`38.9 GiB` loaded):** Measured live on a **stock 64 GB Apple M4 Pro Mac mini** (`botdev.6`, macOS `26.7.1`, `iogpu.wired_limit_mb = 0`, zero `sysctl` changes, `nax off`, `40.4 GiB` wired after load, `42.1 GiB` peak wired, `0` swapouts, `0` Metal errors) AND on a **256 GB Apple M5 Ultra** (full 64-doc quality check, 12-task check, 129K planted-fact check, `0` pageouts, `0` swapouts). **Not re-measured on the M4 Pro since `botdev.6`.** Its `botdev.7` and `botdev.8` speeds were measured on the M5 Ultra only (Sections C and D).
+> - **48 GB build (`31.0 GiB` loaded):** Measured live on the **stock 64 GB Apple M4 Pro Mac mini** (`botdev.8`, `2.8 GiB` wired before load, `32.7 GiB` wired after MTP load, `34.9 GiB` peak wired, `0` swapouts in both plain and MTP modes, `0` Metal errors) AND on the **256 GB Apple M5 Ultra** (`34.3 GiB` wired after load, `36.1 GiB` peak, `0` swapouts). Not yet tested on physical 48 GB Mac hardware.
+> - **Lossless build (`54.5 GiB` loaded):** Measured on one **256 GB Apple M5 Ultra** (`57.9 GiB` wired after load, `59.7 GiB` peak, `0` swapouts). Not yet tested on physical 96 GB or 128 GB Macs; M3, M4, and M5 Max chips have less memory bandwidth than M5 Ultra, so expect lower speeds. Not re-measured since `botdev.6`.
+
+> **Where the `botdev.8` speeds come from:** The matched `botdev.7 -> botdev.8` numbers (the 48 GB column in Section A and all of Section D) were timed on the Nano kernel commit (`f5795b7`), before the last additions merged into the final `v26.12.4-botdev.8` (`bfe79c92`). In the final build the `BG4v3` expert kernels take the same path for Nano's widths (`K_w1=768`, `K_w2=4096`). The merge also changed code Nano runs: the router kernel (M2 fix) and top-k selection in its 8 DSA layers on every chip, and on M5-class GPUs the new NAX attention kernels wherever Nano's shapes meet their gates. None of that was in the timed runs. The `nemochonk` unit tests and kernel contracts passed on the final merged build on both the M5 native path and the M1 to M4 path. We have not re-timed these tables on the final binary.
 
 ### A. Physical Stock 64 GB Apple M4 Pro Mac Mini (`iogpu.wired_limit_mb = 0`, Zero `sysctl`, `nax off`)
 
-| Check (Stock 64 GB M4 Pro, `--ctx-size 65536`, `0` cached tok) | 64 GB BG4v3 (`38.9 GiB`, `botdev.6`) | 48 GB BG4v3 (`31.0 GiB`, `botdev.7`) |
+| Check (Stock 64 GB M4 Pro, `--ctx-size 65536`, `0` cached tok) | 64 GB BG4v3 (`38.9 GiB`, `botdev.6`) | 48 GB BG4v3 (`31.0 GiB`, `botdev.8`) |
 |---|---:|---:|
-| Startup time (`--no-mtp` / `--mtp`) | `10.2s` / `8.0s` | `7.3s` / `6.5s` |
-| Wired memory (`vm_stat`, after MTP load / peak) | `40.4` / `42.1 GiB` | `33.2` / `34.8 GiB` |
+| Startup time (`--no-mtp` / `--mtp`) | `10.2s` / `8.0s` | `6.8s` / `6.2s` |
+| Wired memory (`vm_stat`, after MTP load / peak) | `40.4` / `42.1 GiB` | `32.7` / `34.9 GiB` |
 | Swapping (`vm_stat` swapouts, plain / MTP) | `0` / `0` | `0` / `0` |
-| One request, MTP off (Python / code / prose / reasoning) | `23.5 / 21.5 / 23.4 / 23.5 tok/s` | `24.0 / 22.3 / 23.9 / 23.9 tok/s` |
-| One request, MTP on (same four) | **`30.6 / 36.0 / 28.1 / 34.6 tok/s`** (`1.39x` med) | **`36.1 / 40.1 / 35.5 / 37.8 tok/s`** |
-| 4 requests at once (`c=4`, total / each) | **`46.7`** (`13.7` each) tok/s | **`54.6`** (`15.5` each) tok/s |
-| Planted fact at `4,453` / `36,313` tokens | Pass (`90.3` / `89.8 tok/s`) | Pass (**`391.6` / `364.6 tok/s`**) |
+| One request, MTP off (Python / code / prose / reasoning) | `23.5 / 21.5 / 23.4 / 23.5 tok/s` | `26.8 / 25.9 / 26.7 / 26.7 tok/s` |
+| One request, MTP on (same four) | **`30.6 / 36.0 / 28.1 / 34.6 tok/s`** (`1.39x` med) | **`43.6 / 48.0 / 38.1 / 42.0 tok/s`** (`1.60x` med) |
+| 4 requests at once (`c=4`, total / each) | **`46.7`** (`13.7` each) tok/s | **`64.0`** (`17.9` each) tok/s |
+| Planted fact at `4,453` / `36,313` tokens | Pass (`90.3` / `89.8 tok/s`) | Pass (**`412.0` / `384.2 tok/s`**) |
 | Streaming tool call (`reasoning_effort: "medium"`) | Pass (`0` Metal errors) | Pass (`0` Metal errors) |
 
-In the `48 GB` `botdev.7` column, prompt reading sped up 4.3x at 4,453 tokens (`92.1 -> 391.6 tok/s`, `48.3s -> 11.4s`) and 4.0x at 36,313 tokens (`91.3 -> 364.6 tok/s`, `6m 38s -> 1m 40s`) versus `botdev.6` on the same machine, and the run started with about `0.7 GiB` more wired memory from other apps than `botdev.6` (the server's own footprint is unchanged). With more than one request decoding, MTP mostly sits idle, so the 4-request row reflects plain batched decoding.
+The `48 GB` `botdev.8` column was run back to back with `botdev.7` on the same machine. Against that matched `botdev.7` run:
+
+| 48 GB build on the 64 GB M4 Pro | `botdev.7` | `botdev.8` | Change |
+|---|---:|---:|---:|
+| One request, MTP off (Python / code / prose / reasoning) | `24.0 / 23.4 / 23.9 / 23.9` | `26.8 / 25.9 / 26.7 / 26.7 tok/s` | `+10.7%` to `+12.0%` |
+| One request, MTP on (same four) | `38.0 / 39.9 / 35.5 / 37.8` | `43.6 / 48.0 / 38.1 / 42.0 tok/s` | `+7.5%` to `+20.2%` |
+| 4 requests at once (total / each) | `54.3` / `15.4` | `64.0` / `17.9 tok/s` | `+17.8%` / `+16.5%` |
+| Read `4,453` / `36,313` tokens | `392.0` / `365.6` | `412.0` / `384.2 tok/s` | `+5.1%` / `+5.1%` |
+| Peak wired memory (plain / MTP run) | `32.8` / `34.4 GiB` | `32.8` / `34.9 GiB` | `+0.0` / `+0.5 GiB` |
+
+The 4,453-token row is the second of two 4K reads. The first read of the session ran at `396.6 tok/s` on `botdev.8` (`391.7` on `botdev.7`). All three planted-fact reads and the streaming tool call passed on both versions, with `0` swapouts and `0` Metal errors. For history, `botdev.7` had already sped up prompt reading on this machine about 4x over `botdev.6` (`92.1 -> 391.6 tok/s` at 4,453 tokens, `91.3 -> 364.6 tok/s` at 36,313). With more than one request decoding, MTP mostly sits idle, so the 4-request rows reflect plain batched decoding.
 
 ### B. 256 GB Apple M5 Ultra (`v26.12.4-botdev.6` Full Quality, Long-Context, and Throughput Comparison)
 
@@ -64,9 +76,27 @@ Same machine and matched prompts (`0` cached tokens, 2 runs each; decode speeds 
 
 MTP speed depends on draft token acceptance, which varies from run to run (+/-10% on single requests). All 8 planted-fact checks passed; peak memory at 32K tokens is unchanged with `0` swapouts, `0` pageouts, and `0` Metal errors. On the 64 GB pack, the M1 to M4 path matches `botdev.6` greedy output character-for-character (`629/629` and `334/334` chars, `32/32` probe top-1).
 
+### D. `botdev.7` vs `botdev.8` on 256 GB Apple M5 Ultra
+
+Same machine and matched prompts, back to back (`0` cached tokens, medians of 3 runs on `botdev.7` and 2 on `botdev.8`; decode speeds measured after the first token). "M1 to M4 path" forces the M5 onto the non-NAX path older Macs use. Prompt reads are the second of two 4K reads and one 32K read. The 4- and 8-request rows use the Python chat prompt. See "Where the `botdev.8` speeds come from" above: these were timed on the Nano kernel commit, not the final binary.
+
+| Test (256 GB M5 Ultra, `botdev.7` -> `botdev.8`) | 64 GB BG4v3 (`38.9 GiB`) | 48 GB BG4v3 (`31.0 GiB`) |
+|---|---:|---:|
+| Read 4K / 32K tokens, M1 to M4 path | `3,050 / 2,852` -> **`3,270 / 3,041 tok/s`** | `3,042 / 2,849` -> **`3,348 / 3,062 tok/s`** |
+| Read 4K / 32K tokens, M5 native | `4,601 / 4,104` -> **`4,641 / 4,422 tok/s`** | `4,421 / 4,142` -> **`4,826 / 4,562 tok/s`** |
+| One request, MTP off, M5 native / M1 to M4 path | `80.3 / 80.3` -> **`87.7 / 87.7 tok/s`** | `81.6 / 81.4` -> **`89.2 / 89.1 tok/s`** |
+| One request, MTP on, M5 native (Python / code / prose) | `126.2 / 126.0 / 127.9` -> **`128.2 / 135.1 / 127.5`** | `126.3 / 128.1 / 121.4` -> **`135.1 / 147.7 / 134.7`** |
+| One request, MTP on, M1 to M4 path (Python / code / prose) | `123.2 / 124.4 / 132.0` -> **`132.7 / 137.7 / 132.5`** | `128.1 / 140.1 / 124.2` -> **`135.8 / 136.7 / 137.1`** |
+| 4 requests at once, total, M5 native / M1 to M4 path | `205.5 / 204.4` -> **`224.9 / 231.5 tok/s`** | `208.2 / 206.6` -> **`233.2 / 238.2 tok/s`** |
+| 8 requests at once, total, M5 native | `259.5` -> **`327.6 tok/s`** | `264.4` -> **`335.4 tok/s`** |
+
+MTP-off decode rose about 9% on both packs and both paths, and 8 requests at once rose 26% to 27%. MTP speed depends on draft token acceptance (+/-10% on single requests), so two MTP cells are flat or slightly down inside that noise (`127.9 -> 127.5` and `140.1 -> 136.7`). All 12 planted-fact reads passed. Wired memory at the end of each run is within `0.1 GiB` of `botdev.7` (`44.0 GiB` on the 64 GB pack, `36.1 GiB` on the 48 GB pack), with `0` swapouts, `0` pageouts, and `0` Metal errors.
+
+Output check against `botdev.7` on the same weights (32 probe positions plus two greedy completions): `botdev.8` changes the order of some floating-point sums, so logits move slightly. The 64 GB pack matched top-1 at `31/32` on the M5 native path and `32/32` on the M1 to M4 path, with greedy output identical character-for-character on both (`629/629` and `334/334` chars). The 48 GB pack matched `30/32` on the M5 native path (both misses are near-ties below `0.35` probability) and its greedy output diverges partway (`339/698` and `22/369` chars). There were `0` confident flips in all three checks. The 48 GB pack was not checked on the M1 to M4 path. The quality numbers against Lossless in Section B were measured on `botdev.6` and were not re-run.
+
 Compatible `botdevhq` Mistral 5 Nano 95B packs (licensed under Mistral 5 Ecosystem Open-Weight License, see `LICENSE.md`, attribution notice `2026 - Mistral`; Section 2 requires a separate Mistral license for MaaS operators or groups over $1B revenue, Section 3 exempts short internal testing):
 - [`botdevhq/Mistral-5-Nano-95B-MLX-Lossless`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-Lossless): same weights as Mistral's runtime, `57.6 GiB` on disk, `54.5 GiB` text loaded. Built for 96-128 GB Macs, tested on 256 GB M5 Ultra.
-- [`botdevhq/Mistral-5-Nano-95B-MLX-64GB`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-64GB): `BG4v3` mixed 2-tier (`384@3.0 + 128@2.0`), `42.0 GiB` on disk, `38.9 GiB` text loaded, `0.0484` KL. Verified live on stock 64 GB M4 Pro Mac mini and 256 GB M5 Ultra.
+- [`botdevhq/Mistral-5-Nano-95B-MLX-64GB`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-64GB): `BG4v3` mixed 2-tier (`384@3.0 + 128@2.0`), `42.0 GiB` on disk, `38.9 GiB` text loaded, `0.0484` KL. Verified live on stock 64 GB M4 Pro Mac mini (`botdev.6`) and 256 GB M5 Ultra.
 - [`botdevhq/Mistral-5-Nano-95B-MLX-48GB`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-48GB): `BG4v3` uniform `2.0/2.0` bpw, `34.1 GiB` on disk, `31.0 GiB` text loaded, `0.1665` KL. Verified live on 64 GB M4 Pro Mac mini and 256 GB M5 Ultra; not yet tested on physical 48 GB hardware.
 
 ## Verified 256 GB M5 Ultra Results (`v3` vs `v2`, Same Machine & Binary, Prefix-Uncached)
@@ -95,12 +125,18 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 
 ## Key Additions Over Upstream `80260274`
 
+- **Mistral 5 (`nemochonk`) speed & fixes (`v26.12.4-botdev.8`):**
+  - **32 Metal kernels (19 native + 13 `BG4v3` compressed, plus 3 shared header files, under `src/plugins/nemochonk/kernels/`):** Adds `dsa_topk_select` (exact O(N) radix top-k on M1 to M5, replacing a full `argpartition`) and two NAX kernels for M5-class GPUs, `dsa_indexer_score_nax` and `sparse_mqa_attn_nax`, with their shared `nax_header`. The universal DSA indexer and sparse MQA kernels remain the M1 to M4 path.
+  - **Faster `BG4v3` prefill on every chip:** `bg4_v3_simd_qmm` threadgroup memory cut from `18.4` to `9.0 KiB` so 3 threadgroups fit per GPU core, `WPL8` word-per-lane decode in `bg4_qmv_batch` (32 rows per threadgroup instead of 4), vectorized RHT (`bg4_rht_half`, `bg4_rht_quant`) that skips `tanh` on non-positive activations, `tile_m=32` for M1 to M4 prefill chunks up to 1,024 rows, hardware-matrix `gdp_wy_prep`, sequence-tiled `gdp_conv_silu`, and `lm_head` evaluated on the last prompt row only.
+  - **Faster decode:** coalesced word-per-lane `BG4v3` grouped decode with parallel `clamped_relu2`, retuned `lm_head_f32` tiles, runtime shape arguments in the decode kernels (no per-batch-size Metal JIT stalls), and single-launch batched GDP for concurrent requests.
+  - **M2 `Bg4BadExpert` fix:** non-finite router scores could make `moe_router_topk` return an out-of-range expert ID, which raised `Bg4BadExpert` (reported on a 64 GB M2 Ultra). The kernel now sanitizes NaN and infinite scores, never re-selects a taken slot on ties, and always returns distinct in-range experts with finite weights. Covered by a new GPU unit test with NaN and infinite inputs, plus clearer error logging. Not yet re-run on M2 hardware by us.
+  - **`ple_gpu` ceiling fix:** `--gpu-ceiling-gib` and `--memory-preset` now lower both memory limits in `src/plugins/qwen4_exp/ple_gpu.zig`, with a unit test.
 - **Mistral 5 (`nemochonk`) speed & runtime updates (`v26.12.4-botdev.7`):**
-  - **29 Metal kernels (16 native + 13 `BG4v3` compressed, under `src/plugins/nemochonk/kernels/`):** Adds universal M1 to M4 tiled `BG4v3` prefill (`bg4_rht_half`, `bg4_v3_simd_qmm`, `bg4_prefill_reduce`), fused 1-kernel MoE router top-k (`moe_router_topk`), and zero-sync GPU-grouped decode with fused `w1` + `clamped_relu2` + `RHT-256` (`bg4_decode_prep`, `bg4_w1_grouped_rht256`, `bg4_w2_grouped`, `bg4_decode_reduce`).
+  - **29 Metal kernels at that release (16 native + 13 `BG4v3` compressed):** Adds universal M1 to M4 tiled `BG4v3` prefill (`bg4_rht_half`, `bg4_v3_simd_qmm`, `bg4_prefill_reduce`), fused 1-kernel MoE router top-k (`moe_router_topk`), and zero-sync GPU-grouped decode with fused `w1` + `clamped_relu2` + `RHT-256` (`bg4_decode_prep`, `bg4_w1_grouped_rht256`, `bg4_w2_grouped`, `bg4_decode_reduce`).
   - **Long-context & Flash readiness:** Adaptive DSA `q_chunk` memory cap at `>= 65K` KV, 16-simdgroup sparse MQA for `h >= 24`, runtime shape arguments removing per-prompt-length Metal JIT stalls in GDP WY and DSA indexer kernels, and load-time validation rejecting unsupported `BG4v3` rotation sizes.
 - **Mistral 5 (`nemochonk`) Apple Silicon inference engine (`v26.12.4-botdev.6`):**
   - **Full hybrid architecture plugin (`src/plugins/nemochonk/`):** Supports Mistral 5 Nano 95B (`dim=3072`, 40 blocks / 72 sublayers, 32 GDP + 8 DSA, 28 latent shortcut MoE + 4 dense FFN, 512 routed experts top-10 + 1 shared expert, 1M window tested to 129K) and shares core schema support with Flash 422B.
-  - **Base Metal kernels:** `wide_residual_step`, `clamped_relu2`, `gdp_conv_silu`, `gdp_recurrence`, `gdp_mamba2_norm`, `gdp_wy_prep`, `gdp_wy_scan`, `fp8_e4m3_round`, `dsa_indexer_score`, `sparse_mqa_attn`, `sparse_mqa_split`, `dense_linear_decode`, `moe_mxfp4_w1`, `moe_mxfp4_w2`, `lm_head_f32`, plus 6 base `bg4_*` kernels. All 29 kernels have CPU/MLX fallbacks and pass kernel contract Gates 1-5 across M1..M5 limits.
+  - **Base Metal kernels:** `wide_residual_step`, `clamped_relu2`, `gdp_conv_silu`, `gdp_recurrence`, `gdp_mamba2_norm`, `gdp_wy_prep`, `gdp_wy_scan`, `fp8_e4m3_round`, `dsa_indexer_score`, `sparse_mqa_attn`, `sparse_mqa_split`, `dense_linear_decode`, `moe_mxfp4_w1`, `moe_mxfp4_w2`, `lm_head_f32`, plus 6 base `bg4_*` kernels. All 32 kernels in `botdev.8` have CPU/MLX or universal-kernel fallbacks and pass kernel contract Gates 1-5 across M1..M5 limits (the 3 NAX kernels are gated to M5-class GPUs).
   - **Native 3-step MTP speculative decoding:** Uses `mtp_layers.0` with exact verify/rollback over both GDP conv/SSM state and DSA sparse caches. Across 12 single-request runs, MTP accepted 1.14 draft tokens per round on average (37.9%) and never switched itself off.
   - **Tekken v15 tokenizer SDK & native Mistral 5 chat/reasoning/tool parser:** Unicode 15.1 pretokenizer (matches Mistral's reference encoder on 83/83 text vectors, 1000/1000 special IDs, all 8 official chat examples offline, and 7 of 7 live), typed renderer keeping untrusted user text as ordinary bytes, per-request `reasoning_effort` (`low`, `high`, `max`, plus automatic mapping for `minimal`/`medium`/`xhigh`/`none`), streaming `[THINK]` / `[/THINK]` splitting, and native `[TOOL_CALLS]` / `[ARGS]` function calling.
   - **Text-only vision weight skip gate:** Skips loading the `3.11 GiB` Pixtral vision tower when serving text-only, saving `3.11 GiB` of memory while keeping full checkpoint files intact.
