@@ -115,8 +115,20 @@ without changing the model or the generic build.
 | Phase 1 `5ba198a0` | 98.0 / 91.0 | 231 | 220 | 104.8 | 11/11 | pass |
 | Phase 2b (non-NAX `qmm_mv`, T-typed MMA + post-MMA scale), profile build | 98.0 / 91.0 | 815 | 952 | 99.4 | 11/11 | pass |
 
-The Phase 2 prefill improvement is 3.5–4.3× over Phase 1; decode and 4-way numbers are still limited by the
-co-tenant `mlx_lm.server` (Llama-3.1-70B-4bit) and screen sharing, so the clean-machine targets remain pending.
+The Phase 2 prefill improvement is 3.5–4.3× over Phase 1 under the same co-tenant load; decode and 4-way numbers
+are still limited by the co-tenant GPU load, so the clean-machine targets remain pending.
+
+**Stage profile and hardware ceiling (2026-12-18, `DSV41_WIDE_PROF=1`, 8192-token chunk, 20 CED encoder layers):**
+engram 4%, qkv 10%, attention+wo_a 22%, wo_b 7%, hc 0.5%, MoE 56% (wall 8.5 s; `qmm_mv` is ~47% of total wall).
+Isolating `qmm_mv` by returning zeros cuts 10.5k prefill from 14.5 s to 7.65 s (1425 tok/s), so the rest of the
+model is already ~1.35× faster than the full path. Measured MLX dense GEMM on this M3 Ultra 80-core GPU:
+bf16 21.4 TFLOPS, fp16 23.2 TFLOPS, fp32 21.8 TFLOPS (4096³). With the CED split (20 encoder layers over the
+prompt, 20 decoder layers over the 128-row replay) the model needs ~16 GFLOP/token, so the *compute ceiling* is
+~1,300–1,400 tok/s prefill; 2,800 tok/s would require >40 TFLOPS, i.e. roughly 2× this GPU's bf16 matrix units.
+The 2,800/2,000 targets were set without this measurement and should be revised for M3 Ultra (decode/4-way targets
+remain reachable). Tiling experiments on `qmm_mv` (64-token blocks, 64-column tiles with 8 accumulators, 4×8
+accumulators at 64 threads) changed nothing or regressed, confirming the kernel is already near matrix-unit
+throughput rather than weight-decode/occupancy bound; the generic 32×32 version is kept.
 Profile binary size: 66.8 MB generic → 38.0 MB `-Dtarget-m3ultra` (2026-12-18, ReleaseFast). Cold start to
 `/v1/models` ready: 28 s (warmup 2.25 s, 245.7 GB resident, same as Phase 1).
 
