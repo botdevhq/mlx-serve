@@ -13,6 +13,7 @@ pub const Graph = struct {
     host: config.Host,
     version: []const u8,
     units: bool,
+    m3_ultra: bool,
     /// The server's module (`src/single.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
     exe_mod: *std.Build.Module,
     check: *std.Build.Step,
@@ -22,7 +23,7 @@ pub const Graph = struct {
     test_media_mod: *std.Build.Module,
     test_contracts_mod: *std.Build.Module,
 
-    pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, units: bool) Graph {
+    pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, units: bool, m3_ultra: bool) Graph {
         // App version. Release builds pass it explicitly (app/build.sh computes the
         // next CalVer from the GitHub releases and stamps it into app/Info.plist;
         // the release workflow passes the tag). A plain `zig build` used to fall
@@ -56,6 +57,7 @@ pub const Graph = struct {
             .git_sha = git_sha,
             .units = units,
             .slow_tests = slow_tests,
+            .m3_ultra = m3_ultra,
         };
         const build_options = addBuildOptions(b, opt_inputs, true);
         const build_options_mlx = addBuildOptions(b, opt_inputs, false);
@@ -68,7 +70,9 @@ pub const Graph = struct {
             .c_modules = .init(b, target, optimize),
         };
         const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from mlx-serve and its main test binary");
-        const exe_mod = shared.engineModule(b, target, optimize, host, "src/single.zig", .{});
+        // The profile binary leaves out the embedded llama.cpp library and the ANE ObjC bridge (the media/ANE
+        // models are trimmed from the registry too); the generic build keeps every path.
+        const exe_mod = shared.engineModule(b, target, optimize, host, "src/single.zig", .{ .llama = !m3_ultra, .ane = !m3_ultra });
         const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
         const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
         const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .llama = false, .mesh = false });
@@ -89,6 +93,7 @@ pub const Graph = struct {
             .host = host,
             .version = version,
             .units = units,
+            .m3_ultra = m3_ultra,
             .exe_mod = exe_mod,
             .check = b.step("check", "Type-check everything, emitting no binary"),
             .test_mod = test_mod,
@@ -108,6 +113,7 @@ const BuildOptionInputs = struct {
     git_sha: []const u8,
     units: bool,
     slow_tests: bool,
+    m3_ultra: bool,
 };
 
 fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, llama_engine: bool) *std.Build.Step.Options {
@@ -122,6 +128,7 @@ fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, llama_engine: bool) *st
     // True when libllama is actually linked; the host leaves its table out when false.
     opts.addOption(bool, "llama_engine", llama_engine);
     opts.addOption(bool, "slow_tests", in.slow_tests);
+    opts.addOption(bool, "m3_ultra", in.m3_ultra);
     return opts;
 }
 
