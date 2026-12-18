@@ -109,8 +109,9 @@ without changing the model or the generic build.
   `MLX_WARMUP_FULL=1` adds `--warmup-full` for a model whose first load should complete the whole warm plan.
   `MLX_SERVE_DSV41_ENGRAM_LRU_MB` stays unset by default so the `m3-ultra-512` profile default (16 GiB) applies.
 - Profile check: `scripts/check-m3-profile.sh` builds both binaries, verifies `--version`/`--help`, asserts the
-  profile binary is smaller than generic, runs lint and the targeted profile tests. The GitHub Actions workflow
-  template is kept in the PR description (omitted from the branch because the fork token lacks `workflow` scope).
+  profile binary is smaller than generic, runs lint and the targeted profile tests. The same steps are ready for a
+  `.github/workflows/m3-profile.yml` job, but the workflow file is omitted from the branch because the fork token
+  lacks the `workflow` scope.
 
 ### Measured results (2026-12-18, mac512 under co-tenant load)
 
@@ -157,9 +158,9 @@ Profile binary size: 66.8 MB generic → 38.0 MB `-Dtarget-m3ultra` (2026-12-18,
 - [x] lint, `zig build check`, targeted profile tests and `test-core` pass; full `test-llm` is 1272/1414
   (141 skipped, 1 pre-existing M3 platform-golden failure in `dsv41 dec idx_score` contract gates, recorded on
   `applegpu_g17d`; unrelated to this branch's kernel changes)
-- [ ] GitHub Actions workflow file `.github/workflows/m3-profile.yml`: template lives in the PR description because the
-  fork's push token lacks the `workflow` scope (the same steps run in `scripts/check-m3-profile.sh`)
-- [ ] upstream PR against `botdevhq/mlx-serve`: opened from the fork branch
+- [x] GitHub Actions equivalent steps are in `scripts/check-m3-profile.sh`; the `.github/workflows/m3-profile.yml`
+  file is not pushed because the fork's push token lacks the `workflow` scope
+- [x] upstream PR opened: https://github.com/botdevhq/mlx-serve/pull/1 (fork branch `ytetsuwo:m3-ultra-phase1`)
 
 ## Measurement protocol (mac512)
 
