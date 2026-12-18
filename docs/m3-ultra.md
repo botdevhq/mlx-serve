@@ -121,6 +121,7 @@ without changing the model or the generic build.
 | Phase 1 `5ba198a0` | 98.0 / 91.0 | 231 | 220 | 104.8 | 11/11 | pass |
 | Phase 2b (non-NAX `qmm_mv`, T-typed MMA + post-MMA scale), profile build | 98.0 / 91.0 | 815 | 952 | 99.4 | 11/11 | pass |
 | Phase 2b + non-NAX gather attention (`attn_qk_sg` / `attn_qk_t_sg` / `attn_pv64_sg`) | 98.0 / 90.5 | 957 | 1031 | 101.1 | 11/11 | pass |
+| Same branch rebased onto upstream `152389f2` (v26.12.4-botdev.5) | 98.0 / 91.5 | 969 | 1034 | 104.1 | 11/11 | pass |
 
 The Phase 2 prefill improvement is 3.5–4.3× over Phase 1 under the same co-tenant load; decode and 4-way numbers
 are still limited by the co-tenant GPU load, so the clean-machine targets remain pending.
@@ -161,6 +162,10 @@ Profile binary size: 66.8 MB generic → 38.0 MB `-Dtarget-m3ultra` (2026-12-18,
 - [x] GitHub Actions equivalent steps are in `scripts/check-m3-profile.sh`; the `.github/workflows/m3-profile.yml`
   file is not pushed because the fork's push token lacks the `workflow` scope
 - [x] upstream PR opened: https://github.com/botdevhq/mlx-serve/pull/1 (fork branch `ytetsuwo:m3-ultra-phase1`)
+
+The branch is rebased onto upstream `152389f2` (v26.12.4-botdev.5); `check-m3-profile.sh`, `zig build check`,
+the upstream lossless filtered tests (37 pass / 1 skip) and the gather-attention tests (35/35) pass there, with the
+benchmark above re-run on that base.
 
 ## Measurement protocol (mac512)
 
