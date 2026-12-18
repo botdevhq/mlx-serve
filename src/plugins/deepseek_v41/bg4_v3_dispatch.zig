@@ -481,6 +481,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
             sum: K = .{},
             sum_hc: K = .{},
             wide_red: K = .{},
+            qmm_mv: K = .{},
             wide_red3: K = .{},
             wide_red3_hc: K = .{},
             wide_red1_hc: K = .{},
@@ -515,6 +516,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 self.rotate = try ds.buildKernel("bg4_rht1024", &.{ "x", "signs" }, &.{"y"}, comptime section(bundle, "bg4_rht1024"), fwht);
                 self.act = try ds.buildKernel("bg4_swiglu_rht256", &.{ "gu", "wts", "signs" }, &.{"y"}, comptime section(bundle, "swiglu_rht256_fused"), fwht);
                 self.batch = try ds.buildKernel("bg4_qmv_batch", &.{ "x", "stream", "srow", "groups" }, &.{"y"}, comptime section(bundle, "qmv_batch") ++ section(bundle, "qmv_core"), common);
+                if (!nax) self.qmm_mv = try ds.buildKernel("bg4_qmm_mv", &.{ "x", "stream", "srow", "groups" }, &.{"y"}, comptime section(bundle, "qmm_mv"), comptime common ++ "#include <metal_simdgroup_matrix>\n");
                 self.wide_red = try ds.buildKernel("bg4_wide_reduce", &.{ "joined", "inv" }, &.{"y"}, comptime section(bundle, "wide_reduce"), common);
                 self.wide_red3 = try ds.buildKernel("bg4_wide_reduce_3", &.{ "p0", "p1", "p2", "inv", "sh", "bounds" }, &.{"y"}, comptime section(bundle, "wide_reduce_3"), common);
                 self.wide_red3_hc = try ds.buildKernel("bg4_wide_reduce_3_hc", &.{ "p0", "p1", "p2", "inv", "sh", "bounds", "res", "post", "comb" }, &.{"y"}, comptime section(bundle, "wide_reduce_3_hc"), common);
@@ -581,7 +583,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
 
             pub fn deinit(self: Kernels) void {
                 for (self.dec) |dk| dk.deinit();
-                for ([_]K{ self.rotate, self.batch, self.act, self.sum, self.sum_hc, self.wide_red, self.wide_red3, self.wide_red3_hc, self.wide_red1_hc, self.hc_ss_norm, self.hc_exp_norm_ss, self.hc_mix_scale, self.dspark_attn, self.short, self.short_hc, self.gu_tok, self.hot_tok, self.gather_q, self.gather_q_row, self.dn_a8, self.hot_act_a8, self.hot_mm, self.dense_qx, self.mxfp8_pack, self.dense_mm, self.woa_qx, self.woa_mm } ++ self.mm) |k|
+                for ([_]K{ self.rotate, self.batch, self.qmm_mv, self.act, self.sum, self.sum_hc, self.wide_red, self.wide_red3, self.wide_red3_hc, self.wide_red1_hc, self.hc_ss_norm, self.hc_exp_norm_ss, self.hc_mix_scale, self.dspark_attn, self.short, self.short_hc, self.gu_tok, self.hot_tok, self.gather_q, self.gather_q_row, self.dn_a8, self.hot_act_a8, self.hot_mm, self.dense_qx, self.mxfp8_pack, self.dense_mm, self.woa_qx, self.woa_mm } ++ self.mm) |k|
                     if (k.ctx != null) {
                         _ = mlx.mlx_fast_metal_kernel_free(k);
                     };
@@ -1093,7 +1095,7 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
         fn projectBank(sc: *Scope, kernels: Kernels, w: BankProj, x: A, sched: A, is_mm: bool, mode: u8, rows: usize, n: usize, k: usize, a8: ?[2]A) !A {
             const dt = mlx.mlx_array_dtype(x);
             const tg: usize = if (!is_mm) 128 else if (mode == 1 or mode == 3) 256 else if (mode == 2) 64 else 128;
-            const gx = if (is_mm) (n + 63) / 64 * tg else (n + 3) / 4 * 128;
+            const gx = if (is_mm) (n + 63) / 64 * tg else (n + 31) / 32 * 128;
             const gy: usize = @intCast(mlx.getShape(sched)[0]);
             const cfg = try configure(dt, gx, gy, tg);
             defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -1109,9 +1111,8 @@ pub fn Backend(comptime mlx: type, comptime ds: type, comptime bundle: []const u
                 return (try launch(sc, kernels.mm[rateIndex(w.rate)], &.{ q[0], w.stream_v, w.scale_v, q[1], sched, nb_arr }, cfg, 1))[0];
             }
             try arg(cfg, "NBANK", w.count);
-            try arg(cfg, "FAN", 1);
             try arg(cfg, "BM", @intCast(mlx.getShape(sched)[1] - 2));
-            return (try launch(sc, kernels.batch, &.{ x, w.stream_v, w.scale_v, sched }, cfg, 1))[0];
+            return (try launch(sc, kernels.qmm_mv, &.{ x, w.stream_v, w.scale_v, sched }, cfg, 1))[0];
         }
 
         fn projectHotMm(sc: *Scope, kernels: Kernels, b: ds.Bank, count: usize, dt_ref: A, sched: A, mode: u8, rows: usize, n: usize, k: usize, q: [2]A) !A {
