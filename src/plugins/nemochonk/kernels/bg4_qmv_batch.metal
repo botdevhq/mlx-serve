@@ -1,27 +1,70 @@
-// NemoChonk BG4v3 universal M1-M5+ batched single-bank matvec for prefill tails.
-// Reads each expert's weights once across up to BM (<= 16) rows routed to that expert.
-// Hoists source row pointers out of the K loop and uses KSC==4 simd_shuffle prev elimination.
-// TG = (128, 1, 1) -> 4 simdgroups, 1 output row per simdgroup, 0 B TG memory.
-
-const auto group = groups + threadgroup_position_in_grid.y * uint(BM + 2);
-const uint live = group[1];
-if (live == 0u) return;
-const uint expert = group[0];
-const auto pair = group + 2;
-
+// NemoChonk BG4v3 batched expert-grouped matvec (prefill tails & universal fallback).
+// WPL8!=0 (KSC=4, K%256==0, N%2==0): 8 output rows/SG = 32 rows/TG via coalesced WPL_SN8.
+// WPL8==0: general fallback (4 rows/TG, 1 row/SG) supporting all 5 rates and arbitrary K/N.
 const uint lane = thread_index_in_simdgroup;
-const uint n = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
-if (n >= uint(N)) return;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint grp = threadgroup_position_in_grid.y;
+const uint gbase = grp * (uint(BM) + 2u);
+const uint expert = groups[gbase];
+const uint live = groups[gbase + 1u];
+if (live == 0u) return;
+const auto pair = groups + gbase + 2u;
 
-if (expert >= uint(NBANK)) {
-    if (lane == 0u) {
-        for (uint j = 0u; j < live; ++j) {
-            y[size_t(pair[j]) * uint(N) + n] = T(0);
+if (WPL8 != 0) {
+    const uint sub = lane >> 3u;
+    const uint thrN = lane & 7u;
+    const uint lane_base = sub << 3u;
+    const uint n0 = threadgroup_position_in_grid.x * 32u + sg * 8u + sub * 2u;
+    if (n0 >= uint(N)) return;
+    if (expert >= uint(NBANK)) {
+        if (thrN == 0u) {
+            for (uint j = 0u; j < live; ++j) {
+                y[size_t(pair[j]) * uint(N) + n0] = T(0);
+                if (n0 + 1u < uint(N)) y[size_t(pair[j]) * uint(N) + n0 + 1u] = T(0);
+            }
+        }
+        return;
+    }
+    for (uint jb = 0u; jb < live; jb += 4u) {
+        const uint rem = live - jb;
+        const uint p0 = pair[jb];
+        const uint p1 = (rem > 1u) ? pair[jb + 1u] : p0;
+        const uint p2 = (rem > 2u) ? pair[jb + 2u] : p0;
+        const uint p3 = (rem > 3u) ? pair[jb + 3u] : p0;
+        const auto x0 = x + size_t((USE_SRC != 0) ? src_rows[p0] : p0) * uint(K);
+        const auto x1 = x + size_t((USE_SRC != 0) ? src_rows[p1] : p1) * uint(K);
+        const auto x2 = x + size_t((USE_SRC != 0) ? src_rows[p2] : p2) * uint(K);
+        const auto x3 = x + size_t((USE_SRC != 0) ? src_rows[p3] : p3) * uint(K);
+        float o00, o01, o10, o11, o20, o21, o30, o31;
+        if (rem >= 4u) {
+            nc_bg4_dot2_m_wpl_sn8<RATE, uint(K), uint(N), 4u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x2, x3, o00, o01, o10, o11, o20, o21, o30, o31);
+        } else if (rem == 3u) {
+            nc_bg4_dot2_m_wpl_sn8<RATE, uint(K), uint(N), 3u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x2, x0, o00, o01, o10, o11, o20, o21, o30, o31);
+        } else if (rem == 2u) {
+            nc_bg4_dot2_m_wpl_sn8<RATE, uint(K), uint(N), 2u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x0, x0, o00, o01, o10, o11, o20, o21, o30, o31);
+        } else {
+            const float2 r = nc_bg4_dot2_wpl_sn8<RATE, uint(K), uint(N), T>(stream, srow, expert, n0, thrN, lane_base, x0);
+            o00 = r.x; o01 = r.y; o10 = 0.0f; o11 = 0.0f; o20 = 0.0f; o21 = 0.0f; o30 = 0.0f; o31 = 0.0f;
+        }
+        if (thrN == 0u) {
+            y[size_t(p0) * uint(N) + n0] = T(o00);
+            if (n0 + 1u < uint(N)) y[size_t(p0) * uint(N) + n0 + 1u] = T(o01);
+            if (rem > 1u) { y[size_t(p1) * uint(N) + n0] = T(o10); if (n0 + 1u < uint(N)) y[size_t(p1) * uint(N) + n0 + 1u] = T(o11); }
+            if (rem > 2u) { y[size_t(p2) * uint(N) + n0] = T(o20); if (n0 + 1u < uint(N)) y[size_t(p2) * uint(N) + n0 + 1u] = T(o21); }
+            if (rem > 3u) { y[size_t(p3) * uint(N) + n0] = T(o30); if (n0 + 1u < uint(N)) y[size_t(p3) * uint(N) + n0 + 1u] = T(o31); }
         }
     }
     return;
 }
 
+const uint n = threadgroup_position_in_grid.x * 4u + sg;
+if (n >= uint(N)) return;
+if (expert >= uint(NBANK)) {
+    if (lane == 0u) {
+        for (uint j = 0u; j < live; ++j) y[size_t(pair[j]) * uint(N) + n] = T(0);
+    }
+    return;
+}
 constexpr uint KSC = nc_bg4_ksc<RATE>();
 constexpr uint FB  = nc_bg4_fbits<RATE>();
 constexpr uint W   = 8u + KSC;
@@ -33,7 +76,6 @@ const device uint* r0 = stream + row * RW;
 const device uint* f0 = r0 + SW;
 const device vec<T, 4>* xr = (const device vec<T, 4>*)x;
 
-// Hoist pair indices and activation row pointers once before the K loop.
 uint pj[BM];
 const device vec<T, 4>* xp[BM];
 float acc[BM];

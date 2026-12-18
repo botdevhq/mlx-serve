@@ -88,6 +88,9 @@ pub fn launchDecodePrep(
     const dt = mlx.mlx_array_dtype(xc);
     const l_dim: c_int = @intCast(layer.latent_dim);
     const pairs = rows * topk;
+    var inds_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds_flat);
+    try mlx.check(mlx.mlx_reshape(&inds_flat, inds_u32, &[_]c_int{pairs}, 1, s));
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -98,12 +101,11 @@ pub fn launchDecodePrep(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", l_dim));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROT", @intCast(layer.rot_w1)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAIRS", pairs));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", @intCast(layer.num_experts)));
 
     var out: [2]Array = undefined;
-    try runKernel(decode_prep_kernel.?, cfg, &.{ xc, layer.sign_w1, layer.map, inds_u32 }, s, &out);
+    try runKernel(decode_prep_kernel.?, cfg, &.{ xc, layer.sign_w1, layer.map, inds_flat }, s, &out);
     return .{ .x_rot = out[0], .groups = out[1] };
 }
 

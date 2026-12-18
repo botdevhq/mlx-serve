@@ -25,7 +25,7 @@ for (uint k = sg; k < uint(TOPK); k += uint(E_SGS)) {
         for (uint ri = 0u; ri < uint(W2_ROWS); ri += 2u) {
             const uint n = n_base + ri;
             if (ri + 1u < uint(W2_ROWS) && n + 1u < uint(N)) {
-                const float2 vv = nc_bg4_dot2<RATE_HI, uint(K), uint(N), T>(hi_s, hi_sc, le, n, lane, x_row);
+                const float2 vv = nc_bg4_dot2<RATE_HI, uint(K), uint(N), T, (uint(K) <= 4096u)>(hi_s, hi_sc, le, n, lane, x_row);
                 acc[ri]      = fma(wt, float(T(vv.x)), acc[ri]);
                 acc[ri + 1u] = fma(wt, float(T(vv.y)), acc[ri + 1u]);
             } else if (n < uint(N)) {
@@ -33,13 +33,13 @@ for (uint k = sg; k < uint(TOPK); k += uint(E_SGS)) {
                 acc[ri] = fma(wt, float(T(v)), acc[ri]);
             }
         }
-    } else if (slot >= 0 && uint(slot) < uint(N_HI + N_LO)) {
+    } else if (N_LO > 0 && slot >= 0 && uint(slot) < uint(N_HI + N_LO)) {
         const uint le = uint(slot) - uint(N_HI);
         #pragma clang loop unroll(full)
         for (uint ri = 0u; ri < uint(W2_ROWS); ri += 2u) {
             const uint n = n_base + ri;
             if (ri + 1u < uint(W2_ROWS) && n + 1u < uint(N)) {
-                const float2 vv = nc_bg4_dot2<RATE_LO, uint(K), uint(N), T>(lo_s, lo_sc, le, n, lane, x_row);
+                const float2 vv = nc_bg4_dot2<RATE_LO, uint(K), uint(N), T, (uint(K) <= 4096u)>(lo_s, lo_sc, le, n, lane, x_row);
                 acc[ri]      = fma(wt, float(T(vv.x)), acc[ri]);
                 acc[ri + 1u] = fma(wt, float(T(vv.y)), acc[ri + 1u]);
             } else if (n < uint(N)) {

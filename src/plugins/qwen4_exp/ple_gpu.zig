@@ -74,10 +74,17 @@ pub fn autoCtxRoom(config: *const @import("../../sdk/config/model.zig").ModelCon
     return config.kvBytesPerToken() *| ctx;
 }
 
+/// Effective RAM ceiling for the auto arm: physical RAM lowered to `--gpu-ceiling-gib` /
+/// `--memory-preset` / `MLX_SERVE_GPU_CEILING_MB` when set.
+fn effectiveRamLimit() u64 {
+    const ram = system.getTotalMemBytes();
+    return if (system.memoryOverrides().static_ceiling) |c| @min(ram, c) else ram;
+}
+
 /// The auto arm's host-RAM room test alone (no GPU gates), so the load-time bill can predict
 /// what `load` will choose before the Metal numbers are in hand.
 pub fn autoWouldEnable(model_bytes: u64, table_bytes: u64, ctx_room: u64) bool {
-    return autoFits(system.getTotalMemBytes(), model_bytes, table_bytes, ctx_room);
+    return autoFits(effectiveRamLimit(), model_bytes, table_bytes, ctx_room);
 }
 
 fn kernelBits(bits: u32) bool {
@@ -184,9 +191,9 @@ pub fn load(table: *qwen4.NgramTable, mode: Mode, model_bytes: u64, ctx_room: u6
     const b: Budget = .{
         .page = std.heap.pageSize(),
         .max_buffer = mlx.maxBufferLength(),
-        .working_set = mlx.maxRecommendedWorkingSet(),
+        .working_set = system.deviceWorkingSet(),
         .model_bytes = model_bytes,
-        .ram_total = system.getTotalMemBytes(),
+        .ram_total = effectiveRamLimit(),
         .ctx_room = ctx_room,
     };
     // The GPU gather's kernel reads affine and bf16 rows, not trellis rings.
@@ -658,6 +665,13 @@ test "ple gpu arm gate: --no-ple-gpu, a width the kernel lacks, a misaligned bas
     try testing.expectEqual(Arm.gpu, chooseArm(.on, 4, 16384 * 7, len, ram_tight));
     ram_tight.ram_total += 1;
     try testing.expectEqual(Arm.gpu, chooseArm(.auto, 4, 16384 * 7, len, ram_tight));
+
+    // Forced --gpu-ceiling-gib / --memory-preset lowers both deviceWorkingSet and autoWouldEnable.
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    system.memoryOverrides().static_ceiling = 8 * GB;
+    try testing.expect(!autoWouldEnable(0, 0, 0));
+    try testing.expectEqual(@min(system.getTotalMemBytes(), 8 * GB), effectiveRamLimit());
 }
 
 test "ple gpu wrap: the buffer IS the mapping, and a misaligned base never reaches MLX" {

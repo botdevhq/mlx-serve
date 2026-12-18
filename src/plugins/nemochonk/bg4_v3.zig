@@ -550,8 +550,14 @@ const PrefillPlan = struct {
             if (v < 0 or @as(usize, @intCast(v)) >= e_cnt) return error.Bg4BadMap;
             by_slot[@intCast(v)] = e;
         }
-        for (ids) |e| {
-            if (e >= e_cnt) return error.Bg4BadExpert;
+        for (ids, 0..) |e, pos_i| {
+            if (e >= e_cnt) {
+                std.log.err(
+                    "nemochonk bg4_v3: bad expert id rows={d} topk={d} first_bad_pos={d} first_bad_e={d} (0x{x}) e_cnt={d}",
+                    .{ ids.len / topk, topk, pos_i, e, e, e_cnt },
+                );
+                return error.Bg4BadExpert;
+            }
             counts[e] += 1;
         }
 
@@ -689,9 +695,11 @@ fn launchQmvBatch(
     defer _ = mlx.mlx_array_free(grp_arr);
     const src_arg = if (use_src) src_rows else grp_arr;
 
+    const use_wpl8 = (bank.rate == 20 or bank.rate == 30) and @rem(k, 256) == 0 and @rem(n, 2) == 0;
+    const rows_per_tg: c_int = if (use_wpl8) 32 else 4;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + 3, 4) * 128, @intCast(groups.n_groups), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + rows_per_tg - 1, rows_per_tg) * 128, @intCast(groups.n_groups), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_out, n }, 2, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
@@ -701,6 +709,7 @@ fn launchQmvBatch(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", @intCast(groups.width)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USE_SRC", @intFromBool(use_src)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NBANK", @intCast(bank.count)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WPL8", @intFromBool(use_wpl8)));
 
     var out: [1]Array = undefined;
     try runKernel(qmv_batch_kernel.?, cfg, &.{ xc, bank.stream, bank.scale, grp_arr, src_arg }, s, &out);
@@ -738,15 +747,18 @@ fn launchRhtQuant(
     defer _ = mlx.mlx_array_free(m_arr);
     const src_arg = if (use_src) src_rows else m_arr;
 
+    const nsg: c_int = if (rot == 256 and k >= 2048) 8 else 4;
+    const tg: c_int = nsg * 32;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, m_pad, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, m_pad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_pad, k }, 2, .int8));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{m_pad}, 1, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROT", @intCast(rot)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", nsg));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ACT", @intFromBool(act)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USE_SRC", @intFromBool(use_src)));
 
@@ -821,15 +833,18 @@ fn launchRhtHalf(s: Stream, x: Array, signs: Array, rot: u32, act: bool, clamp_s
     const m_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{1}, 1, .uint32);
     defer _ = mlx.mlx_array_free(m_arr);
 
+    const nsg: c_int = if (rot == 256 and k >= 2048) 8 else 4;
+    const tg: c_int = nsg * 32;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, m_out, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, m_out, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_out, k }, 2, .float16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{m_out}, 1, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROT", @intCast(rot)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", nsg));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ACT", @intFromBool(act)));
 
     var out: [2]Array = undefined;
@@ -972,7 +987,13 @@ fn forwardPrefillGpu(
     const inds_c = try ensureContig(inds_flat, s);
     defer _ = mlx.mlx_array_free(inds_c);
     try mlx.check(mlx.mlx_array_eval(inds_c));
-    const id_ptr = mlx.mlx_array_data_uint32(inds_c) orelse return error.Bg4BadExpert;
+    const id_ptr = mlx.mlx_array_data_uint32(inds_c) orelse {
+        std.log.err(
+            "nemochonk bg4_v3: bad expert id (null id_ptr) rows={d} topk={d} total_pairs={d} e_cnt={d}",
+            .{ rows, topk, total_pairs, layer.num_experts },
+        );
+        return error.Bg4BadExpert;
+    };
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -1257,7 +1278,13 @@ pub fn forwardCpu(
         for (0..topk) |k| {
             const pair = r * topk + k;
             const eid = ind_p[pair];
-            if (eid >= layer.num_experts) return error.Bg4BadExpert;
+            if (eid >= layer.num_experts) {
+                std.log.err(
+                    "nemochonk bg4_v3: bad expert id (cpu) rows={d} topk={d} first_bad_pos={d} first_bad_e={d} (0x{x}) e_cnt={d}",
+                    .{ rows, topk, pair, eid, eid, layer.num_experts },
+                );
+                return error.Bg4BadExpert;
+            }
             const slot: u32 = @intCast(layer.map_host[eid]);
             const is_hi = slot < layer.n_hi;
             const le: usize = if (is_hi) slot else slot - layer.n_hi;
@@ -1364,7 +1391,10 @@ pub fn forward(
     // Wide prefill path: sorted 2-tier dispatch using M5/M6 NAX GEMM (when available) or universal
     // M1-M5+ simdgroup_half8x8 tiled GEMM (on non-NAX GPUs / fallback), plus batched SIMD tails.
     const mode: PrefillMode = if (canUseNax(layer)) .nax_qmm else if (canUseTiledPrefill(layer)) .simd_qmm else .qmv_only;
-    return forwardPrefillGpu(s, layer, latent, inds_u32, wts_f32, clamp_scale, mode, 4, 64);
+    // Cap simd_qmm tile_m to 32 on <=1024-row chunks (e.g., 512-tok M1-M4 prefill) so one hot
+    // expert does not force BM=64 register pressure and zero-padded MMA across all ~460 small tiles.
+    const tile_m: usize = if (mode == .simd_qmm and rows <= 1024) 32 else 64;
+    return forwardPrefillGpu(s, layer, latent, inds_u32, wts_f32, clamp_scale, mode, 4, tile_m);
 }
 
 // ── tests ──

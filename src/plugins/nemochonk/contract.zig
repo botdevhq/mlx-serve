@@ -333,7 +333,7 @@ const GdpConv = struct {
         if (shape.rows == 0 or shape.k == 0) return null;
         const seq: c_int = @intCast(shape.rows);
         const c: c_int = @intCast(shape.k);
-        var g = metal.Geometry{ .grid = .{ @divTrunc(c + 255, 256) * 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ @divTrunc(c + 255, 256) * 256, @divTrunc(seq + 15, 16), 1 }, .tg = .{ 256, 1, 1 } };
         g.out(&.{ 1, seq, c }, .bfloat16);
         g.out(&.{ 1, 3, c }, .bfloat16);
         g.dtype("T", .bfloat16);
@@ -560,7 +560,7 @@ const LmHeadF32 = struct {
         const r: c_int = @intCast(shape.rows);
         const v: c_int = @intCast(shape.n);
         const d: c_int = @intCast(shape.k);
-        const rt: c_int = @min(r, 8);
+        const rt: c_int = kernels.matvecRowTile(r);
         const gz: c_int = @divTrunc(r + rt - 1, rt);
         const tile = kernels.matvecTile(r, v, true);
         const rows_per_tg: c_int = 4 * @divExact(@as(c_int, 32), tile.sn) * tile.tm;
@@ -570,7 +570,6 @@ const LmHeadF32 = struct {
         g.dtype("T", .bfloat16);
         g.int("V", v);
         g.int("D", d);
-        g.int("R", r);
         g.int("RT", rt);
         g.int("SN", tile.sn);
         g.int("TM", tile.tm);
@@ -679,7 +678,8 @@ const gdp_wy_prep_launch: metal.Launch = .{
     .inputs = &.{ "q_in", "k_in", "v_in", "decay", "beta_logits", "a_log", "dt_bias", "lb_arr" },
     .outputs = &.{ "W_out", "U_out", "K_dec_out", "Q_dec_out", "P_out", "g_end_out" },
     .source = prefill_kernels.GDP_WY_PREP_SOURCE,
-    .tg_bytes = 14880,
+    .header = prefill_kernels.SIMDGROUP_MATRIX_HEADER,
+    .tg_bytes = 30496,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -701,9 +701,41 @@ const dsa_indexer_launch: metal.Launch = .{
     .outputs = &.{"neg_scores"},
     .source = prefill_kernels.DSA_INDEXER_SCORE_SOURCE,
     .header = prefill_kernels.SIMDGROUP_MATRIX_HEADER,
-    .tg_bytes = 12288,
+    .tg_bytes = 24576,
     .m1 = 1024,
     .m2 = 1024,
+};
+
+const dsa_indexer_nax_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_dsa_indexer_nax",
+    .inputs = &.{ "iq", "iw", "k_cache", "params" },
+    .outputs = &.{"neg_scores"},
+    .source = prefill_kernels.DSA_INDEXER_SCORE_NAX_SOURCE,
+    .header = prefill_kernels.NAX_HEADER_SOURCE,
+    .tg_bytes = 16384,
+    .offline = false,
+    .min_gen = 17,
+};
+
+const dsa_topk_select_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_dsa_topk_select",
+    .inputs = &.{ "neg_scores", "params" },
+    .outputs = &.{"out"},
+    .source = prefill_kernels.DSA_TOPK_SELECT_SOURCE,
+    .tg_bytes = 8232,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const sparse_mqa_nax_launch: metal.Launch = .{
+    .name = "mlxserve_nemochonk_sparse_mqa_nax",
+    .inputs = &.{ "q", "k_cache", "v_cache", "indices", "scale_arr" },
+    .outputs = &.{"out"},
+    .source = prefill_kernels.SPARSE_MQA_NAX_SOURCE,
+    .header = prefill_kernels.NAX_HEADER_SOURCE,
+    .tg_bytes = 10240,
+    .offline = false,
+    .min_gen = 17,
 };
 
 const sparse_mqa_split_launch: metal.Launch = .{
@@ -796,7 +828,7 @@ const bg4_rht_quant_launch: metal.Launch = .{
     .inputs = &.{ "x", "signs", "src_rows", "params", "meta" },
     .outputs = &.{ "xq", "ascale" },
     .source = bg4_v3.BG4_RHT_QUANT_SOURCE,
-    .tg_bytes = 4112,
+    .tg_bytes = 4128,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -806,7 +838,7 @@ const bg4_rht_half_launch: metal.Launch = .{
     .inputs = &.{ "x", "signs", "params", "meta" },
     .outputs = &.{ "xh", "ascale" },
     .source = bg4_v3.BG4_RHT_HALF_SOURCE,
-    .tg_bytes = 4112,
+    .tg_bytes = 4128,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -918,15 +950,19 @@ const DenseLinear = struct {
         const r: c_int = @intCast(shape.rows);
         const n: c_int = @intCast(shape.n);
         const k: c_int = @intCast(shape.k);
-        const rt: c_int = @min(r, 8);
+        const rt: c_int = kernels.matvecRowTile(r);
         const gz: c_int = @divTrunc(r + rt - 1, rt);
-        var g = metal.Geometry{ .grid = .{ 128, @divTrunc(n + 3, 4), gz }, .tg = .{ 128, 1, 1 } };
+        const tile = kernels.matvecTile(r, n, false);
+        const rows_per_tg: c_int = 4 * @divExact(@as(c_int, 32), tile.sn) * tile.tm;
+        const n_tg: c_int = @divTrunc(n + rows_per_tg - 1, rows_per_tg);
+        var g = metal.Geometry{ .grid = .{ n_tg * 128, 1, gz }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ r, n }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("N", n);
         g.int("K", k);
-        g.int("R", r);
         g.int("RT", rt);
+        g.int("SN", tile.sn);
+        g.int("TM", tile.tm);
         return g;
     }
 
@@ -1203,12 +1239,15 @@ test "kernel contract nemochonk: declared launches match shipped wrappers and fi
         .{ .l = gdp_wy_prep_launch, .thr = 128 },
         .{ .l = gdp_wy_scan_launch, .thr = 256 },
         .{ .l = dsa_indexer_launch, .thr = 128 },
+        .{ .l = dsa_indexer_nax_launch, .thr = 256 },
+        .{ .l = dsa_topk_select_launch, .thr = 256 },
+        .{ .l = sparse_mqa_nax_launch, .thr = 256 },
         .{ .l = moe_w1_launch, .thr = 64 },
         .{ .l = moe_w2_launch, .thr = 160 },
         .{ .l = lm_head_launch, .thr = 128 },
         .{ .l = dense_linear_launch, .thr = 128 },
         .{ .l = bg4_rht_launch, .thr = 128 },
-        .{ .l = bg4_rht_half_launch, .thr = 128 },
+        .{ .l = bg4_rht_half_launch, .thr = 256 },
         .{ .l = bg4_w1_simd_launch, .thr = 128 },
         .{ .l = bg4_w2_simd_launch, .thr = 160 },
         .{ .l = bg4_qmv_batch_launch, .thr = 128 },
@@ -1219,7 +1258,7 @@ test "kernel contract nemochonk: declared launches match shipped wrappers and fi
         .{ .l = bg4_w2_grouped_launch, .thr = 128 },
         .{ .l = bg4_decode_reduce_launch, .thr = 128 },
         .{ .l = moe_router_topk_launch, .thr = 128 },
-        .{ .l = bg4_rht_quant_launch, .thr = 128 },
+        .{ .l = bg4_rht_quant_launch, .thr = 256 },
         .{ .l = bg4_nax_qmm_launch, .thr = 128 },
     };
     for (all_launches) |item| {

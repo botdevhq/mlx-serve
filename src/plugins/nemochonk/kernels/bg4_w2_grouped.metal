@@ -35,7 +35,7 @@ if (live == 1u) {
     const device T* xb0 = act_rot + size_t(p0) * uint(K);
     if (has_n1) {
         float2 vals;
-        if (is_hi) {
+        if (N_LO == 0 || is_hi) {
             vals = nc_bg4_dot2<RATE_HI, uint(K), uint(N), T>(hi_s, hi_sc, le, n0, lane, xb0);
         } else {
             vals = nc_bg4_dot2<RATE_LO, uint(K), uint(N), T>(lo_s, lo_sc, le, n0, lane, xb0);
@@ -46,7 +46,7 @@ if (live == 1u) {
         }
     } else {
         float val;
-        if (is_hi) {
+        if (N_LO == 0 || is_hi) {
             val = nc_bg4_dot1<RATE_HI, uint(K), uint(N), T>(hi_s, hi_sc, le, n0, lane, xb0);
         } else {
             val = nc_bg4_dot1<RATE_LO, uint(K), uint(N), T>(lo_s, lo_sc, le, n0, lane, xb0);
@@ -68,7 +68,7 @@ if (has_n1) {
     float o00 = 0.0f, o01 = 0.0f, o10 = 0.0f, o11 = 0.0f;
     float o20 = 0.0f, o21 = 0.0f, o30 = 0.0f, o31 = 0.0f;
     if (live == 2u) {
-        if (is_hi) {
+        if (N_LO == 0 || is_hi) {
             nc_bg4_dot2_m<RATE_HI, uint(K), uint(N), 2u, T>(hi_s, hi_sc, le, n0, lane, xb0, xb1, xb0, xb0, o00, o01, o10, o11, o20, o21, o30, o31);
         } else {
             nc_bg4_dot2_m<RATE_LO, uint(K), uint(N), 2u, T>(lo_s, lo_sc, le, n0, lane, xb0, xb1, xb0, xb0, o00, o01, o10, o11, o20, o21, o30, o31);
@@ -78,7 +78,7 @@ if (has_n1) {
             y[size_t(p1) * uint(N) + n0] = T(o10); y[size_t(p1) * uint(N) + n0 + 1u] = T(o11);
         }
     } else if (live == 3u) {
-        if (is_hi) {
+        if (N_LO == 0 || is_hi) {
             nc_bg4_dot2_m<RATE_HI, uint(K), uint(N), 3u, T>(hi_s, hi_sc, le, n0, lane, xb0, xb1, xb2, xb0, o00, o01, o10, o11, o20, o21, o30, o31);
         } else {
             nc_bg4_dot2_m<RATE_LO, uint(K), uint(N), 3u, T>(lo_s, lo_sc, le, n0, lane, xb0, xb1, xb2, xb0, o00, o01, o10, o11, o20, o21, o30, o31);
@@ -89,7 +89,7 @@ if (has_n1) {
             y[size_t(p2) * uint(N) + n0] = T(o20); y[size_t(p2) * uint(N) + n0 + 1u] = T(o21);
         }
     } else {
-        if (is_hi) {
+        if (N_LO == 0 || is_hi) {
             nc_bg4_dot2_m<RATE_HI, uint(K), uint(N), 4u, T>(hi_s, hi_sc, le, n0, lane, xb0, xb1, xb2, xb3, o00, o01, o10, o11, o20, o21, o30, o31);
         } else {
             nc_bg4_dot2_m<RATE_LO, uint(K), uint(N), 4u, T>(lo_s, lo_sc, le, n0, lane, xb0, xb1, xb2, xb3, o00, o01, o10, o11, o20, o21, o30, o31);
@@ -106,7 +106,7 @@ if (has_n1) {
         const uint p = group[2u + j];
         const device T* xbj = act_rot + size_t(p) * uint(K);
         float val;
-        if (is_hi) {
+        if (N_LO == 0 || is_hi) {
             val = nc_bg4_dot1<RATE_HI, uint(K), uint(N), T>(hi_s, hi_sc, le, n0, lane, xbj);
         } else {
             val = nc_bg4_dot1<RATE_LO, uint(K), uint(N), T>(lo_s, lo_sc, le, n0, lane, xbj);

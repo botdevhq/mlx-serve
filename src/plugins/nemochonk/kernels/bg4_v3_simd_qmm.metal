@@ -1,11 +1,11 @@
 // NemoChonk BG4v3 universal M1-M5+ simdgroup_half8x8 -> simdgroup_float8x8 tiled prefill GEMM.
 // Zero <metal_tensor> / zero NAX / zero if-constexpr; TG = (128, 1, 1), TG mem <= 18 KiB.
 // Uses 72-half (144 B) padded TG row stride to eliminate 8-way bank conflicts on transposed loads.
-// When USE_SRC == 0 (w2), double-buffers tg_w[2][64][72] (18 KiB) and loads A directly from zero-padded
-// device half memory (halving barriers and overlapping decode with MMA). Supports BM in {32, 64}.
+// BM=32 USE_SRC=0 uses 9.0 KiB single-buffered tg_w0 for 3 TGs/core occupancy on 32 KiB TG SRAM;
+// BM=32 USE_SRC!=0 uses 13.5 KiB (2 TGs/core); BM=64 USE_SRC=0 double-buffers tg_w[2] (18 KiB).
 
 constexpr uint TG_STRIDE = 72u; // 72 halves = 144 bytes (16-byte aligned, +4 banks/row -> conflict-free)
-threadgroup float4 tg_buf_v4[(USE_SRC == 0 || BM == 64) ? 1152 : 864];
+threadgroup float4 tg_buf_v4[(BM == 64) ? 1152 : ((USE_SRC == 0) ? 576 : 864)];
 
 const uint tid = thread_position_in_threadgroup.x;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -29,19 +29,29 @@ if (expert >= nbank[0]) {
 }
 
 threadgroup float* tg_buf = (threadgroup float*)tg_buf_v4;
-threadgroup half* tg_w0 = (threadgroup half*)tg_buf_v4;          // [64][72] (9216 B = 576 float4)
-threadgroup half* tg_s1 = (threadgroup half*)(tg_buf_v4 + 576);  // tg_w1 (USE_SRC==0) or tg_a (USE_SRC!=0)
+threadgroup half* tg_w0 = (threadgroup half*)tg_buf_v4; // [64][72] (9216 B = 576 float4)
+threadgroup half* tg_s1 = (threadgroup half*)(tg_buf_v4 + ((USE_SRC == 0 && BM == 32) ? 0 : 576));
 
 constexpr uint K_SUBS = uint(K) >> 6u;
 constexpr uint RW = nc_bg4_rw_words<RATE>(uint(K));
+constexpr bool USE_FAST32 = (nc_bg4_ksc<RATE>() == 4u);
 
-// Weight decode thread mapping: 32 rows x 4 kq phases -> 2 weight rows per thread (r_base, r_base + 32).
+const size_t first = size_t(expert) * uint(N);
+const device uint* base_s = stream + first * RW;
+
+// KSC=4 fast decode: 2 threads/row (1 row/thread, 32 contiguous weights, compile-time phase).
+const uint fd_row = tid >> 1u;
+const uint fd_hi = tid & 1u;
+const device uint* fd_rp = base_s + size_t(min(ns_tg + fd_row, uint(N) - 1u)) * RW;
+uint fd_prev = 0u;
+threadgroup half4* fd_wdst_a = ((threadgroup half4*)(tg_w0 + fd_row * TG_STRIDE)) + (fd_hi * 8u);
+threadgroup half4* fd_wdst_b = ((threadgroup half4*)(tg_s1 + fd_row * TG_STRIDE)) + (fd_hi * 8u);
+
+// General KSC!=4 decode: 4 threads/row (2 rows/thread, 16 weights/row).
 const uint kq_u = tid & 3u;
 const uint r_base = tid >> 2u;
 const uint c0_u = NC_BG4_C0[kq_u];
 const uint c1_u = NC_BG4_C1[kq_u];
-const size_t first = size_t(expert) * uint(N);
-const device uint* base_s = stream + first * RW;
 const device uint* rp0 = base_s + size_t(min(ns_tg + r_base, uint(N) - 1u)) * RW;
 const device uint* rp1 = base_s + size_t(min(ns_tg + r_base + 32u, uint(N) - 1u)) * RW;
 uint prev0 = 0u, prev1 = 0u;
@@ -50,17 +60,20 @@ const uint sg_m = sg >> 1u;
 const uint sg_n = sg & 1u;
 
 if (USE_SRC == 0) {
-    // Double-buffered tg_w[2][64][72] + direct device simdgroup_load from zero-padded xh.
     threadgroup half4* wdst0_a = ((threadgroup half4*)(tg_w0 + r_base * TG_STRIDE)) + kq_u;
     threadgroup half4* wdst1_a = ((threadgroup half4*)(tg_w0 + (r_base + 32u) * TG_STRIDE)) + kq_u;
     threadgroup half4* wdst0_b = ((threadgroup half4*)(tg_s1 + r_base * TG_STRIDE)) + kq_u;
     threadgroup half4* wdst1_b = ((threadgroup half4*)(tg_s1 + (r_base + 32u) * TG_STRIDE)) + kq_u;
 
-    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, 0u, kq_u, c0_u, c1_u, wdst0_a);
-    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, 0u, kq_u, c0_u, c1_u, wdst1_a);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (BM == 64) {
+        if (USE_FAST32) {
+            nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, 0u, fd_hi, fd_wdst_a);
+        } else {
+            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, 0u, kq_u, c0_u, c1_u, wdst0_a);
+            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, 0u, kq_u, c0_u, c1_u, wdst1_a);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
         const bool sg_act = (sg_m * 32u < tile_live);
         const bool sg_hi_m = (sg_m * 32u + 16u < tile_live);
         const device half* xa_base = xh + size_t(ms + sg_m * 32u) * uint(K);
@@ -75,10 +88,14 @@ if (USE_SRC == 0) {
             const uint cur = s & 1u;
             threadgroup half* cur_w = (cur == 0u) ? tg_w0 : tg_s1;
             if (s + 1u < K_SUBS) {
-                threadgroup half4* nw0 = (cur == 0u) ? wdst0_b : wdst0_a;
-                threadgroup half4* nw1 = (cur == 0u) ? wdst1_b : wdst1_a;
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s + 1u, kq_u, c0_u, c1_u, nw0);
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s + 1u, kq_u, c0_u, c1_u, nw1);
+                if (USE_FAST32) {
+                    nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s + 1u, fd_hi, (cur == 0u) ? fd_wdst_b : fd_wdst_a);
+                } else {
+                    threadgroup half4* nw0 = (cur == 0u) ? wdst0_b : wdst0_a;
+                    threadgroup half4* nw1 = (cur == 0u) ? wdst1_b : wdst1_a;
+                    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s + 1u, kq_u, c0_u, c1_u, nw0);
+                    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s + 1u, kq_u, c0_u, c1_u, nw1);
+                }
             }
             if (sg_act) {
                 const uint k_base = s * 64u;
@@ -125,7 +142,7 @@ if (USE_SRC == 0) {
             }
         }
     } else {
-        // BM == 32
+        // BM == 32, USE_SRC == 0: 9.0 KiB single-buffered tg_w0 for 3 TGs/core occupancy.
         const bool sg_act = (sg_m * 16u < tile_live);
         const device half* xa_base = xh + size_t(ms + sg_m * 16u) * uint(K);
         metal::simdgroup_float8x8 acc[2][4];
@@ -136,14 +153,13 @@ if (USE_SRC == 0) {
                 acc[mi][ni] = metal::simdgroup_float8x8(0.0f);
 
         for (uint s = 0u; s < K_SUBS; ++s) {
-            const uint cur = s & 1u;
-            threadgroup half* cur_w = (cur == 0u) ? tg_w0 : tg_s1;
-            if (s + 1u < K_SUBS) {
-                threadgroup half4* nw0 = (cur == 0u) ? wdst0_b : wdst0_a;
-                threadgroup half4* nw1 = (cur == 0u) ? wdst1_b : wdst1_a;
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s + 1u, kq_u, c0_u, c1_u, nw0);
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s + 1u, kq_u, c0_u, c1_u, nw1);
+            if (USE_FAST32) {
+                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a);
+            } else {
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0_a);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1_a);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg_act) {
                 const uint k_base = s * 64u;
                 #pragma clang loop unroll_count(2)
@@ -154,7 +170,7 @@ if (USE_SRC == 0) {
                     metal::simdgroup_load(af[1], xa_base + 8u * uint(K) + k_base + kk, ulong(K), ulong2(0, 0), false);
                     #pragma clang loop unroll(full)
                     for (uint ni = 0u; ni < 4u; ++ni)
-                        metal::simdgroup_load(bf[ni], cur_w + (sg_n * 32u + ni * 8u) * TG_STRIDE + kk, ulong(TG_STRIDE), ulong2(0, 0), true);
+                        metal::simdgroup_load(bf[ni], tg_w0 + (sg_n * 32u + ni * 8u) * TG_STRIDE + kk, ulong(TG_STRIDE), ulong2(0, 0), true);
                     #pragma clang loop unroll(full)
                     for (uint ni = 0u; ni < 4u; ++ni) {
                         metal::simdgroup_multiply_accumulate(acc[0][ni], af[0], bf[ni], acc[0][ni]);
@@ -197,8 +213,12 @@ if (USE_SRC == 0) {
                 acc[mi][ni] = metal::simdgroup_float8x8(0.0f);
 
         for (uint s = 0u; s < K_SUBS; ++s) {
-            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0);
-            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1);
+            if (USE_FAST32) {
+                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a);
+            } else {
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1);
+            }
             if (ra_valid) {
                 const device uint4* xsrc = (const device uint4*)(x_row_base + s * 64u);
                 adst[0] = xsrc[0]; adst[1] = xsrc[1]; adst[2] = xsrc[2]; adst[3] = xsrc[3];
@@ -251,7 +271,7 @@ if (USE_SRC == 0) {
             }
         }
     } else {
-        // BM == 32
+        // BM == 32, USE_SRC != 0: 13.5 KiB (2 TGs/core).
         const bool sg_act = (sg_m * 16u < tile_live);
         metal::simdgroup_float8x8 acc[2][4];
         #pragma clang loop unroll(full)
@@ -261,8 +281,12 @@ if (USE_SRC == 0) {
                 acc[mi][ni] = metal::simdgroup_float8x8(0.0f);
 
         for (uint s = 0u; s < K_SUBS; ++s) {
-            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0);
-            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1);
+            if (USE_FAST32) {
+                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a);
+            } else {
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1);
+            }
             if (ra_valid) {
                 const device uint4* xsrc = (const device uint4*)(x_row_base + s * 64u);
                 adst[0] = xsrc[0]; adst[1] = xsrc[1];

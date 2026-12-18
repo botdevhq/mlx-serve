@@ -1,8 +1,8 @@
 // Chunked WY parallel prep for Rank-NH Householder GDP linear attention prefill.
-// Writes unit-bounded WY matrices W, K_dec, Q_dec, P in half (2x less bandwidth, 8x finer than BF16)
-// and U in float32 (exact for arbitrary V scale). All exp(G_hi - G_lo) arguments are <= 0.
+// Stages V[M, DV] once into threadgroup memory and computes K*K^T, W=A_bg*K, U=A_beta*V, and P=Q*K^T
+// via hardware simdgroup_float8x8 MMA. Universal M1-M5+ (TG=128, TG mem <= 30.5 KiB for M<=24, DK<=128, DV<=128).
 // Grid: (128, NC, B * H), Threadgroup: (128, 1, 1) (4 simdgroups).
-// Template args: T (bf16/f16/f32), H, DK (<=128, mult of 32), DV, NH (1..3), C (8), M (C * NH <= 24),
+// Template args: T (bf16/f16/f32), H, DK (mult of 32, <=128), DV (mult of 8, <=128), NH (1..3), C (8), M (C*NH <=24),
 //                HAS_LB (0/1). SEQ and NC are read at runtime from q_in_shape[1].
 const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
@@ -15,16 +15,24 @@ const int SEQ = q_in_shape[1];
 const int NC = (SEQ + C - 1) / C;
 
 constexpr int K_PER_LANE = DK / 32;
+constexpr int NK = DK / 8;
+constexpr int NM = M / 8;
+constexpr int NV = DV / 8;
+constexpr int VQ_ELEMS = (M * DV > C * DK) ? (M * DV) : (C * DK);
+
 const float a_exp = metal::precise::exp(float(a_log[h]));
 const float dt_b = float(dt_bias[h]);
 const float q_scale = metal::rsqrt(float(DK));
 const float lb = lb_arr[0];
 
 threadgroup float tg_K[M][DK];
+threadgroup float tg_VQ[VQ_ELEMS];
 threadgroup float tg_A[M][M];
+threadgroup float tg_B[M][M];
 threadgroup float tg_G[M];
 threadgroup float tg_beta[M];
 threadgroup float tg_bg[M];
+threadgroup float tg_out[4][64];
 
 if (sg == 0u && lane < uint(C)) {
     const int t = int(c_idx) * C + int(lane);
@@ -50,64 +58,81 @@ if (sg == 0u && lane < uint(C)) {
 }
 
 for (int idx = int(sg); idx < M; idx += 4) {
-    const int t = int(c_idx) * C + (idx / NH);
+    const int t_loc = idx / NH;
     const int m = idx % NH;
+    const int t = int(c_idx) * C + t_loc;
     if (t < SEQ) {
         const uint64_t k_base = (((uint64_t(b) * uint64_t(SEQ) + uint64_t(t)) * uint64_t(H) + uint64_t(h)) * uint64_t(NH) + uint64_t(m)) * uint64_t(DK);
         float kv[K_PER_LANE];
-        float k_sq = 0.0f;
+        float sq = 0.0f;
         for (int l = 0; l < K_PER_LANE; ++l) {
-            float v = float(k_in[k_base + uint64_t(lane + uint(l) * 32u)]);
+            const float v = float(k_in[k_base + uint64_t(lane + uint(l) * 32u)]);
             kv[l] = v;
-            k_sq = metal::fma(v, v, k_sq);
+            sq = metal::fma(v, v, sq);
         }
-        float inv = metal::rsqrt(simd_sum(k_sq) + 1e-6f);
+        const float inv = metal::rsqrt(simd_sum(sq) + 1e-6f);
         for (int l = 0; l < K_PER_LANE; ++l) {
             tg_K[idx][lane + uint(l) * 32u] = kv[l] * inv;
         }
-    } else {
-        for (int l = 0; l < K_PER_LANE; ++l) {
-            tg_K[idx][lane + uint(l) * 32u] = 0.0f;
+        const uint64_t v_base = (((uint64_t(b) * uint64_t(SEQ) + uint64_t(t)) * uint64_t(H) + uint64_t(h)) * uint64_t(NH) + uint64_t(m)) * uint64_t(DV);
+        for (uint d = lane; d < uint(DV); d += 32u) {
+            tg_VQ[uint(idx) * uint(DV) + d] = float(v_in[v_base + d]);
         }
+    } else {
+        for (int l = 0; l < K_PER_LANE; ++l) tg_K[idx][lane + uint(l) * 32u] = 0.0f;
+        for (uint d = lane; d < uint(DV); d += 32u) tg_VQ[uint(idx) * uint(DV) + d] = 0.0f;
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
+const uint64_t ch_idx = uint64_t(bh) * uint64_t(NC) + uint64_t(c_idx);
 if (tid == 0u) {
-    float acc = 0.0f;
+    float run = 0.0f;
     for (int i = 0; i < M; ++i) {
-        acc += tg_G[i];
-        tg_G[i] = acc;
-        tg_bg[i] = tg_beta[i] * metal::precise::exp(acc);
+        run += tg_G[i];
+        tg_G[i] = run;
+        tg_bg[i] = tg_beta[i] * metal::precise::exp(run);
     }
-    g_end_out[uint64_t(bh) * uint64_t(NC) + uint64_t(c_idx)] = acc;
+    g_end_out[ch_idx] = run;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 const float g_end = tg_G[M - 1];
-const uint64_t ch_idx = uint64_t(bh) * uint64_t(NC) + uint64_t(c_idx);
-
 for (int i = int(sg); i < M; i += 4) {
     const float sc = metal::precise::exp(g_end - tg_G[i]);
     const uint64_t kd_row = (ch_idx * uint64_t(M) + uint64_t(i)) * uint64_t(DK);
-    for (int l = 0; l < K_PER_LANE; ++l) {
-        const uint d = lane + uint(l) * 32u;
-        K_dec_out[kd_row + d] = half(tg_K[i][d] * sc);
+    for (uint d4 = lane * 4u; d4 < uint(DK); d4 += 128u) {
+        const float4 kv = *((const threadgroup float4*)(&tg_K[i][d4])) * sc;
+        *((device half4*)(K_dec_out + kd_row + d4)) = half4(kv);
     }
-    const float bi = tg_beta[i];
-    const float gi = tg_G[i];
-    for (int j = 0; j < M; ++j) {
-        if (j < i) {
-            float dot = 0.0f;
-            for (int l = 0; l < K_PER_LANE; ++l) {
-                const uint d = lane + uint(l) * 32u;
-                dot = metal::fma(tg_K[i][d], tg_K[j][d], dot);
-            }
-            float s = simd_sum(dot);
-            if (lane == 0u) tg_A[i][j] = bi * metal::precise::exp(gi - tg_G[j]) * s;
-        } else if (lane == 0u) {
-            tg_A[i][j] = (i == j) ? 1.0f : 0.0f;
+}
+
+{
+    constexpr int N_TILES = NM * (NM + 1) / 2;
+    for (int tile = int(sg); tile < N_TILES; tile += 4) {
+        int ti = 0;
+        int rem = tile;
+        while (rem > ti) { rem -= (ti + 1); ++ti; }
+        const int tj = rem;
+        metal::simdgroup_float8x8 acc = metal::simdgroup_float8x8(0.0f);
+        for (int kk = 0; kk < NK; ++kk) {
+            metal::simdgroup_float8x8 a, bt;
+            metal::simdgroup_load(a, &tg_K[ti * 8][kk * 8], uint64_t(DK), ulong2(0, 0), false);
+            metal::simdgroup_load(bt, &tg_K[tj * 8][kk * 8], uint64_t(DK), ulong2(0, 0), true);
+            metal::simdgroup_multiply_accumulate(acc, a, bt, acc);
         }
+        metal::simdgroup_store(acc, &tg_A[ti * 8][tj * 8], uint64_t(M));
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint idx = tid; idx < uint(M * M); idx += 128u) {
+    const int i = int(idx) / M;
+    const int j = int(idx) % M;
+    if (j < i) {
+        tg_A[i][j] = tg_beta[i] * metal::precise::exp(tg_G[i] - tg_G[j]) * tg_A[i][j];
+    } else {
+        tg_A[i][j] = (i == j) ? 1.0f : 0.0f;
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -128,34 +153,55 @@ if (sg == 0u) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (int i = int(sg); i < M; i += 4) {
-    float wv[K_PER_LANE];
-    for (int l = 0; l < K_PER_LANE; ++l) wv[l] = 0.0f;
-    for (int j = 0; j <= i; ++j) {
-        const float coef = tg_A[i][j] * tg_bg[j];
-        for (int l = 0; l < K_PER_LANE; ++l) {
-            wv[l] = metal::fma(coef, tg_K[j][lane + uint(l) * 32u], wv[l]);
-        }
-    }
-    const uint64_t w_row = (ch_idx * uint64_t(M) + uint64_t(i)) * uint64_t(DK);
-    for (int l = 0; l < K_PER_LANE; ++l) {
-        W_out[w_row + uint64_t(lane + uint(l) * 32u)] = half(wv[l]);
-    }
-
-    const uint64_t u_row = (ch_idx * uint64_t(M) + uint64_t(i)) * uint64_t(DV);
-    for (uint d = lane; d < uint(DV); d += 32u) {
-        float acc = 0.0f;
-        for (int j = 0; j <= i; ++j) {
-            const int t = int(c_idx) * C + (j / NH);
-            if (t < SEQ) {
-                const int m = j % NH;
-                const uint64_t v_off = (((uint64_t(b) * uint64_t(SEQ) + uint64_t(t)) * uint64_t(H) + uint64_t(h)) * uint64_t(NH) + uint64_t(m)) * uint64_t(DV) + d;
-                acc = metal::fma(tg_A[i][j] * tg_beta[j], float(v_in[v_off]), acc);
-            }
-        }
-        U_out[u_row + d] = acc;
-    }
+for (uint idx = tid; idx < uint(M * M); idx += 128u) {
+    const int i = int(idx) / M;
+    const int j = int(idx) % M;
+    tg_B[i][j] = (j <= i) ? (tg_A[i][j] * tg_bg[j]) : 0.0f;
 }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (int tile = int(sg); tile < NM * NK; tile += 4) {
+    const int ti = tile / NK;
+    const int tk = tile % NK;
+    metal::simdgroup_float8x8 acc = metal::simdgroup_float8x8(0.0f);
+    for (int mm = 0; mm <= ti; ++mm) {
+        metal::simdgroup_float8x8 a, bmat;
+        metal::simdgroup_load(a, &tg_B[ti * 8][mm * 8], uint64_t(M), ulong2(0, 0), false);
+        metal::simdgroup_load(bmat, &tg_K[mm * 8][tk * 8], uint64_t(DK), ulong2(0, 0), false);
+        metal::simdgroup_multiply_accumulate(acc, a, bmat, acc);
+    }
+    metal::simdgroup_store(acc, &tg_out[sg][0], 8ul);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 16u) {
+        const uint r = lane >> 1u;
+        const uint c4 = (lane & 1u) * 4u;
+        const uint64_t w_row = (ch_idx * uint64_t(M) + uint64_t(ti * 8 + int(r))) * uint64_t(DK) + uint64_t(tk * 8) + c4;
+        *((device half4*)(W_out + w_row)) = half4(*((const threadgroup float4*)(&tg_out[sg][r * 8u + c4])));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (uint idx = tid; idx < uint(M * M); idx += 128u) {
+    const int i = int(idx) / M;
+    const int j = int(idx) % M;
+    tg_B[i][j] = (j <= i) ? (tg_A[i][j] * tg_beta[j]) : 0.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (int tile = int(sg); tile < NM * NV; tile += 4) {
+    const int ti = tile / NV;
+    const int tv = tile % NV;
+    metal::simdgroup_float8x8 acc = metal::simdgroup_float8x8(0.0f);
+    for (int mm = 0; mm <= ti; ++mm) {
+        metal::simdgroup_float8x8 a, bmat;
+        metal::simdgroup_load(a, &tg_B[ti * 8][mm * 8], uint64_t(M), ulong2(0, 0), false);
+        metal::simdgroup_load(bmat, &tg_VQ[uint(mm * 8) * uint(DV) + uint(tv * 8)], uint64_t(DV), ulong2(0, 0), false);
+        metal::simdgroup_multiply_accumulate(acc, a, bmat, acc);
+    }
+    metal::simdgroup_store(acc, U_out + (ch_idx * uint64_t(M) + uint64_t(ti * 8)) * uint64_t(DV) + uint64_t(tv * 8), uint64_t(DV));
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
 
 for (int t_loc = int(sg); t_loc < C; t_loc += 4) {
     const int t = int(c_idx) * C + t_loc;
@@ -177,19 +223,34 @@ for (int t_loc = int(sg); t_loc < C; t_loc += 4) {
     const float q_dec_sc = metal::precise::exp(tg_G[s_t]);
     const uint64_t qd_row = (ch_idx * uint64_t(C) + uint64_t(t_loc)) * uint64_t(DK);
     for (int l = 0; l < K_PER_LANE; ++l) {
-        Q_dec_out[qd_row + uint64_t(lane + uint(l) * 32u)] = half(qv[l] * q_dec_sc);
+        const uint d = lane + uint(l) * 32u;
+        tg_VQ[uint(t_loc) * uint(DK) + d] = qv[l];
+        Q_dec_out[qd_row + d] = half(qv[l] * q_dec_sc);
     }
-    const uint64_t p_row = (ch_idx * uint64_t(C) + uint64_t(t_loc)) * uint64_t(M);
-    for (int j = 0; j < M; ++j) {
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (int(sg) < NM) {
+    const int tj = int(sg);
+    metal::simdgroup_float8x8 acc = metal::simdgroup_float8x8(0.0f);
+    for (int kk = 0; kk < NK; ++kk) {
+        metal::simdgroup_float8x8 qm, kt;
+        metal::simdgroup_load(qm, tg_VQ + uint(kk * 8), uint64_t(DK), ulong2(0, 0), false);
+        metal::simdgroup_load(kt, &tg_K[tj * 8][kk * 8], uint64_t(DK), ulong2(0, 0), true);
+        metal::simdgroup_multiply_accumulate(acc, qm, kt, acc);
+    }
+    metal::simdgroup_store(acc, &tg_out[sg][0], 8ul);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = lane; idx < 64u; idx += 32u) {
+        const int t_loc = int(idx >> 3u);
+        const int j = tj * 8 + int(idx & 7u);
+        const int t = int(c_idx) * C + t_loc;
+        const int s_t = t_loc * NH + (NH - 1);
+        const uint64_t p_off = (ch_idx * uint64_t(C) + uint64_t(t_loc)) * uint64_t(M) + uint64_t(j);
         if (j <= s_t && t < SEQ) {
-            float dot = 0.0f;
-            for (int l = 0; l < K_PER_LANE; ++l) {
-                dot = metal::fma(qv[l], tg_K[j][lane + uint(l) * 32u], dot);
-            }
-            float s = simd_sum(dot);
-            if (lane == 0u) P_out[p_row + uint64_t(j)] = half(s * metal::precise::exp(tg_G[s_t] - tg_G[j]));
-        } else if (lane == 0u) {
-            P_out[p_row + uint64_t(j)] = half(0.0h);
+            P_out[p_off] = half(tg_out[sg][idx] * metal::precise::exp(tg_G[s_t] - tg_G[j]));
+        } else {
+            P_out[p_off] = half(0.0h);
         }
     }
 }

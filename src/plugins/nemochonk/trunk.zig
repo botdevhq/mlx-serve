@@ -6,6 +6,7 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const device = @import("../../mlx/device.zig");
 const array = @import("../../mlx/array.zig");
 const log = @import("../../sdk/util/log.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
@@ -213,6 +214,33 @@ pub const Model = struct {
     pub fn mm(m: *const Model, l: *const Linear, x: Array) !Array {
         if (l.s.ctx == null and l.w_nk.ctx != null) {
             if (try kernels.denseLinearDecode(m.s, x, l.w_nk)) |y| return y;
+        }
+        // For MXFP8 decode widths where mlx_quantized_matmul beats scalar mxfp8_qmv serially
+        // (R=3..8 on M5+, R=5..8 on M1-M4), bypass mxfp8_qmv while keeping prefillDqGemm for R > 8.
+        if (l.s.ctx != null and l.mode == .mxfp8 and l.b.ctx == null) {
+            const xsh = mlx.getShape(x);
+            var rows: c_int = 1;
+            if (xsh.len >= 2) {
+                for (xsh[0 .. xsh.len - 1]) |dim| rows *= dim;
+            }
+            const min_qmm: c_int = if (device.naxAvailable()) 3 else 5;
+            if (rows >= min_qmm and rows <= 8) {
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_quantized_matmul(
+                    &out,
+                    x,
+                    l.w,
+                    l.s,
+                    .{ .ctx = null },
+                    true,
+                    mlx.mlx_optional_int.some(@intCast(l.group_size)),
+                    mlx.mlx_optional_int.some(@intCast(l.bits)),
+                    "mxfp8",
+                    m.s,
+                ));
+                return out;
+            }
         }
         return qmatmulBits(x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, m.s);
     }

@@ -448,7 +448,8 @@ pub fn gdpConvSilu(s: Stream, x: Array, conv_state: Array, conv_w: Array) !ConvO
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 3, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ns_shape, 3, dt));
         const gx: c_int = @divTrunc(c_dim + 255, 256) * 256;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, b, 1));
+        const tiles_t: c_int = @divTrunc(seq + 15, 16);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, tiles_t, b));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "C", c_dim));
@@ -1082,6 +1083,9 @@ pub fn sparseMqaAttn(
         if (try prefill_kernels.sparseMqaSplitAttn(s, q, k_cache, v_cache, indices, scale)) |sp_out| {
             return sp_out;
         }
+        if (try prefill_kernels.sparseMqaNaxAttn(s, q, k_cache, v_cache, indices, scale)) |nax_out| {
+            return nax_out;
+        }
         if (sparse_mqa_kernel == null) {
             const ins = [_][*:0]const u8{ "q", "k_cache", "v_cache", "indices", "scale_arr" };
             const outs = [_][*:0]const u8{"out"};
@@ -1290,9 +1294,16 @@ pub fn moeMxfp4Decode(
 
 // ── 9. Exact BF16/F16/F32 weight -> F32 logits LM head (`unemb_logits_in_fp32`) ──
 
+pub fn matvecRowTile(rows: c_int) c_int {
+    if (rows <= 1) return 1;
+    if (rows <= 2) return 2;
+    if (rows <= 4) return 4;
+    return 8;
+}
+
 pub fn matvecTile(rows: c_int, out_dim: c_int, is_lm_head: bool) struct { sn: c_int, tm: c_int } {
     if (is_lm_head and out_dim >= 16384) {
-        return if (rows <= 2) .{ .sn = 4, .tm = 4 } else .{ .sn = 8, .tm = 2 };
+        return if (rows == 2) .{ .sn = 8, .tm = 2 } else .{ .sn = 16, .tm = 2 };
     }
     return .{ .sn = 32, .tm = 1 };
 }
@@ -1328,6 +1339,9 @@ pub fn lmHeadF32(s: Stream, x: Array, w: Array) !Array {
         }
         const xc = try ensureContig(x_cast, s);
         defer _ = mlx.mlx_array_free(xc);
+        var x2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2);
+        try mlx.check(mlx.mlx_reshape(&x2, xc, &[_]c_int{ rows, d }, 2, s));
         const wc = try ensureContig(w, s);
         defer _ = mlx.mlx_array_free(wc);
 
@@ -1337,7 +1351,7 @@ pub fn lmHeadF32(s: Stream, x: Array, w: Array) !Array {
         for (xsh[0 .. xsh.len - 1], 0..) |dim, i| out_sh[i] = dim;
         out_sh[xsh.len - 1] = v;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_sh, xsh.len, .float32));
-        const rt: c_int = @min(rows, 8);
+        const rt: c_int = matvecRowTile(rows);
         const gz: c_int = @divTrunc(rows + rt - 1, rt);
         const tile = matvecTile(rows, v, true);
         const rows_per_tg: c_int = 4 * @divExact(@as(c_int, 32), tile.sn) * tile.tm;
@@ -1347,13 +1361,12 @@ pub fn lmHeadF32(s: Stream, x: Array, w: Array) !Array {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", wdt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", v));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", d));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RT", rt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SN", tile.sn));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TM", tile.tm));
 
         var outs: [1]Array = undefined;
-        try runKernel(lm_head_f32_kernel.?, cfg, &.{ xc, wc }, s, &outs);
+        try runKernel(lm_head_f32_kernel.?, cfg, &.{ x2, wc }, s, &outs);
         return outs[0];
     }
 
@@ -1412,6 +1425,9 @@ pub fn denseLinearDecode(s: Stream, x: Array, w_nk: Array) !?Array {
     var rows: c_int = 1;
     for (xsh[0 .. xsh.len - 1]) |dim| rows *= dim;
     if (rows < 1 or rows > 16) return null;
+    // True-serial benchmarks on both M4 Pro and M5 Ultra show stock mlx_matmul wins for R=2..12
+    // (MTP verify and batched decode c=2..8); keep bit-exact 32-lane FP32 matvec at R=1 and R=13..16.
+    if (rows >= 2 and rows <= 12) return null;
     const wdt = mlx.mlx_array_dtype(w_nk);
     if (wdt != .bfloat16 and wdt != .float16 and wdt != .float32) return null;
     if (mlx.mlx_array_dtype(x) != wdt) return null;
@@ -1423,6 +1439,9 @@ pub fn denseLinearDecode(s: Stream, x: Array, w_nk: Array) !?Array {
     }
     const xc = try ensureContig(x, s);
     defer _ = mlx.mlx_array_free(xc);
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_reshape(&x2, xc, &[_]c_int{ rows, k }, 2, s));
     const wc = try ensureContig(w_nk, s);
     defer _ = mlx.mlx_array_free(wc);
 
@@ -1432,18 +1451,21 @@ pub fn denseLinearDecode(s: Stream, x: Array, w_nk: Array) !?Array {
     for (xsh[0 .. xsh.len - 1], 0..) |dim, i| out_sh[i] = dim;
     out_sh[xsh.len - 1] = n;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_sh, xsh.len, wdt));
-    const rt: c_int = @min(rows, 8);
+    const rt: c_int = matvecRowTile(rows);
     const gz: c_int = @divTrunc(rows + rt - 1, rt);
-    const tg_y: c_int = @divTrunc(n + 3, 4);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, tg_y, gz));
+    const tile = matvecTile(rows, n, false);
+    const rows_per_tg: c_int = 4 * @divExact(@as(c_int, 32), tile.sn) * tile.tm;
+    const n_tg: c_int = @divTrunc(n + rows_per_tg - 1, rows_per_tg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tg * 128, 1, gz));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", wdt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", rows));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RT", rt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SN", tile.sn));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TM", tile.tm));
 
     var outs: [1]Array = undefined;
-    try runKernel(dense_linear_kernel.?, cfg, &.{ xc, wc }, s, &outs);
+    try runKernel(dense_linear_kernel.?, cfg, &.{ x2, wc }, s, &outs);
     return outs[0];
 }

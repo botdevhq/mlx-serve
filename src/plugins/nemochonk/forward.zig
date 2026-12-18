@@ -67,6 +67,14 @@ pub const Slots = struct {
         try ok(self.ops.set_state(self.caches[i], layer, which, ab(value)));
     }
 
+    pub fn stateRows(self: Slots, layer: u32, which: abi.StateSlot, s: Stream) Array {
+        return mx(self.ops.state_rows(self.caches.ptr, @intCast(self.caches.len), layer, which, .{ .ctx = s.ctx }));
+    }
+
+    pub fn setStateRows(self: Slots, layer: u32, which: abi.StateSlot, value: Array, s: Stream) !void {
+        try ok(self.ops.set_state_rows(self.caches.ptr, @intCast(self.caches.len), layer, which, ab(value), .{ .ctx = s.ctx }));
+    }
+
     pub fn evalWith(self: Slots, h: Array, layers: u32) !void {
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -374,48 +382,110 @@ fn gdpMixer(m: *const Model, st: *const Step, x: Array, g: *const trunk.GdpLayer
         );
     } else {
         const n_slots = st.slots.len();
-        const parts = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(parts);
-        for (0..n_slots) |si| {
-            const r0: c_int = @intCast(si);
-            var qkv_i = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qkv_i);
-            var dec_i = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(dec_i);
-            var bet_i = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(bet_i);
-            try mlx.check(mlx.mlx_slice(&qkv_i, qkv, &[_]c_int{ r0, 0 }, 2, &[_]c_int{ r0 + 1, conv_dim }, 2, &[_]c_int{ 1, 1 }, 2, s));
-            try mlx.check(mlx.mlx_slice(&dec_i, decay_raw, &[_]c_int{ r0, 0 }, 2, &[_]c_int{ r0 + 1, n_h }, 2, &[_]c_int{ 1, 1 }, 2, s));
-            try mlx.check(mlx.mlx_slice(&bet_i, beta_raw, &[_]c_int{ r0, 0 }, 2, &[_]c_int{ r0 + 1, n_h * nh }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        const b_cnt: c_int = @intCast(n_slots);
+        const conv_rows = st.slots.stateRows(layer, .conv, s);
+        const ssm_rows = st.slots.stateRows(layer, .ssm, s);
+        if (conv_rows.ctx != null and ssm_rows.ctx != null) {
+            // Single-launch batched GDP conv + recurrence across all B=n_slots (cuts 2*(B-1) launches/layer).
+            defer _ = mlx.mlx_array_free(conv_rows);
+            defer _ = mlx.mlx_array_free(ssm_rows);
+            var qkv_3d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qkv_3d);
+            try mlx.check(mlx.mlx_reshape(&qkv_3d, qkv, &[_]c_int{ b_cnt, 1, conv_dim }, 3, s));
+            const conv_out = try kernels.gdpConvSilu(s, qkv_3d, conv_rows, g.conv_w);
+            defer _ = mlx.mlx_array_free(conv_out.y);
+            defer _ = mlx.mlx_array_free(conv_out.new_state);
+            try st.slots.setStateRows(layer, .conv, conv_out.new_state, s);
 
-            const oi = try gdpSlotRun(
-                s,
-                c,
-                st.slots,
-                si,
-                layer,
-                qkv_i,
-                dec_i,
-                bet_i,
-                g.conv_w,
-                g.a_log,
-                g.dt_bias,
-                1,
-                n_h,
-                dk,
-                dv,
-                nh,
-                k_conv,
-                q_dim,
-                k_dim,
-                conv_dim,
-                dt,
-                false,
-            );
-            defer _ = mlx.mlx_array_free(oi);
-            _ = mlx.mlx_vector_array_append_value(parts, oi);
+            var q_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_sl);
+            var k_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_sl);
+            var v_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v_sl);
+            try mlx.check(mlx.mlx_slice(&q_sl, conv_out.y, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ b_cnt, 1, q_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&k_sl, conv_out.y, &[_]c_int{ 0, 0, q_dim }, 3, &[_]c_int{ b_cnt, 1, q_dim + k_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_slice(&v_sl, conv_out.y, &[_]c_int{ 0, 0, q_dim + k_dim }, 3, &[_]c_int{ b_cnt, 1, conv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+            var q4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q4);
+            var k5 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k5);
+            var v5 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v5);
+            var dec3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(dec3);
+            var bet4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bet4);
+            try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ b_cnt, 1, n_h, dk }, 4, s));
+            try mlx.check(mlx.mlx_reshape(&k5, k_sl, &[_]c_int{ b_cnt, 1, n_h, nh, dk }, 5, s));
+            try mlx.check(mlx.mlx_reshape(&v5, v_sl, &[_]c_int{ b_cnt, 1, n_h, nh, dv }, 5, s));
+            try mlx.check(mlx.mlx_reshape(&dec3, decay_raw, &[_]c_int{ b_cnt, 1, n_h }, 3, s));
+            try mlx.check(mlx.mlx_reshape(&bet4, beta_raw, &[_]c_int{ b_cnt, 1, n_h, nh }, 4, s));
+
+            const rec = try kernels.gdpRecurrence(s, .{
+                .q = q4,
+                .k = k5,
+                .v = v5,
+                .decay = dec3,
+                .beta_logits = bet4,
+                .a_log = g.a_log,
+                .dt_bias = g.dt_bias,
+                .state_in = ssm_rows,
+                .has_lower_bound = c.gdp_has_decay_lower_bound,
+                .lower_bound = c.gdp_decay_lower_bound,
+                .capture = false,
+            });
+            defer _ = mlx.mlx_array_free(rec.o);
+            defer _ = mlx.mlx_array_free(rec.state);
+            try st.slots.setStateRows(layer, .ssm, rec.state, s);
+            try mlx.check(mlx.mlx_reshape(&o_all, rec.o, &[_]c_int{ b_cnt, n_h, dv }, 3, s));
+        } else {
+            if (conv_rows.ctx != null) _ = mlx.mlx_array_free(conv_rows);
+            if (ssm_rows.ctx != null) _ = mlx.mlx_array_free(ssm_rows);
+            const parts = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(parts);
+            for (0..n_slots) |si| {
+                const r0: c_int = @intCast(si);
+                var qkv_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qkv_i);
+                var dec_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(dec_i);
+                var bet_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bet_i);
+                try mlx.check(mlx.mlx_slice(&qkv_i, qkv, &[_]c_int{ r0, 0 }, 2, &[_]c_int{ r0 + 1, conv_dim }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                try mlx.check(mlx.mlx_slice(&dec_i, decay_raw, &[_]c_int{ r0, 0 }, 2, &[_]c_int{ r0 + 1, n_h }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                try mlx.check(mlx.mlx_slice(&bet_i, beta_raw, &[_]c_int{ r0, 0 }, 2, &[_]c_int{ r0 + 1, n_h * nh }, 2, &[_]c_int{ 1, 1 }, 2, s));
+
+                const oi = try gdpSlotRun(
+                    s,
+                    c,
+                    st.slots,
+                    si,
+                    layer,
+                    qkv_i,
+                    dec_i,
+                    bet_i,
+                    g.conv_w,
+                    g.a_log,
+                    g.dt_bias,
+                    1,
+                    n_h,
+                    dk,
+                    dv,
+                    nh,
+                    k_conv,
+                    q_dim,
+                    k_dim,
+                    conv_dim,
+                    dt,
+                    false,
+                );
+                defer _ = mlx.mlx_array_free(oi);
+                _ = mlx.mlx_vector_array_append_value(parts, oi);
+            }
+            try mlx.check(mlx.mlx_concatenate_axis(&o_all, parts, 0, s));
         }
-        try mlx.check(mlx.mlx_concatenate_axis(&o_all, parts, 0, s));
     }
 
     // Mamba2 gated group RMSNorm (`norm_before_gate = False`): norm(o * silu(gate)) * o_norm.
@@ -922,6 +992,10 @@ fn dsaSelectTopKChunk(
             scores = masked;
         }
         try mlx.check(mlx.mlx_negative(&neg_scores, scores, s));
+    }
+
+    if (try prefill_kernels.dsaTopKSelect(s, neg_scores, past_q, topk)) |fast_top| {
+        return fast_top;
     }
 
     var sorted_u = mlx.mlx_array_new();

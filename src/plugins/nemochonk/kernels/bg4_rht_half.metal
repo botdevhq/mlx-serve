@@ -1,8 +1,8 @@
 // NemoChonk BG4v3 fused [optional clamped_relu2(round_mid=1)] + sign + RHT-256/1024 + per-row dynamic
 // power-of-2 FP16 scaling with optional zero-padded tail rows for double-buffered simd_qmm.
-// TG = (128, 1, 1), 16 B TG mem for ROT=256, 4112 B TG mem for ROT=1024. Zero NAX / zero if-constexpr.
+// TG = (NSG * 32, 1, 1) with NSG in {4, 8}. Max TG mem: 32 B for ROT=256, 4128 B for ROT=1024. Zero NAX / zero if-constexpr.
 
-threadgroup float tg_max[4];
+threadgroup float tg_max[NSG];
 threadgroup float tg_tmp[ROT == 1024 ? 1024 : 1];
 
 const uint p = threadgroup_position_in_grid.y;
@@ -10,10 +10,11 @@ const uint tid = thread_position_in_threadgroup.x;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint m_live = meta[0];
+constexpr uint TG = uint(NSG) * 32u;
 
 if (p >= m_live) {
     device uint4* dst = (device uint4*)(xh + size_t(p) * uint(K));
-    for (uint i = tid; i < (uint(K) >> 3u); i += 128u) dst[i] = uint4(0u);
+    for (uint i = tid; i < (uint(K) >> 3u); i += TG) dst[i] = uint4(0u);
     if (tid == 0u) ascale[p] = 0.0f;
     return;
 }
@@ -24,30 +25,34 @@ const float inv_clamp = params[1];
 
 if (ROT == 256) {
     constexpr uint NB = uint(K) >> 8u;
-    constexpr uint NT = (NB + 3u) >> 2u;
+    constexpr uint NT = (NB + uint(NSG) - 1u) / uint(NSG);
     float buf[NT][8];
     float lmax = 0.0f;
 
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < NT; ++t) {
-        const uint b = sg + t * 4u;
+        const uint b = sg + t * uint(NSG);
         if (b < NB) {
             const uint k0 = (b << 8u) + (lane << 3u);
-            const float4 x0 = float4(*(const device vec<T, 4>*)(x + row_off + k0));
-            const float4 x1 = float4(*(const device vec<T, 4>*)(x + row_off + k0 + 4u));
-            const float4 s0 = *(const device float4*)(signs + k0);
-            const float4 s1 = *(const device float4*)(signs + k0 + 4u);
+            const float4 x0 = float4(float(x[row_off + k0]), float(x[row_off + k0 + 1u]), float(x[row_off + k0 + 2u]), float(x[row_off + k0 + 3u]));
+            const float4 x1 = float4(float(x[row_off + k0 + 4u]), float(x[row_off + k0 + 5u]), float(x[row_off + k0 + 6u]), float(x[row_off + k0 + 7u]));
+            const float4 s0 = float4(signs[k0], signs[k0 + 1u], signs[k0 + 2u], signs[k0 + 3u]);
+            const float4 s1 = float4(signs[k0 + 4u], signs[k0 + 5u], signs[k0 + 6u], signs[k0 + 7u]);
             float raw[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
             float sgv[8] = { s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w };
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < 8u; ++j) {
                 float val = raw[j];
                 if (ACT != 0) {
-                    const float z = val * inv_clamp;
-                    const float th = (z > 20.0f) ? 1.0f : ((z < -20.0f) ? -1.0f : metal::precise::tanh(z));
-                    const float c = float(T(clamp_scale * th));
-                    const float r = (c > 0.0f || isnan(c)) ? c : 0.0f;
-                    val = float(T(r * r));
+                    if (val <= 0.0f) {
+                        val = 0.0f;
+                    } else {
+                        const float z = val * inv_clamp;
+                        const float th = (z > 20.0f) ? 1.0f : metal::precise::tanh(z);
+                        const float c = float(T(clamp_scale * th));
+                        const float r = (c > 0.0f || isnan(c)) ? c : 0.0f;
+                        val = float(T(r * r));
+                    }
                 }
                 buf[t][j] = val * sgv[j];
             }
@@ -79,7 +84,9 @@ if (ROT == 256) {
     const float smax = simd_max(lmax);
     if (lane == 0u) tg_max[sg] = smax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float rmax = max(max(tg_max[0], tg_max[1]), max(tg_max[2], tg_max[3]));
+    float rmax = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < uint(NSG); ++i) rmax = max(rmax, tg_max[i]);
     const float scaled_max = max(rmax * (1.0f / 16.0f), 1.0e-30f);
     const int raw_exp = int((as_type<uint>(scaled_max) >> 23u) & 0xFFu) - 127;
     const int s_exp = max(raw_exp - 8, -118);
@@ -89,7 +96,7 @@ if (ROT == 256) {
 
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < NT; ++t) {
-        const uint b = sg + t * 4u;
+        const uint b = sg + t * uint(NSG);
         if (b < NB) {
             const uint k0 = (b << 8u) + (lane << 3u);
             const half4 h0 = half4(
@@ -107,7 +114,7 @@ if (ROT == 256) {
         }
     }
 } else {
-    // ROT == 1024
+    // ROT == 1024 (launched with NSG == 4, TG == 128)
     constexpr uint NB = uint(K) >> 10u;
     float buf[NB > 0u ? NB : 1u][8];
     float lmax = 0.0f;
@@ -117,10 +124,10 @@ if (ROT == 256) {
     for (uint b = 0u; b < NB; ++b) {
         const uint col = b << 10u;
         const uint k0 = col + 8u * tid;
-        const float4 x0 = float4(*(const device vec<T, 4>*)(x + row_off + k0));
-        const float4 x1 = float4(*(const device vec<T, 4>*)(x + row_off + k0 + 4u));
-        const float4 s0 = *(const device float4*)(signs + k0);
-        const float4 s1 = *(const device float4*)(signs + k0 + 4u);
+        const float4 x0 = float4(float(x[row_off + k0]), float(x[row_off + k0 + 1u]), float(x[row_off + k0 + 2u]), float(x[row_off + k0 + 3u]));
+        const float4 x1 = float4(float(x[row_off + k0 + 4u]), float(x[row_off + k0 + 5u]), float(x[row_off + k0 + 6u]), float(x[row_off + k0 + 7u]));
+        const float4 s0 = float4(signs[k0], signs[k0 + 1u], signs[k0 + 2u], signs[k0 + 3u]);
+        const float4 s1 = float4(signs[k0 + 4u], signs[k0 + 5u], signs[k0 + 6u], signs[k0 + 7u]);
         float raw[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
         float sgv[8] = { s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w };
         float v[8];
@@ -128,11 +135,15 @@ if (ROT == 256) {
         for (uint j = 0u; j < 8u; ++j) {
             float val = raw[j];
             if (ACT != 0) {
-                const float z = val * inv_clamp;
-                const float th = (z > 20.0f) ? 1.0f : ((z < -20.0f) ? -1.0f : metal::precise::tanh(z));
-                const float c = float(T(clamp_scale * th));
-                const float r = (c > 0.0f || isnan(c)) ? c : 0.0f;
-                val = float(T(r * r));
+                if (val <= 0.0f) {
+                    val = 0.0f;
+                } else {
+                    const float z = val * inv_clamp;
+                    const float th = (z > 20.0f) ? 1.0f : metal::precise::tanh(z);
+                    const float c = float(T(clamp_scale * th));
+                    const float r = (c > 0.0f || isnan(c)) ? c : 0.0f;
+                    val = float(T(r * r));
+                }
             }
             v[j] = val * sgv[j];
         }
@@ -174,7 +185,9 @@ if (ROT == 256) {
     const float smax = simd_max(lmax);
     if (lane == 0u) tg_max[sg] = smax;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float rmax = max(max(tg_max[0], tg_max[1]), max(tg_max[2], tg_max[3]));
+    float rmax = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < uint(NSG); ++i) rmax = max(rmax, tg_max[i]);
     const float scaled_max = max(rmax * (1.0f / 32.0f), 1.0e-30f);
     const int raw_exp = int((as_type<uint>(scaled_max) >> 23u) & 0xFFu) - 127;
     const int s_exp = max(raw_exp - 8, -118);

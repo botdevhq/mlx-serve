@@ -13,7 +13,7 @@ const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 
 if (gy == 0u) {
-    const uint pairs = uint(PAIRS);
+    const uint pairs = uint(inds_shape[0]);
     const uint stride = uint(BM + 2);
     if (tid == 0u) atomic_store_explicit(&tg_cnt, 0u, memory_order_relaxed);
     for (uint p = tid; p < pairs; p += 128u) {

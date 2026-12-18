@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const device = @import("../../mlx/device.zig");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 
 const Array = mlx.mlx_array;
@@ -13,8 +14,12 @@ const Stream = mlx.mlx_stream;
 pub const GDP_WY_PREP_SOURCE = kernelSource("plugins/nemochonk/kernels/gdp_wy_prep.metal");
 pub const GDP_WY_SCAN_SOURCE = kernelSource("plugins/nemochonk/kernels/gdp_wy_scan.metal");
 pub const DSA_INDEXER_SCORE_SOURCE = kernelSource("plugins/nemochonk/kernels/dsa_indexer_score.metal");
+pub const DSA_INDEXER_SCORE_NAX_SOURCE = kernelSource("plugins/nemochonk/kernels/dsa_indexer_score_nax.metal");
+pub const DSA_TOPK_SELECT_SOURCE = kernelSource("plugins/nemochonk/kernels/dsa_topk_select.metal");
 pub const SPARSE_MQA_SPLIT_SOURCE = kernelSource("plugins/nemochonk/kernels/sparse_mqa_split.metal");
+pub const SPARSE_MQA_NAX_SOURCE = kernelSource("plugins/nemochonk/kernels/sparse_mqa_attn_nax.metal");
 pub const MOE_ROUTER_TOPK_SOURCE = kernelSource("plugins/nemochonk/kernels/moe_router_topk.metal");
+pub const NAX_HEADER_SOURCE = kernelSource("plugins/nemochonk/kernels/nax_header.metal");
 pub const SIMDGROUP_MATRIX_HEADER = "#include <metal_simdgroup_matrix>\n";
 
 const WY_CHUNK: c_int = 8;
@@ -23,7 +28,10 @@ const WY_MAX_SLICE: c_int = 4096;
 var wy_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var wy_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var dsa_idx_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var dsa_idx_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var dsa_topk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var sparse_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sparse_mqa_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var router_topk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn makeKernel(
@@ -113,7 +121,7 @@ fn gdpWySlice(
         const outs = [_][*:0]const u8{
             "W_out", "U_out", "K_dec_out", "Q_dec_out", "P_out", "g_end_out",
         };
-        wy_prep_kernel = try makeKernel("mlxserve_nemochonk_gdp_wy_prep", &ins, &outs, GDP_WY_PREP_SOURCE, "");
+        wy_prep_kernel = try makeKernel("mlxserve_nemochonk_gdp_wy_prep", &ins, &outs, GDP_WY_PREP_SOURCE, SIMDGROUP_MATRIX_HEADER);
     }
     if (wy_scan_kernel == null) {
         const ins = [_][*:0]const u8{
@@ -230,7 +238,7 @@ pub fn gdpWyPrefill(
     const dv = vsh[4];
     const dt = mlx.mlx_array_dtype(q);
     if (b <= 0 or seq < 64 or h <= 0 or nh < 1 or nh > 3) return null;
-    if (dk < 32 or dk > 128 or @rem(dk, 32) != 0 or dv < 8 or @rem(dv, 8) != 0) return null;
+    if (dk < 32 or dk > 128 or @rem(dk, 32) != 0 or dv < 8 or dv > 128 or @rem(dv, 8) != 0) return null;
     if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
 
     const max_slice: c_int = if (h >= 32) 2048 else WY_MAX_SLICE;
@@ -305,12 +313,6 @@ pub fn dsaIndexerNegScores(
     if (dt != mlx.mlx_array_dtype(k_cache)) return null;
     if (dt != .bfloat16 and dt != .float16 and dt != .float32) return null;
 
-    if (dsa_idx_kernel == null) {
-        const ins = [_][*:0]const u8{ "iq", "iw", "k_cache", "params" };
-        const outs = [_][*:0]const u8{"neg_scores"};
-        dsa_idx_kernel = try makeKernel("mlxserve_nemochonk_dsa_indexer", &ins, &outs, DSA_INDEXER_SCORE_SOURCE, SIMDGROUP_MATRIX_HEADER);
-    }
-
     const iqc = try ensureContig(iq, s);
     defer _ = mlx.mlx_array_free(iqc);
     var iwf = mlx.mlx_array_new();
@@ -328,6 +330,48 @@ pub fn dsaIndexerNegScores(
     const pvals = [_]i32{ @intCast(past), @intCast(t_kv) };
     const p_arr = mlx.mlx_array_new_data(&pvals, &[_]c_int{2}, 1, .int32);
     defer _ = mlx.mlx_array_free(p_arr);
+
+    // M5/M6 NAX fast path: loads MQA k_cache once across all IH heads using BF16/F16 tensor ops.
+    if (device.naxAvailable() and (dt == .bfloat16 or dt == .float16) and
+        @rem(ihd, 32) == 0 and ihd <= 128 and @rem(hd, 4) == 0 and @rem(k_stride, 4) == 0)
+    {
+        if (dsa_idx_nax_kernel == null) {
+            const ins = [_][*:0]const u8{ "iq", "iw", "k_cache", "params" };
+            const outs = [_][*:0]const u8{"neg_scores"};
+            dsa_idx_nax_kernel = try makeKernel("mlxserve_nemochonk_dsa_indexer_nax", &ins, &outs, DSA_INDEXER_SCORE_NAX_SOURCE, NAX_HEADER_SOURCE);
+        }
+        const bm: c_int = 64;
+        const bn: c_int = 64;
+        const dk: c_int = 32;
+        const tgn: c_int = @divExact(bm, 16) * @divExact(bn, 32) * 32;
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const o_sh = [_]c_int{ q_len, t_kv };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &o_sh, 2, .float32));
+        const gx = @divTrunc(t_kv + bn - 1, bn) * tgn;
+        const gy = @divTrunc(q_len + bm - 1, bm);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, gy, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tgn, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+        inline for (.{
+            .{ "IH", ih },
+            .{ "IHD", ihd },
+            .{ "HD", hd },
+            .{ "K_STRIDE", k_stride },
+            .{ "BM", bm },
+            .{ "BN", bn },
+            .{ "DK", dk },
+        }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+        var outs: [1]Array = undefined;
+        try runKernel(dsa_idx_nax_kernel.?, cfg, &.{ iqc, iwc, kc, p_arr }, s, &outs);
+        return outs[0];
+    }
+
+    if (dsa_idx_kernel == null) {
+        const ins = [_][*:0]const u8{ "iq", "iw", "k_cache", "params" };
+        const outs = [_][*:0]const u8{"neg_scores"};
+        dsa_idx_kernel = try makeKernel("mlxserve_nemochonk_dsa_indexer", &ins, &outs, DSA_INDEXER_SCORE_SOURCE, SIMDGROUP_MATRIX_HEADER);
+    }
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -347,6 +391,114 @@ pub fn dsaIndexerNegScores(
 
     var outs: [1]Array = undefined;
     try runKernel(dsa_idx_kernel.?, cfg, &.{ iqc, iwc, kc, p_arr }, s, &outs);
+    return outs[0];
+}
+
+/// Exact O(N) 8-banked radix top-k selection on negated DSA scores `[Q, T_KV]` (f32), returning `[Q, topk]` int32
+/// indices in ascending order with causal `-1` padding for rows with fewer than `topk` valid keys.
+pub fn dsaTopKSelect(
+    s: Stream,
+    neg_scores: Array, // [Q, T_KV] f32
+    past: c_int,
+    topk: c_int,
+) !?Array {
+    if (!mlx.streamIsGpu(s)) return null;
+    const sh = mlx.getShape(neg_scores);
+    if (sh.len != 2) return null;
+    const q_len = sh[0];
+    const t_kv = sh[1];
+    if (q_len <= 0 or t_kv <= 0 or topk <= 0) return null;
+    if (mlx.mlx_array_dtype(neg_scores) != .float32) return null;
+
+    if (dsa_topk_kernel == null) {
+        const ins = [_][*:0]const u8{ "neg_scores", "params" };
+        const outs = [_][*:0]const u8{"out"};
+        dsa_topk_kernel = try makeKernel("mlxserve_nemochonk_dsa_topk_select", &ins, &outs, DSA_TOPK_SELECT_SOURCE, "");
+    }
+
+    const nsc = try ensureContig(neg_scores, s);
+    defer _ = mlx.mlx_array_free(nsc);
+    const pvals = [_]i32{ @intCast(past), @intCast(t_kv) };
+    const p_arr = mlx.mlx_array_new_data(&pvals, &[_]c_int{2}, 1, .int32);
+    defer _ = mlx.mlx_array_free(p_arr);
+
+    const tg: c_int = 256;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const o_sh = [_]c_int{ q_len, topk };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &o_sh, 2, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, q_len, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", topk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg));
+
+    var outs: [1]Array = undefined;
+    try runKernel(dsa_topk_kernel.?, cfg, &.{ nsc, p_arr }, s, &outs);
+    return outs[0];
+}
+
+/// M5/M6 NAX Flash Sparse MQA attention for prefill (`S >= 16, HD == 256, H % 16 == 0, bf16/f16`).
+pub fn sparseMqaNaxAttn(
+    s: Stream,
+    q: Array, // [S, H, HD]
+    k_cache: Array, // [T_KV, K_STRIDE]
+    v_cache: Array, // [T_KV, HD]
+    indices: Array, // [S, TOPK] int32
+    scale: f32,
+) !?Array {
+    if (!mlx.streamIsGpu(s) or !device.naxAvailable()) return null;
+    const qsh = mlx.getShape(q);
+    const ksh = mlx.getShape(k_cache);
+    const ish = mlx.getShape(indices);
+    if (qsh.len != 3 or ksh.len != 2 or ish.len != 2) return null;
+    const seq = qsh[0];
+    const h = qsh[1];
+    const hd = qsh[2];
+    const k_stride = ksh[1];
+    const topk = ish[1];
+    const dt = mlx.mlx_array_dtype(q);
+    if (seq < 16 or hd != 256 or h <= 0 or @rem(h, 16) != 0 or @rem(k_stride, 4) != 0 or topk <= 0) return null;
+    if (dt != .bfloat16 and dt != .float16) return null;
+    if (mlx.mlx_array_dtype(k_cache) != dt or mlx.mlx_array_dtype(v_cache) != dt) return null;
+
+    if (sparse_mqa_nax_kernel == null) {
+        const ins = [_][*:0]const u8{ "q", "k_cache", "v_cache", "indices", "scale_arr" };
+        const outs = [_][*:0]const u8{"out"};
+        sparse_mqa_nax_kernel = try makeKernel("mlxserve_nemochonk_sparse_mqa_nax", &ins, &outs, SPARSE_MQA_NAX_SOURCE, NAX_HEADER_SOURCE);
+    }
+
+    const qc = try ensureContig(q, s);
+    defer _ = mlx.mlx_array_free(qc);
+    const kc = try ensureContig(k_cache, s);
+    defer _ = mlx.mlx_array_free(kc);
+    const vc = try ensureContig(v_cache, s);
+    defer _ = mlx.mlx_array_free(vc);
+    const ic = try ensureContig(indices, s);
+    defer _ = mlx.mlx_array_free(ic);
+    const sc_arr = mlx.mlx_array_new_data(&scale, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(sc_arr);
+
+    const n_hg: c_int = @divExact(h, 16);
+    const hgn: c_int = if (@rem(n_hg, 2) == 0) 2 else 1;
+    const tg: c_int = 4 * hgn * 32;
+    const gx: c_int = @divExact(n_hg, hgn) * tg;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, qsh.ptr, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, seq, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    inline for (.{
+        .{ "H", h },
+        .{ "HD", hd },
+        .{ "K_STRIDE", k_stride },
+        .{ "TOPK", topk },
+        .{ "HGN", hgn },
+    }) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+
+    var outs: [1]Array = undefined;
+    try runKernel(sparse_mqa_nax_kernel.?, cfg, &.{ qc, kc, vc, ic, sc_arr }, s, &outs);
     return outs[0];
 }
 
@@ -931,5 +1083,138 @@ test "nemochonk prefill_kernels: Flash 422B widths (H_gdp=40, IH=8, H=32 NSG=16)
         defer _ = mlx.mlx_array_free(ref);
         try std.testing.expect((try maxAbsDiff(got_split, ref, s)) < 2e-2);
         try std.testing.expect((try maxAbsDiff(got_full, ref, s)) < 2e-2);
+    }
+
+    // 4. Exact O(N) radix top-k selector (causal n_valid < topk, ties, general n_valid > topk)
+    {
+        const q_len: usize = 6;
+        const t_kv: usize = 512;
+        const topk: usize = 64;
+        const past: c_int = 61;
+        var ns_buf: [q_len * t_kv]f32 = undefined;
+        for (0..q_len) |qi| {
+            const max_kv = @as(usize, @intCast(past)) + qi;
+            for (0..t_kv) |ki| {
+                const idx = qi * t_kv + ki;
+                if (ki > max_kv) {
+                    ns_buf[idx] = std.math.inf(f32);
+                } else if (qi == 4 and ki < 20) {
+                    ns_buf[idx] = -0.5;
+                } else {
+                    ns_buf[idx] = -(rnd.float(f32) * 10.0 - 2.0);
+                }
+            }
+        }
+        const ns_arr = mlx.mlx_array_new_data(&ns_buf, &.{ @intCast(q_len), @intCast(t_kv) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(ns_arr);
+        const got = (try dsaTopKSelect(s, ns_arr, past, @intCast(topk))).?;
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(got));
+        const gp = mlx.mlx_array_data_int32(got).?;
+
+        for (0..q_len) |qi| {
+            const n_valid = @min(t_kv, @as(usize, @intCast(past)) + qi + 1);
+            if (n_valid <= topk) {
+                for (0..topk) |j| {
+                    const want: i32 = if (j < n_valid) @intCast(j) else -1;
+                    try std.testing.expectEqual(want, gp[qi * topk + j]);
+                }
+            } else {
+                var ref_scores: [t_kv]f32 = undefined;
+                for (0..n_valid) |ki| ref_scores[ki] = -ns_buf[qi * t_kv + ki];
+                std.mem.sort(f32, ref_scores[0..n_valid], {}, std.sort.desc(f32));
+                const kth = ref_scores[topk - 1];
+                var prev: i32 = -1;
+                var gt_cnt: usize = 0;
+                for (0..topk) |j| {
+                    const idx = gp[qi * topk + j];
+                    try std.testing.expect(idx > prev and idx < @as(i32, @intCast(n_valid)));
+                    prev = idx;
+                    const sc = -ns_buf[qi * t_kv + @as(usize, @intCast(idx))];
+                    try std.testing.expect(sc >= kth);
+                    if (sc > kth) gt_cnt += 1;
+                }
+                var ref_gt: usize = 0;
+                for (0..n_valid) |ki| if (-ns_buf[qi * t_kv + ki] > kth) {
+                    ref_gt += 1;
+                };
+                try std.testing.expectEqual(ref_gt, gt_cnt);
+            }
+        }
+    }
+
+    // 5. NAX Flash Sparse MQA attention (S=20, H=32, HD=256, TOPK=320 with masked -1 tail) vs CPU reference
+    if (device.naxAvailable()) {
+        const seq_n: c_int = 20;
+        const q = try randArray(rnd, &.{ seq_n, 32, 256 }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(q);
+        const kc = try randArray(rnd, &.{ 400, 384 }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(kc);
+        const vc = try randArray(rnd, &.{ 400, 256 }, .bfloat16, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(vc);
+        var idx_buf: [20 * 320]i32 = undefined;
+        for (0..20) |r| {
+            const live: usize = if (r == 0) 1 else if (r == 1) 17 else 290;
+            for (0..320) |k| {
+                idx_buf[r * 320 + k] = if (k < live) @intCast((k + r * 19) % 400) else -1;
+            }
+        }
+        const inds = mlx.mlx_array_new_data(&idx_buf, &.{ seq_n, 320 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(inds);
+        const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+        const got_nax = (try sparseMqaNaxAttn(s, q, kc, vc, inds, scale)).?;
+        defer _ = mlx.mlx_array_free(got_nax);
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        const ref = try nk.sparseMqaAttn(cpu, q, kc, vc, inds, scale);
+        defer _ = mlx.mlx_array_free(ref);
+        try std.testing.expect((try maxAbsDiff(got_nax, ref, s)) < 2e-2);
+    }
+}
+
+test "nemochonk prefill_kernels: moeRouterTopk sanitizes NaN and -Inf logits" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const rows: usize = 4;
+    const e_cnt: usize = 512;
+    const topk: usize = 10;
+    var lbuf: [rows * e_cnt]f32 = undefined;
+    const nan_v = std.math.nan(f32);
+    const ninf_v = -std.math.inf(f32);
+    const pinf_v = std.math.inf(f32);
+    // Row 0: all NaN; Row 1: all -Inf; Row 2: mixed NaN, -Inf, +Inf, and 3 finite values; Row 3: all -Inf with finite bias
+    for (0..e_cnt) |e| {
+        lbuf[0 * e_cnt + e] = nan_v;
+        lbuf[1 * e_cnt + e] = ninf_v;
+        lbuf[2 * e_cnt + e] = if (e == 7) 2.5 else if (e == 130) -1.0 else if (e == 400) 0.5 else if (e % 3 == 0) nan_v else if (e % 3 == 1) ninf_v else pinf_v;
+        lbuf[3 * e_cnt + e] = if (e % 2 == 0) ninf_v else nan_v;
+    }
+    var bbuf: [e_cnt]f32 = undefined;
+    for (0..e_cnt) |e| bbuf[e] = if (e == 5) nan_v else 0.01 * @as(f32, @floatFromInt(e % 17));
+
+    const logits = mlx.mlx_array_new_data(&lbuf, &.{ @intCast(rows), @intCast(e_cnt) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const biases = mlx.mlx_array_new_data(&bbuf, &.{@intCast(e_cnt)}, 1, .float32);
+    defer _ = mlx.mlx_array_free(biases);
+
+    for ([_]bool{ false, true }) |logit_sp| {
+        const got = (try moeRouterTopk(s, logits, biases, @intCast(topk), 3.16, logit_sp)).?;
+        defer _ = mlx.mlx_array_free(got.inds);
+        defer _ = mlx.mlx_array_free(got.weights);
+        try mlx.check(mlx.mlx_array_eval(got.inds));
+        try mlx.check(mlx.mlx_array_eval(got.weights));
+        const gi = mlx.mlx_array_data_uint32(got.inds).?;
+        const gw = mlx.mlx_array_data_float32(got.weights).?;
+        for (0..rows) |r| {
+            var seen: [e_cnt]bool = @splat(false);
+            for (0..topk) |k| {
+                const eid = gi[r * topk + k];
+                const wt = gw[r * topk + k];
+                try std.testing.expect(eid < e_cnt);
+                try std.testing.expect(!seen[eid]);
+                seen[eid] = true;
+                try std.testing.expect(std.math.isFinite(wt));
+            }
+        }
     }
 }

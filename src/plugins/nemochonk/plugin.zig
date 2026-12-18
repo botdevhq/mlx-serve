@@ -8,6 +8,7 @@ const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
+const sdk_bill = @import("../../sdk/bill/prefill.zig");
 pub const config = @import("config.zig");
 pub const kernels = @import("kernels.zig");
 pub const prefill_kernels = @import("prefill_kernels.zig");
@@ -31,6 +32,7 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = &layout },
     .weights = &.{ .resident_bytes = &residentBytes },
     .spec = &.{ .trunk_weight = &trunk.trunkWeight, .head = &head.hooks },
+    .passes = &.{ .widest = &passWidest, .chunk = &passChunk },
 };
 
 const Verdict = abi.Verdict;
@@ -58,11 +60,66 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
     return n;
 }
 
+fn attnKeys(p: *const abi.Parsed, seq: u64) callconv(.c) u64 {
+    const c = config.of(p);
+    return @min(seq, c.dsa_topk);
+}
+
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
+    const c = config.of(p);
+    const fwd_rows: u64 = @min(@as(u64, chunk), @max(seq, 1));
+    const eff_kv_bits: u64 = if (kv_bits == 0) 16 else kv_bits;
+    const kv_bytes: u64 = (seq -| warm) * sdk_bill.kvBytesPerTokenAtBits(c.kvBytesPerToken(), eff_kv_bits);
+    const ssm_bytes: u64 = c.ssmCheckpointBytes();
+
+    const held_per_tok: u64 = 2 * @as(u64, c.num_residual_streams) * c.hidden_size * 2;
+    const gdp_in_dim: u64 = if (c.gdpLayerCount() > 0)
+        @as(u64, c.gdp_n_heads) * (@as(u64, c.gdp_qk_head_dim) + (@as(u64, c.gdp_qk_head_dim) + c.gdp_v_head_dim) * c.gdp_num_householder + 1 + c.gdp_num_householder + c.gdp_v_head_dim)
+    else
+        0;
+    const gdp_per_tok: u64 = 4 * gdp_in_dim * 2;
+    const dsa_per_tok: u64 = if (c.attnLayerCount() > 0)
+        @as(u64, c.num_attention_heads) * c.head_dim * 4 + @as(u64, c.dsa_topk) * 4
+    else
+        0;
+    const moe_per_tok: u64 = if (c.has_moe) blk: {
+        const topk: u64 = @max(@as(u64, c.num_experts_per_tok), 1);
+        const u: u64 = c.moe_intermediate_size;
+        const l: u64 = if (c.moe_latent_size > 0) c.moe_latent_size else c.hidden_size;
+        const shared: u64 = @as(u64, c.num_shared_experts) * u * 4;
+        break :blk shared + topk * (u * 3 + l * 4);
+    } else @as(u64, c.intermediate_size) * 6;
+    const per_tok: u64 = held_per_tok + 2 * (@max(gdp_per_tok, dsa_per_tok) + moe_per_tok);
+    // DSA indexer sub-chunks neg_scores to <= 64 MiB + sort/topk scratch.
+    const dsa_cap: u64 = if (c.attnLayerCount() > 0) 128 * 1024 * 1024 else 0;
+    const gross: u64 = kv_bytes + ssm_bytes + fwd_rows * per_tok + dsa_cap + sdk_bill.PREFILL_RUNTIME_FLOOR_BYTES;
+    return gross * 5 / 4;
+}
+
+fn passWidest(p: *const abi.Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
+    _ = ladder;
+    if (explicit > 0) return explicit;
+    const rungs = [_]u32{ 4096, 2048, 1024, 512 };
+    for (rungs) |w| {
+        const capped: u32 = @intCast(@min(@as(u64, w), @max(context, 1)));
+        if (prefillBytes(p, capped, capped, 0, 0) <= budget) return capped;
+    }
+    return 512;
+}
+
+fn passChunk(_: *const abi.Parsed, rows: u64, widest: u32) callconv(.c) u32 {
+    if (widest == 0) return 0;
+    if (rows <= widest) return @intCast(@max(rows, 1));
+    return widest;
+}
+
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
     out.* = .{
         .kv_per_token = c.kvBytesPerToken(),
         .ssm_checkpoint = c.ssmCheckpointBytes(),
+        .prefill_attn_keys = &attnKeys,
+        .prefill_bytes = &prefillBytes,
     };
 }
 

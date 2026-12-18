@@ -688,6 +688,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     p.caps = .{
         .batches_decode = true,
         .batch_pads_kv = false,
+        .prompt_last_row = true,
         .moe = tmp.has_moe,
         .images = false,
     };

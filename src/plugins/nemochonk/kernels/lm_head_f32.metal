@@ -1,9 +1,9 @@
 // Exact BF16/F16/F32 weight -> F32 logits matmul for `unemb_logits_in_fp32` and FP32 MoE routing.
 // Vectorized multi-row pass with configurable sub-simdgroup tile (SN lanes/row, TM rows/group)
-// reading each weight row ONCE across up to RT activation rows.
-// Inputs: x [R, D] (T), w [V, D] (T). Output: out [R, V] (float32).
+// reading each weight row ONCE across up to RT activation rows. Runtime R eliminates per-batch JIT.
+// Inputs: x [R, D] (T), w [V, D] (T). Output: out [..., V] (float32).
 // Grid: (n_tg * 128, 1, (R + RT - 1) / RT), Threadgroup: (128, 1, 1) (4 simdgroups).
-// Template args: T (bf16/f16/f32), V, D, R, RT (1..8), SN (4/8/16/32), TM (1/2/4).
+// Template args: T (bf16/f16/f32), V, D, RT (1/2/4/8), SN (4/8/16/32), TM (1/2/4).
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 constexpr uint SM = 32u / uint(SN);
@@ -12,6 +12,8 @@ const uint thrM = (SN == 32) ? 0u : (lane / uint(SN));
 const uint thrN = (SN == 32) ? lane : (lane % uint(SN));
 const uint row0 = (threadgroup_position_in_grid.x * 4u + sg) * ROWS_PER_SG + thrM * uint(TM);
 const uint r0 = threadgroup_position_in_grid.z * uint(RT);
+const uint R = uint(x_shape[0]);
+const bool full_rt = (r0 + uint(RT) <= R);
 
 float acc[TM][RT];
 #pragma clang loop unroll(full)
@@ -30,7 +32,7 @@ if ((uint(D) & 7u) == 0u) {
                 #pragma clang loop unroll(full)
                 for (int m = 0; m < RT; ++m) {
                     const uint r = r0 + uint(m);
-                    if (r < uint(R)) {
+                    if (full_rt || r < R) {
                         const uint64_t xb = uint64_t(r) * uint64_t(D) + d;
                         const float4 x0 = float4(*((const device vec<T, 4>*)(x + xb)));
                         const float4 x1 = float4(*((const device vec<T, 4>*)(x + xb + 4u)));
@@ -62,7 +64,7 @@ if ((uint(D) & 7u) == 0u) {
             #pragma clang loop unroll(full)
             for (int m = 0; m < RT; ++m) {
                 const uint r = r0 + uint(m);
-                if (r < uint(R)) {
+                if (full_rt || r < R) {
                     const uint64_t xb = uint64_t(r) * uint64_t(D) + d;
                     const float4 x0 = float4(*((const device vec<T, 4>*)(x + xb)));
                     const float4 x1 = float4(*((const device vec<T, 4>*)(x + xb + 4u)));
@@ -93,7 +95,7 @@ if ((uint(D) & 7u) == 0u) {
                 #pragma clang loop unroll(full)
                 for (int m = 0; m < RT; ++m) {
                     const uint r = r0 + uint(m);
-                    if (r < uint(R)) {
+                    if (r < R) {
                         acc[tm][m] = metal::fma(float(x[uint64_t(r) * uint64_t(D) + d]), wv, acc[tm][m]);
                     }
                 }
@@ -116,7 +118,7 @@ for (int tm = 0; tm < TM; ++tm) {
                 sum += simd_shuffle_down(sum, off);
             }
         }
-        if (thrN == 0u && v < uint(V) && r < uint(R)) {
+        if (thrN == 0u && v < uint(V) && r < R) {
             out[uint64_t(r) * uint64_t(V) + uint64_t(v)] = sum;
         }
     }
