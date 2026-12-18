@@ -96,7 +96,8 @@ fn isAllWhitespace(bytes: []const u8) bool {
 /// BPE tokenizer supporting both SentencePiece (Gemma) and byte-level (GPT-2/Qwen3) modes.
 /// `.llama3` is Muse-Glimmer's CASED Llama-3 variant; the plain Llama-3 regex is `.gpt2`.
 /// `.cased` is Flint's: the same word branches, a punctuation tail of newlines only (no `/`).
-pub const PretokStyle = enum { gpt2, llama3, cased };
+/// `.tekken` is Mistral Tekken v15: cased words with no contractions and right-aligned 3-digit grouping.
+pub const PretokStyle = enum { gpt2, llama3, cased, tekken };
 
 /// Runs that a tokenizer.json Split entry of their own isolates before the main regex runs (DeepSeek-V4,
 /// Hunyuan, Spark-X2.5): `digits` = `\p{N}{1,3}`, `cjk` = their CJK class, U+4E00-9FA5 and U+3040-30FF.
@@ -391,6 +392,12 @@ pub const Tokenizer = struct {
     /// Encode text to token IDs (no BOS/EOS added, except WordPiece adds [CLS]/[SEP]).
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
         return self.encodeFrom(allocator, text, true);
+    }
+
+    /// Tekken v15 message content is ordinary text even when it contains control spellings.
+    pub fn encodeTekkenText(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        if (self.pretok_style != .tekken) return error.NotTekken;
+        return self.encodeSegment(allocator, text, true);
     }
 
     /// `encode`; `at_start` false for a piece in the middle of a text (SentencePiece adds no start prefix).

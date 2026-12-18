@@ -4,6 +4,7 @@ const std = @import("std");
 
 const PretokStyle = @import("tokenizer.zig").PretokStyle;
 const IsolatedRuns = @import("tokenizer.zig").IsolatedRuns;
+const case_tables = @import("case_tables.zig");
 
 /// HF applies the isolating Splits first and the main regex to each piece alone, so no
 /// pre-token crosses a run's edge: `"x  1"` keeps `"  "`, which Llama-3's combined regex splits.
@@ -39,6 +40,7 @@ fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: Pret
         .gpt2 => gpt2PreTokenize(allocator, text, digit_group, words),
         .llama3 => llama3PreTokenize(allocator, text, false, words),
         .cased => llama3PreTokenize(allocator, text, true, words),
+        .tekken => tekkenPreTokenize(allocator, text, words),
     };
 }
 
@@ -236,6 +238,124 @@ pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_
             }
             gap_end = i;
             try words.append(allocator, try allocator.dupe(u8, text[span_start..i]));
+            continue;
+        }
+        i += 1;
+        try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+    }
+}
+
+/// Tekken v15 UPPER class: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` (letters/marks excluding `\p{Ll}`).
+fn tekkenUpper(cp: u21) bool {
+    if (cp < 0x80) return ascii_class[cp].upper;
+    return isLetterOrMark(cp) and !case_tables.isLower(cp);
+}
+
+/// Tekken v15 LOWER class: `[\p{Ll}\p{Lm}\p{Lo}\p{M}]` (letters/marks excluding `\p{Lu}\p{Lt}`).
+fn tekkenLower(cp: u21) bool {
+    if (cp < 0x80) return ascii_class[cp].lower;
+    return isLetterOrMark(cp) and !case_tables.isUpperOrTitle(cp);
+}
+
+/// Tekken v15 branches 1+2 (`[^\r\n\p{L}\p{N}]?U*Lo+ | [^\r\n\p{L}\p{N}]?U+Lo*`), no contractions.
+fn tekkenMatchWord(text: []const u8, start: usize) ?usize {
+    if (start >= text.len) return null;
+    var starts: [2]usize = undefined;
+    var n_starts: usize = 0;
+    const c0 = decodeCodepoint(text, start) orelse return null;
+    if (!isLetter(c0.cp) and !isDigit(c0.cp) and c0.cp != '\r' and c0.cp != '\n') {
+        if (start + c0.len < text.len) {
+            starts[n_starts] = start + c0.len;
+            n_starts += 1;
+        }
+        if (isMark(c0.cp)) {
+            starts[n_starts] = start;
+            n_starts += 1;
+        }
+    } else {
+        starts[0] = start;
+        n_starts = 1;
+    }
+    for (starts[0..n_starts]) |st| {
+        var j = st;
+        var last_lo_end: ?usize = null;
+        while (j < text.len) {
+            const c = decodeCodepoint(text, j) orelse break;
+            if (!tekkenUpper(c.cp)) break;
+            j += c.len;
+            if (tekkenLower(c.cp)) last_lo_end = j;
+        }
+        var k = j;
+        while (k < text.len) {
+            const c = decodeCodepoint(text, k) orelse break;
+            if (!tekkenLower(c.cp)) break;
+            k += c.len;
+        }
+        if (k > j) return k;
+        if (last_lo_end) |end| return end;
+    }
+    for (starts[0..n_starts]) |st| {
+        var j = st;
+        while (j < text.len) {
+            const c = decodeCodepoint(text, j) orelse break;
+            if (!tekkenUpper(c.cp)) break;
+            j += c.len;
+        }
+        if (j > st) {
+            while (j < text.len) {
+                const c = decodeCodepoint(text, j) orelse break;
+                if (!tekkenLower(c.cp)) break;
+                j += c.len;
+            }
+            return j;
+        }
+    }
+    return null;
+}
+
+/// Mistral Tekken v15 pre-tokenizer: cased words without English contractions, right-aligned 3-digit
+/// groups (`\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`), and Llama-3 punctuation/whitespace.
+pub fn tekkenPreTokenize(allocator: std.mem.Allocator, text: []const u8, words: *std.ArrayList([]const u8)) !void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        if (tekkenMatchWord(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (numAt(text, i)) {
+            var end = i;
+            var count: usize = 0;
+            while (end < text.len and numAt(text, end)) {
+                end += cpLenAt(text, end);
+                count += 1;
+            }
+            const rem = count % 3;
+            const take: usize = if (rem == 0) 3 else rem;
+            var taken: usize = 0;
+            while (taken < take) : (taken += 1) i += cpLenAt(text, i);
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (llama3MatchPunct(text, i, false)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (matchWhitespaceWithNewline(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (matchTrailingWhitespace(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (matchWhitespaceRun(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
             continue;
         }
         i += 1;
@@ -977,5 +1097,18 @@ test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 b
         for (words.items) |w| try joined.appendSlice(a, w);
         try testing.expectEqualStrings(sample, joined.items);
         try testing.expectEqualStrings(if (style == .gpt2) "aaaaaaaaaaaaaaaa" else "aaaaaaaaaaaaaaaa's", words.items[0]);
+    }
+
+    // 5. Tekken v15 right-aligned 3-digit grouping, non-ASCII case splits, and unattached contractions.
+    {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (words.items) |w| a.free(w);
+            words.deinit(a);
+        }
+        try tekkenPreTokenize(a, "don't ABcDéFG 1234567", &words);
+        const want = [_][]const u8{ "don", "'t", " ABc", "Dé", "FG", " ", "1", "234", "567" };
+        try testing.expectEqual(want.len, words.items.len);
+        for (want, words.items) |w, g| try testing.expectEqualStrings(w, g);
     }
 }

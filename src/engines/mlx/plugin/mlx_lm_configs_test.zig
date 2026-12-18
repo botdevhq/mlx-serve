@@ -68,6 +68,7 @@ const cases = [_]Case{
     case("Jundot_Qwen3.8-Flash-Next-oQ4e-mtp"),
     pinned("glm5_next-mlx-community-4bit"),
     pinned("bailing_hybrid-ling-3.0-tiny-4bit"),
+    pinned("nemochonk-nano-95b"),
     gemma("gemma-3-1b-it-4bit"),
     gemma("gemma-3-4b-it-4bit"),
     gemma("gemma-4-e4b-it-4bit"),
@@ -90,6 +91,8 @@ const uncovered = [_][]const u8{
     "qwen4_moe",        "qwen4_moe_text",
     // mlx-community's Nemotron-Nano-9B-v2 has a bare `Infinity`, which the legacy parse refuses too.
     "nemotron_h",
+    "nemochonk_text",   "mistral_large5",
+    "mistral_large5_text",
 };
 
 /// `json` with `quantization_config` a copy of its `quantization` block, as mlx-lm writes it.

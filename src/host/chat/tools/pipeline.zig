@@ -139,9 +139,15 @@ pub fn parseToolCallsForRequest(
     if (parsed_calls) |c| {
         if (tools_json) |tj| parsed_calls = try chat_mod.filterInferredBySchema(allocator, c, tj);
     }
-    var calls = parsed_calls orelse
+    const ready = parsed_calls orelse
         (if (tools_json) |tj| try chat_mod.inferBareJsonToolCalls(allocator, text, tj) else null) orelse
         return null;
+    return finishParsed(allocator, ready, tools_json, allow_parallel);
+}
+
+// Native token-ID parsers skip textual inference but share all schema and parallel-call rules.
+pub fn finishParsed(allocator: std.mem.Allocator, ready: ?[]chat_mod.ParsedToolCall, tools_json: ?[]const u8, allow_parallel: bool) !?[]chat_mod.ParsedToolCall {
+    var calls = ready orelse return null;
     if (!allow_parallel and calls.len > 1) {
         log.info("  parallel_tool_calls=false: clamping {d} parsed calls to the first\n", .{calls.len});
         for (calls[1..]) |tc| {

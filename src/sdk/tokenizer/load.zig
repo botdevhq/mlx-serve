@@ -425,8 +425,8 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
     std.debug.assert(slab_pos == slab_bytes);
 
     // Try to find BOS/EOS from common special token patterns
-    bos_id = special_tokens.get("<bos>") orelse special_tokens.get("<|startoftext|>") orelse special_tokens.get("[CLS]");
-    eos_id = special_tokens.get("<eos>") orelse special_tokens.get("<|im_end|>") orelse special_tokens.get("<|endoftext|>") orelse special_tokens.get("[SEP]");
+    bos_id = special_tokens.get("<bos>") orelse special_tokens.get("<|startoftext|>") orelse special_tokens.get("[CLS]") orelse special_tokens.get("<s>");
+    eos_id = special_tokens.get("<eos>") orelse special_tokens.get("<|im_end|>") orelse special_tokens.get("<|endoftext|>") orelse special_tokens.get("[SEP]") orelse special_tokens.get("</s>");
 
     // Build byte-to-unicode mapping
     const byte_to_unicode = buildBytesToUnicode();
@@ -550,8 +550,15 @@ pub fn isolatedRunsFromPreTokenizer(pt: std.json.Value) IsolatedRuns {
 
 fn casedStyleOf(node: std.json.Value) ?PretokStyle {
     const rx = splitRegexOf(node) orelse return null;
+    if (tekkenStyleFromSplitRegex(rx)) return .tekken;
     if (!llama3StyleFromSplitRegex(rx)) return null;
     return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null) .llama3 else .cased;
+}
+
+/// Mistral Tekken v15 regex: cased word branches without English contractions and right-aligned 3-digit grouping.
+pub fn tekkenStyleFromSplitRegex(rx: []const u8) bool {
+    return std.mem.indexOf(u8, rx, "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))") != null and
+        std.mem.indexOf(u8, rx, "\\p{Lu}") != null;
 }
 
 /// The cased grammar (Muse; Flint, whose digits are a Split of their own): the plain Llama-3

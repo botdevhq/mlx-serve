@@ -1,6 +1,8 @@
 //! handleChatCompletions; constrained emit, handleNonStreamingGeneration
 
 const std = @import("std");
+const mistral5 = @import("../chat/mistral5.zig");
+const finishParsed = @import("../chat/tools/pipeline.zig").finishParsed;
 const ablation = @import("ablation.zig");
 const schema_check = @import("schema_check.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -159,6 +161,13 @@ pub fn handleChatCompletions(
         return;
     }
     const root = parsed.value.object;
+    const v15 = mistral5.active(tok);
+    if (v15) if (root.get("reasoning_effort")) |e| {
+        if (e != .string and e != .null) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected low, high or max", 400);
+            return;
+        }
+    };
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/chat/completions -> {d} (ablation)\n", .{r.code});
         try sendErrorResponse(allocator, stream, r.status, if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
@@ -562,7 +571,9 @@ pub fn handleChatCompletions(
 
                 const instruction = try allocator.dupe(u8, schema_instruction.items);
                 try rf_allocs.append(allocator, instruction);
-                if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
+                if (v15) {
+                    // The native renderer carries this schema in MODEL_SETTINGS.
+                } else if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
                     const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, instruction });
                     try rf_allocs.append(allocator, combined);
                     messages.items[0].content = combined;
@@ -571,7 +582,9 @@ pub fn handleChatCompletions(
                 }
             } else if (std.mem.eql(u8, rf_type, "json_object")) {
                 const instruction = "Respond with valid JSON only. No other text, no markdown fences (no ``` or ```json), no explanation. Begin your response with `{` or `[`.";
-                if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
+                if (v15) {
+                    // The native renderer carries this schema in MODEL_SETTINGS.
+                } else if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
                     const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, instruction });
                     try rf_allocs.append(allocator, combined);
                     messages.items[0].content = combined;
@@ -749,7 +762,14 @@ pub fn handleChatCompletions(
     defer if (request_kwargs) |k| allocator.free(k);
     if (request_kwargs) |k| render_config.chat_template_kwargs = k;
     var tokenize_sw = Stopwatch.init(stream.io);
-    var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, if (effort_cfg) |e| e.effort else null, continue_final);
+    var prompt_ids_raw = if (v15)
+        mistral5.render(allocator, tok, messages.items, if (has_tools) root.get("tools") else null, mistral5.effort(if (effort_cfg) |e| e.effort else null, mistral5.thinkingOff(root)), root.get("response_format"), continue_final) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid Mistral 5 request: it needs a user message, known roles, and tools with a function name", 400);
+            return;
+        }
+    else
+        try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, if (effort_cfg) |e| e.effort else null, continue_final);
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
     if (grammar_schema_val != null and !has_tools and enable_thinking and reasoning_budget < 0) {
@@ -765,10 +785,10 @@ pub fn handleChatCompletions(
         .deferred => {},
         .fallback_thinking_off => {
             schema_proto_active = false;
-            allocator.free(prompt_ids_raw);
+            if (!v15) allocator.free(prompt_ids_raw);
             enable_thinking = false;
-            prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, false, if (effort_cfg) |e| e.effort else null, continue_final);
-            log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
+            if (!v15) prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, false, if (effort_cfg) |e| e.effort else null, continue_final);
+            if (!v15) log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
         },
         .no_mask, .token_zero => schema_proto_active = false,
     }
@@ -1148,10 +1168,19 @@ fn handleNonStreamingGeneration(
     const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
 
-    var final_text: []const u8 = result.text;
+    const native = mistral5.active(tok) and !constrained_proto;
+    var pool = std.heap.ArenaAllocator.init(allocator);
+    defer pool.deinit();
+    var reply: mistral5.Reply = .{};
+    if (native) try reply.decode(pool.allocator(), tok, result.token_ids, has_tools, result.text.len);
+    var final_text: []const u8 = if (native) reply.content.items else result.text;
     var finish_reason = result.finish_reason;
-    if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
-        final_text = result.text[0..cut.index];
+    if (answerStopCut(final_text, final_text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
+        final_text = final_text[0..cut.index];
+        if (native) {
+            reply.content.shrinkRetainingCapacity(cut.index);
+            reply.pending.clearRetainingCapacity();
+        }
         finish_reason = "stop";
     }
 
@@ -1161,7 +1190,7 @@ fn handleNonStreamingGeneration(
     // is authoritative and marker text inside it is DATA.
     var normalized_text: ?[]u8 = null;
     defer if (normalized_text) |n| allocator.free(n);
-    if (sampling.constraint == null or sampling.constraint.?.proto == null) {
+    if (!native and !constrained_proto) {
         normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text);
         if (normalized_text) |n| final_text = n;
     }
@@ -1173,7 +1202,7 @@ fn handleNonStreamingGeneration(
     defer if (budget_reasoning_allocated) allocator.free(budget_truncated_reasoning.?);
 
     if (enable_thinking and reasoning_budget >= 0) {
-        const think_split = if (has_tools) chat_mod.splitThinkBlock(final_text, true, opens_think) else chat_mod.splitThinkBlockKeepingMarkup(final_text, true, opens_think);
+        const think_split = if (native) reply.split() else if (has_tools) chat_mod.splitThinkBlock(final_text, true, opens_think) else chat_mod.splitThinkBlockKeepingMarkup(final_text, true, opens_think);
         if (think_split.reasoning_content) |reasoning| {
             // Count tokens in reasoning by encoding it
             const reasoning_ids = try tok.encode(allocator, reasoning);
@@ -1193,9 +1222,12 @@ fn handleNonStreamingGeneration(
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
 
     // Check for tool calls in the output
-    if (has_tools and shouldParseToolCalls(result.finish_details)) {
+    if (has_tools and shouldParseToolCalls(result.finish_details) and !(native and std.mem.eql(u8, finish_reason, "length"))) {
         log.debug("  checking {d} bytes of generated text for tool calls\n", .{final_text.len});
-        const found_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
+        const found_calls = if (native)
+            try finishParsed(allocator, try reply.calls(pool.allocator(), allocator), tools_json, allow_parallel_tools)
+        else
+            try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -1233,11 +1265,12 @@ fn handleNonStreamingGeneration(
 
             // Reasoning is delivered whenever the model produced it — the
             // request's thinking flag shaped the prompt, not the delivery.
-            const tc_think_split = chat_mod.splitThinkBlock(final_text, true, opens_think);
+            const tc_think_split = if (native) reply.split() else chat_mod.splitThinkBlock(final_text, true, opens_think);
             var tc_reasoning_json: []const u8 = "";
             var tc_reasoning_allocated = false;
             {
-                if (tc_think_split.reasoning_content) |reasoning| {
+                const thought = if (native) budget_truncated_reasoning orelse tc_think_split.reasoning_content else tc_think_split.reasoning_content;
+                if (thought) |reasoning| {
                     const escaped_reasoning = try jsonEscape(allocator, reasoning);
                     tc_reasoning_json = try std.fmt.allocPrint(allocator, ",\"reasoning_content\":{s}", .{escaped_reasoning});
                     allocator.free(escaped_reasoning);
@@ -1279,7 +1312,7 @@ fn handleNonStreamingGeneration(
     // stripped (tokens we discarded still counted against tok/s).
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
-    const think_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think);
+    const think_split = if (native) reply.split() else try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think);
     const content_text = think_split.content;
 
     const escaped = jsonEscapeOrEmpty(allocator, content_text);
@@ -1293,10 +1326,24 @@ fn handleNonStreamingGeneration(
     var logprobs_allocated = false;
     if (result.logprobs) |lps| {
         const n = @min(result.token_ids.len, lps.len);
-        const r = contentTokenRange(allocator, tok, result.token_ids[0..n], final_text, content_text);
-        const a = @min(r.start, n);
-        const b = @min(@max(r.end, a), n);
-        logprobs_json = try formatLogprobsObject(allocator, tok, result.token_ids[a..b], lps[a..b]);
+        if (native) {
+            // Multiple reasoning spans can make the visible IDs noncontiguous.
+            const ids = try pool.allocator().alloc(u32, n);
+            const selected = try pool.allocator().alloc(request_mod.LogprobResult, n);
+            var count: usize = 0;
+            for (reply.visible.items) |v| {
+                if (v.index >= n or v.start >= content_text.len) break;
+                ids[count] = result.token_ids[v.index];
+                selected[count] = lps[v.index];
+                count += 1;
+            }
+            logprobs_json = try formatLogprobsObject(allocator, tok, ids[0..count], selected[0..count]);
+        } else {
+            const r = contentTokenRange(allocator, tok, result.token_ids[0..n], final_text, content_text);
+            const a = @min(r.start, n);
+            const b = @min(@max(r.end, a), n);
+            logprobs_json = try formatLogprobsObject(allocator, tok, result.token_ids[a..b], lps[a..b]);
+        }
         logprobs_allocated = true;
     }
     defer if (logprobs_allocated) allocator.free(logprobs_json);

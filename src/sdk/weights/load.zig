@@ -592,7 +592,15 @@ pub fn shouldKeepWeightKey(key: []const u8, load_vision: bool) bool {
         std.mem.startsWith(u8, key, "vision_embedder.") or
         std.mem.startsWith(u8, key, "embed_audio.") or
         std.mem.startsWith(u8, key, "multi_modal_projector.") or
-        std.mem.startsWith(u8, key, "language_model.multi_modal_projector.");
+        std.mem.startsWith(u8, key, "language_model.multi_modal_projector.") or
+        std.mem.startsWith(u8, key, "vision_encoder.") or
+        std.mem.startsWith(u8, key, "patch_merger.") or
+        std.mem.startsWith(u8, key, "pre_mm_projector_norm.") or
+        std.mem.startsWith(u8, key, "vision_language_adapter.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_encoder.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.patch_merger.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.pre_mm_projector_norm.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_language_projection.");
     // The heavy SigLIP-era conformer audio tower is still not wired — drop it.
     const is_audio_tower = std.mem.startsWith(u8, key, "audio_tower.") or
         std.mem.startsWith(u8, key, "language_model.audio_multi_modal_projector.");

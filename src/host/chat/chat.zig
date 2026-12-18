@@ -84,6 +84,7 @@ test {
     _ = @import("ctrl_chat_test.zig");
     _ = @import("effort.zig");
     _ = @import("fallback.zig");
+    _ = @import("mistral5.zig");
     _ = @import("../../sdk/util/json_text.zig");
     _ = @import("reasoning/harmony.zig");
     _ = @import("reasoning/inkling.zig");

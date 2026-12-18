@@ -1,8 +1,33 @@
-# botdevhq/mlx-serve (`v26.12.4-botdev.5`)
+# botdevhq/mlx-serve (`v26.12.4-botdev.6`)
 
-`botdevhq` performance fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve) based on upstream `80260274`, adding Apple Silicon Metal 4 multi-stream DeepSeek-V4.1 speedups, bit-exact 512 GB Lossless prefill/batch kernels, sandbox-safe port checks, DSpark group scheduling fixes, native FITQ 1.0 serving, `v2` (`SWAR-T128`) support, and `v3` (`BG4v3`) 2-tier trellis quantization + RHT-256 INT8 prefill acceleration.
+`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 Nano 95B (`nemochonk`): 21 Metal kernels, the Tekken v15 tokenizer, native reasoning and tool-call parsing, and 3-step MTP. It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
 
 Setup guide, 660-run prompt study, and 1-line agent installer: **[`https://bot.dev/local`](https://bot.dev/local)** · **[DeepSeek Prompt Guide](https://bot.dev/local/deepseek-prompting)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
+
+## Verified Mistral 5 Nano 95B Lossless Results (256 GB M5 Ultra, Prompt Cache Off)
+
+Measured on one 256 GB M5 Ultra with `v26.12.4-botdev.6` and the prompt cache off (`--prefix-cache-entries 0 --no-pld --no-drafter --max-concurrent 8`). The pack is 57.6 GiB on disk and loads 54.5 GiB for text, because the server skips the 3.11 GiB vision tower.
+
+> **Tested hardware:** Every number here comes from one 256 GB Mac with an M5 Ultra. We have not run this model on a 96 GB or 128 GB Mac yet. On the test machine, wired memory was 57.9 GiB after loading and 59.7 GiB at the peak of all tests, counting about 4.3 GiB macOS had wired before the model loaded, with no swapping. By our math that is under the default GPU memory limit of a 96 GB Mac (about 72 GiB), so it should fit without changing system settings. M3, M4 and M5 Max chips have less memory bandwidth than the M5 Ultra, so expect lower speeds. We have not measured how much.
+
+| Check (256 GB M5 Ultra, prompt cache off) | Mistral 5 Nano 95B (`v26.12.4-botdev.6`) |
+|---|---:|
+| Startup time (MTP off / on) | 6.1s / 5.1s |
+| Wired memory after load / peak of all tests | 57.9 GiB / 59.7 GiB (0 pageouts, 0 swapouts) |
+| One request, MTP off (Python / code completion / prose / reasoning) | 80.4 / 79.7 / 79.6 / 80.0 tok/s |
+| One request, MTP on (same four) | 122.7 / 138.4 / 111.8 / 125.4 tok/s (median 124.0 vs 79.9, 1.55x) |
+| 4 requests at once (total / each) | 220.8 / 58.2 tok/s |
+| 8 requests at once (total / each) | 288.2 / 38.6 tok/s |
+| Find a planted fact at 4K tokens | Pass, prompt read at 3,712 tok/s (1.10s) |
+| Find a planted fact at 32K tokens | Pass, prompt read at 4,042 tok/s (8.11s) |
+| Find a planted fact at 129K tokens | Pass, prompt read at 2,842 tok/s (46.48s) |
+| 12-task coding, reasoning and tool check (high / low effort) | 10/12 / 11/12 |
+| Prompt format vs Mistral's reference encoder | 7/7 live token counts match; tool calls pass with and without streaming |
+
+With more than one request decoding, MTP mostly sits idle, so the 4- and 8-request rows are plain batched decoding.
+
+Compatible `botdevhq` Mistral 5 Nano 95B pack (licensed under Mistral 5 Ecosystem Open-Weight License, see `LICENSE.md`, attribution notice `2026 - Mistral`):
+- [`botdevhq/Mistral-5-Nano-95B-MLX-Lossless`](https://huggingface.co/botdevhq/Mistral-5-Nano-95B-MLX-Lossless): same weights as Mistral's runtime, 57.6 GiB on disk, 54.5 GiB loaded. Made for 96-128 GB Macs, tested on 256 GB.
 
 ## Verified 256 GB M5 Ultra Results (`v3` vs `v2`, Same Machine & Binary, Prefix-Uncached)
 
@@ -30,6 +55,13 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 
 ## Key Additions Over Upstream `80260274`
 
+- **Mistral 5 (`nemochonk`) Apple Silicon inference engine (`v26.12.4-botdev.6`):**
+  - **Full hybrid architecture plugin (`src/plugins/nemochonk/`):** Supports Mistral 5 Nano 95B (`dim=3072`, 40 blocks / 72 sublayers, 32 GDP + 8 DSA, 28 latent shortcut MoE + 4 dense FFN, 512 routed experts top-10 + 1 shared expert, 1M window tested to 129K) and shares core schema support with Flash 422B.
+  - **21 Metal kernels (15 for the model, 6 for compressed BG4v3 packs, under `src/plugins/nemochonk/kernels/`):** `wide_residual_step`, `clamped_relu2`, `gdp_conv_silu`, `gdp_recurrence`, `gdp_mamba2_norm`, `gdp_wy_prep`, `gdp_wy_scan`, `fp8_e4m3_round`, `dsa_indexer_score`, `sparse_mqa_attn`, `sparse_mqa_split`, `dense_linear_decode`, `moe_mxfp4_w1`, `moe_mxfp4_w2`, `lm_head_f32`, plus 6 `bg4_*` kernels. All kernels have CPU/MLX fallbacks and pass kernel contract Gates 1-5 across M1..M5 limits.
+  - **Native 3-step MTP speculative decoding:** Uses `mtp_layers.0` with exact verify/rollback over both GDP conv/SSM state and DSA sparse caches. Across 12 single-request runs, MTP accepted 1.14 draft tokens per round on average (37.9%) and never switched itself off.
+  - **Tekken v15 tokenizer SDK & native Mistral 5 chat/reasoning/tool parser:** Unicode 15.1 pretokenizer (matches Mistral's reference encoder on 83/83 text vectors, 1000/1000 special IDs, all 8 official chat examples offline, and 7 of 7 live), typed renderer keeping untrusted user text as ordinary bytes, per-request `reasoning_effort` (`low`, `high`, `max`, plus automatic mapping for `minimal`/`medium`/`xhigh`/`none`), streaming `[THINK]` / `[/THINK]` splitting, and native `[TOOL_CALLS]` / `[ARGS]` function calling.
+  - **Text-only vision weight skip gate:** Skips loading the `3.11 GiB` Pixtral vision tower when serving text-only, saving `3.11 GiB` of memory while keeping full checkpoint files intact.
+
 - **Bit-exact 512 GB Lossless speedup & sandbox-safe startup (`v26.12.4-botdev.5`):**
   - Strictly lossless native Metal 4 BF16/FP32 dispatch (`lossless_mlx_serve.metal` + `lossless_dispatch.zig`) for [`botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless`](https://huggingface.co/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-Lossless): zero INT8 quantization, fused grouped BF16 `wo_a` / dense NAX GEMM, 2-pass radix top-k, coalesced Engram dequant, fused vec4 wide-reduce + hyper-connection expand, and single-TG counting MoE sort.
   - Matched warm ABBA on 512 GB M5 Ultra (`0` swapouts, `0.0` max abs logprob diff across all 1,536 probe positions and wide prompts): **`+5.07%`** 129K prefill (`4,811 -> 5,055 tok/s`), **`+2.42%`** 9.5K prefill, **`+1.95%`** 4K/5K prefill, and **`+1.42%`** at 8 concurrent streams (`153.8 -> 156.0 tok/s`).
@@ -50,6 +82,8 @@ Compatible with all `botdevhq` DeepSeek-V4.1-Flash-1214 builds:
 
 ## Credits & Attribution
 
+- **[`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve) by [@ddalcu](https://x.com/ddalcu) (David Dalcu):** Upstream Apple Silicon MLX inference server, plugin SDK, speculative scheduler, and kernel contract framework that this fork builds on.
+- **Mistral AI ([@MistralAI](https://x.com/MistralAI)) & Nemotron Coalition (Mistral AI + NVIDIA):** Pretraining and open-weight release of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, the Mistral 5 reference architecture, Tekken v15 tokenizer, and Mistral 5 Ecosystem Open-Weight License (`LICENSE.md`, attribution notice `2026 - Mistral`).
 - **[FITQ](https://github.com/Morrowmake/fitq) by [@Morrowmake](https://x.com/Morrowmake) (Copyright 2026 Morrowmake, Apache-2.0):** Used in two scoped places in this runtime: (1) native FITQ 1.0 format serving in `src/sdk/quant/fitq/`, and (2) the Q3 SWAR integer codebook math (`t4`-family four-phase `K0`/`K1` multipliers, four-byte nibble-sum expression, and split coarse plus scaled fine correction decode design) adapted inside our legacy `v2` 7-bit (128-state) `SWAR-Trellis128` Metal kernel (`src/plugins/deepseek_v41/kernels/swar_t128_mlx_serve.metal`). From `v3` (`BG4v3`) onward, the new codebook, `PCG64(20261216)` odd multipliers, 256-state MSB-first state machine, single-buffer lane-strided wire format, and 2-tier dispatch are Bot.dev's own design (building on earlier Bot.dev routing, FWHT, HC, and tile scaffolding), drawing conceptually on published QTIP/QuIP# trellis quantization and coarse-plus-refinement trellises (including FITQ Q3). See [`NOTICE`](NOTICE) and [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0).
 - **[QTIP](https://github.com/Cornell-RelaxML/qtip) / QuIP# (Cornell RelaxML):** Published Hadamard rotation + Block-LDLQ Hessian error feedback + shift-register trellis quantization foundation.
 

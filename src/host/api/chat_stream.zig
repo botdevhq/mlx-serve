@@ -2,6 +2,8 @@
 
 const auth = @import("../http/auth.zig");
 const std = @import("std");
+const mistral5 = @import("../chat/mistral5.zig");
+const finishParsed = @import("../chat/tools/pipeline.zig").finishParsed;
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -349,6 +351,10 @@ pub fn handleStreamingGeneration(
     // the content arm when the generator reports a DIRECT answer — the whole
     // point is that no reasoning block exists to scan for.
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const native = mistral5.active(tok) and !constrained_proto;
+    var pool = std.heap.ArenaAllocator.init(allocator);
+    defer pool.deinit();
+    var reply: mistral5.Reply = .{};
     var in_think_block = prompt_opened_think and !constrained_proto;
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
     defer if (delivery) |*d| d.deinit(allocator);
@@ -436,6 +442,23 @@ pub fn handleStreamingGeneration(
             break :blk raw_buf.items;
         } else try stop_stream.takeHeldInto(allocator, &raw_buf);
 
+        if (native) {
+            if (next_id) |id| {
+                const channel = try reply.feed(pool.allocator(), id, token_text, has_tools);
+                if (channel != .content) {
+                    lps.sent(token_text.len, utf8_carry_len);
+                    lps.dropPending();
+                    if (channel == .reasoning) {
+                        if (reasoning_budget < 0 or think_tokens < reasoning_budget)
+                            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = token_text }, null, null, null, .{});
+                        think_tokens += 1;
+                    }
+                    try beatStreamKeepalive(stream, .sse_comment);
+                    continue;
+                }
+            }
+        }
+
         // Accumulate for stop sequence and tool call detection
 
         // The stop cut is an INDEX, not a token boundary: bytes before the match still go out.
@@ -447,6 +470,10 @@ pub fn handleStreamingGeneration(
         } else if (gated_stream) try text_buf.appendSlice(allocator, token_text);
         lps.sent(token_text.len, utf8_carry_len);
 
+        if (native) {
+            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = token_text }, null, null, null, .{ .logprobs_json = try lps.take() });
+            continue;
+        }
         if (delivery) |*d| {
             try d.feed(allocator, token_text);
             if (d.reasoning.items.len > 0) think_tokens += 1;
@@ -904,10 +931,13 @@ pub fn handleStreamingGeneration(
         }
         // Merge re-opened mid-text thought channels into the leading block so
         // the split/parse below never leaks raw tags (Gemma 12B tail behavior).
-        const norm_owned = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, text_buf.items);
+        const norm_owned = if (native) null else try chat_mod.normalizeEmbeddedThinkBlocks(allocator, text_buf.items);
         defer if (norm_owned) |n| allocator.free(n);
-        const gen_text: []const u8 = norm_owned orelse text_buf.items;
-        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools) else null;
+        const gen_text: []const u8 = if (native) "" else norm_owned orelse text_buf.items;
+        const found_calls = if (!has_tools or !shouldParseToolCalls(ts.finish_details) or (native and std.mem.eql(u8, finish_reason, "length"))) null else if (native)
+            try finishParsed(allocator, try reply.calls(pool.allocator(), allocator), tools_json, allow_parallel_tools)
+        else
+            try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {

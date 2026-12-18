@@ -892,5 +892,11 @@ and they are listed because they made that work possible.
     ACE-Music-V1-Flash weights carry the ACE Music v1 Flash Community License
     and are downloaded at runtime, not redistributed.
 
+  * Mistral AI (Mistral 5 Ecosystem Open-Weight License, Attribution notice:
+    2026 - Mistral, https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview):
+    src/fixtures/model-configs/nemochonk-nano-95b.json (full license text in src/fixtures/model-configs/LICENSE-mistral-5-ecosystem.md) derives model architecture
+    configuration metadata from Mistral's published params.json. Model weights are
+    downloaded at runtime under Mistral's license and are not redistributed here.
+
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.
