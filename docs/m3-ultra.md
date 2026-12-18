@@ -114,6 +114,7 @@ without changing the model or the generic build.
 | base `c68bdd41` | 97.5 / 81.5 | 243 | 224 | 104.1 | 11/11 | pass |
 | Phase 1 `5ba198a0` | 98.0 / 91.0 | 231 | 220 | 104.8 | 11/11 | pass |
 | Phase 2b (non-NAX `qmm_mv`, T-typed MMA + post-MMA scale), profile build | 98.0 / 91.0 | 815 | 952 | 99.4 | 11/11 | pass |
+| Phase 2b + non-NAX gather attention (`attn_qk_sg` / `attn_qk_t_sg` / `attn_pv64_sg`) | 98.0 / 90.5 | 957 | 1031 | 101.1 | 11/11 | pass |
 
 The Phase 2 prefill improvement is 3.5–4.3× over Phase 1 under the same co-tenant load; decode and 4-way numbers
 are still limited by the co-tenant GPU load, so the clean-machine targets remain pending.
@@ -126,7 +127,10 @@ bf16 21.4 TFLOPS, fp16 23.2 TFLOPS, fp32 21.8 TFLOPS (4096³). With the CED spli
 prompt, 20 decoder layers over the 128-row replay) the model needs ~16 GFLOP/token, so the *compute ceiling* is
 ~1,300–1,400 tok/s prefill; 2,800 tok/s would require >40 TFLOPS, i.e. roughly 2× this GPU's bf16 matrix units.
 The 2,800/2,000 targets were set without this measurement and should be revised for M3 Ultra (decode/4-way targets
-remain reachable). Tiling experiments on `qmm_mv` (64-token blocks, 64-column tiles with 8 accumulators, 4×8
+remain reachable). Enabling the gather attention pipeline on non-NAX with simdgroup-matrix QK / QK-tail / PV64 kernels
+(`attn_qk_sg.metal`, `attn_qk_t_sg.metal`, `attn_pv64_sg.metal`, bfloat16 probabilities from `attn_sm`) removed the
+inefficient `attnWide` gather of selected compressed rows and raised prefill by 8-17% with the same 11/11 quality
+(gather cos vs f32 chain >= 0.99999, grouped layout verified). Tiling experiments on `qmm_mv` (64-token blocks, 64-column tiles with 8 accumulators, 4×8
 accumulators at 64 threads) changed nothing or regressed, confirming the kernel is already near matrix-unit
 throughput rather than weight-decode/occupancy bound; the generic 32×32 version is kept.
 Profile binary size: 66.8 MB generic → 38.0 MB `-Dtarget-m3ultra` (2026-12-18, ReleaseFast). Cold start to
