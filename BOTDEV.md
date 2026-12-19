@@ -1,10 +1,31 @@
-# botdevhq/mlx-serve (`v26.12.4-botdev.9`)
+# botdevhq/mlx-serve (`v26.12.4-botdev.10`)
 
-`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 Nano 95B (`nemochonk`): 32 Metal kernels (19 native + 13 `BG4v3` compressed), the Tekken v15 tokenizer, native reasoning and tool-call parsing, 3-step MTP, and, new in `botdev.9`, image input through a lazy-loaded Pixtral vision tower. It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
+`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 (`nemochonk`): 32 Metal kernels (19 native + 13 `BG4v3` compressed), the Tekken v15 tokenizer, native reasoning and tool-call parsing, 3-step MTP, lazy-loaded Pixtral vision, and, new in `botdev.10`, native Anthropic Messages API (`/v1/messages`) support for Claude Code (including streaming, thinking, tool calls, and images). It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
 
-Setup guide, client setup for `pi`, Cursor, Open WebUI, and Claude Code (DeepSeek builds) ([`bot.dev/local#connect`](https://bot.dev/local#connect)), 660-run prompt study, and 1-line installer: **[`https://bot.dev/local`](https://bot.dev/local)** · **[DeepSeek Prompt Guide](https://bot.dev/local/deepseek-prompting)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
+Setup guide, client setup for `pi`, Claude Code, Cursor, Cline, and Open WebUI ([`bot.dev/local#connect`](https://bot.dev/local#connect)), 660-run prompt study, and 1-line installer: **[`https://bot.dev/local`](https://bot.dev/local)** · **[DeepSeek Prompt Guide](https://bot.dev/local/deepseek-prompting)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
 
-## What is new in `v26.12.4-botdev.9` (code commit `1a433c2e`)
+## What is new in `v26.12.4-botdev.10`
+
+Prebuilt bundle: `mlx-serve-v26.12.4-botdev.10-darwin-arm64.tar.gz`, `107,717,573` bytes, SHA-256 `3333dcf89a29cef4eea476df5ede49a92789cff3f88431322fb5d9c28426f015`. It is published at [`botdevhq/mlx-serve-releases`](https://huggingface.co/botdevhq/mlx-serve-releases) and installed by `botdev-local` `v0.2.1`.
+
+### Native Anthropic `/v1/messages` for Mistral 5 (Claude Code)
+
+Mistral 5 builds (48 GB, 64 GB, 96 to 128 GB, and 256 GB+) now serve `POST /v1/messages` natively through the Tekken v15 renderer and reply decoder, so Claude Code and other Anthropic Messages API clients work out of the box alongside `/v1/chat/completions`.
+
+- **Full Messages feature set:** preserves system blocks (string or block array with `cache_control`), assistant thinking blocks, tool schemas and tool-call replay history, forced tool names, parallel tool limits, `stop_sequences`, `output_config.effort`, and ordered Pixtral image parts in user turns and tool results, over both JSON and SSE streaming.
+- **Background-call friendly default:** on `/v1/messages` only, requests that omit both `thinking` and `output_config.effort` (such as Claude Code title/classifier calls with small `max_tokens`) default to `low` reasoning effort so they return visible text and `end_turn` reliably. Enabled `thinking` defaults to `high`; finite thinking budgets arm a native closer.
+- **Zero leaked control tokens:** Tekken control tokens are filtered at the token-ID boundary and server-generated `toolu_*` IDs are emitted cleanly. `/v1/responses` still returns HTTP `400` with supported alternatives.
+- **Live verification:** passed `tests/test_mistral5_anthropic.py --vision` (JSON + SSE, thinking, tool replay, omitted-thinking `max_tokens=256` check, and Pixtral vision) on both Apple M4 Pro (Nano 95B 48 GB and 64 GB) and Apple M5 Ultra (Nano 95B 48 GB and Flash 422B), with `0` leaked tokens, `0` HTTP `503`s, `0` swapouts, and `0` Metal errors.
+- **Byte-identical default behavior:** with default settings, `botdev.10` produces byte-identical logprobs across all `1,536` lockbox probe rows on Nano 95B (48 GB and 64 GB) and `7/7` identical serial greedy outputs compared to `botdev.9`, with unchanged throughput.
+
+### Experimental opt-in kernel switches (both OFF by default)
+
+`botdev.10` also includes two opt-in experimental switches kept off by default while hardware qualification continues across M1 to M5 chips:
+
+- `MLX_SERVE_BG4_KSC6_FAST=1`: enables six-bit-phase `BG4v3` kernels (rates `15`, `25`, `35`). On Nano 95B 48 GB it speeds up M4 Pro (`+5%` to `+17%`) and M5 Ultra (`+4%` to `+6%`), while Flash 422B widths see `-5.3%` at `c=1`; floating-point summation order differs from the stock path. Kept off by default pending shape-based gating.
+- `MLX_SERVE_NEMOCHONK_MXFP8_QMV=1`: tries SDK QMV for 3- and 4-row NAX MXFP8 trunk shapes. Can also engage during 3- or 4-token hybrid prefix-cache prefill chunks (not only 3- or 4-stream decode), so single-stream outputs can differ when enabled. Kept off by default.
+
+## What was new in `v26.12.4-botdev.9` (code commit `1a433c2e`)
 
 Prebuilt bundle: `mlx-serve-v26.12.4-botdev.9-darwin-arm64.tar.gz`, `107,678,898` bytes, SHA-256 `0e0cf2d94d68492021dee98581a59bafe59f415bb1f812315d2d07f754fe5311`. It is published at [`botdevhq/mlx-serve-releases`](https://huggingface.co/botdevhq/mlx-serve-releases) and installed by `botdev-local` `v0.1.3`.
 
