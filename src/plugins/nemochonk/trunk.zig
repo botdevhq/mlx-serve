@@ -6,6 +6,8 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const env = @import("server_root").env;
+const mxfp8_qmv = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const device = @import("../../mlx/device.zig");
 const array = @import("../../mlx/array.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -148,6 +150,27 @@ pub const MtpHead = struct {
     layers: []MtpLayer,
 };
 
+const Mxfp8Path = enum { sdk, mlx, trial };
+const trial_widths = [_]c_int{ 5632, 7168, 22528 };
+const Mxfp8Kernel = enum { qmv, @"mlx-fallback" };
+var mxfp8_logged: [2][trial_widths.len][std.enums.values(Mxfp8Kernel).len]std.atomic.Value(bool) = @splat(@splat(@splat(.init(false))));
+
+fn mxfp8Path(rows: c_int, k: c_int, nax: bool, trial: bool) Mxfp8Path {
+    const min_qmm: c_int = if (nax) 3 else 5;
+    if (rows < min_qmm or rows > 8) return .sdk;
+    if (trial and rows <= 4 and std.mem.indexOfScalar(c_int, &trial_widths, k) != null) return .trial;
+    return .mlx;
+}
+
+// Report the actual kernel once per path and shape, including an SDK decline.
+fn reportMxfp8(rows: c_int, k: c_int, path: Mxfp8Kernel) void {
+    if (rows != 3 and rows != 4) return;
+    const i = std.mem.indexOfScalar(c_int, &trial_widths, k) orelse return;
+    const seen = &mxfp8_logged[@intCast(rows - 3)][i][@backingInt(path)];
+    if (seen.load(.monotonic) or seen.swap(true, .monotonic)) return;
+    log.info("[nemochonk] mxfp8 M={d} K={d} path={s}\n", .{ rows, k, @tagName(path) });
+}
+
 pub const Model = struct {
     c: *const config.Config,
     caps: abi.Caps,
@@ -162,6 +185,7 @@ pub const Model = struct {
     mtp_ready: bool = false,
     vision: ?media.State = null,
     tight_vision_mode: bool = false,
+    trial_qmv: bool = false,
 
     pub fn deinit(self: *Model) void {
         if (self.vision) |*v| {
@@ -222,16 +246,22 @@ pub const Model = struct {
         if (l.s.ctx == null and l.w_nk.ctx != null) {
             if (try kernels.denseLinearDecode(m.s, x, l.w_nk)) |y| return y;
         }
-        // For MXFP8 decode widths where mlx_quantized_matmul beats scalar mxfp8_qmv serially
-        // (R=3..8 on M5+, R=5..8 on M1-M4), bypass mxfp8_qmv while keeping prefillDqGemm for R > 8.
         if (l.s.ctx != null and l.mode == .mxfp8 and l.b.ctx == null) {
             const xsh = mlx.getShape(x);
             var rows: c_int = 1;
             if (xsh.len >= 2) {
                 for (xsh[0 .. xsh.len - 1]) |dim| rows *= dim;
             }
-            const min_qmm: c_int = if (device.naxAvailable()) 3 else 5;
-            if (rows >= min_qmm and rows <= 8) {
+            const k = if (xsh.len == 0) 0 else xsh[xsh.len - 1];
+            const path = mxfp8Path(rows, k, device.naxAvailable(), m.trial_qmv);
+            if (path == .trial) {
+                if (mxfp8_qmv.linear(x, l.w, l.s, m.s) catch null) |y| {
+                    reportMxfp8(rows, k, .qmv);
+                    return y;
+                }
+                reportMxfp8(rows, k, .@"mlx-fallback");
+            }
+            if (path != .sdk) {
                 var out = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(out);
                 try mlx.check(mlx.mlx_quantized_matmul(
@@ -906,6 +936,23 @@ pub fn load(ctx: *const abi.LoadCtx) !*Model {
         .blocks = blocks,
         .mtp = mtp,
         .mtp_ready = mtp != null,
+        .trial_qmv = env.one(.MLX_SERVE_NEMOCHONK_MXFP8_QMV),
     };
     return m;
+}
+
+test "nemochonk mxfp8 dispatch only trials wide M=3,4 on NAX" {
+    for ([_]c_int{ 1024, 4096, 5632, 7168, 8192, 22528 }) |k| {
+        for (0..10) |i| {
+            const rows: c_int = @intCast(i);
+            const wide = k == 5632 or k == 7168 or k == 22528;
+            const baseline: Mxfp8Path = if (rows >= 3 and rows <= 8) .mlx else .sdk;
+            try std.testing.expectEqual(baseline, mxfp8Path(rows, k, true, false));
+            try std.testing.expectEqual(if (wide and (rows == 3 or rows == 4)) Mxfp8Path.trial else baseline, mxfp8Path(rows, k, true, true));
+            for ([_]bool{ false, true }) |trial| {
+                const portable: Mxfp8Path = if (rows >= 5 and rows <= 8) .mlx else .sdk;
+                try std.testing.expectEqual(portable, mxfp8Path(rows, k, false, trial));
+            }
+        }
+    }
 }

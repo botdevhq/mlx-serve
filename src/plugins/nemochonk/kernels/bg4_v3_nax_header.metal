@@ -22,6 +22,19 @@ inline uint nc_bg4_decode_edge_fast(uint edge, uint fine_bits, uint c0, uint c1)
 template <int Rate, uint K, typename RowPtr, typename DstPtr>
 inline void nc_bg4_decode_block_g(RowPtr rp, thread uint& prev_w, uint g, uint kq, uint c0, uint c1,
                                   DstPtr dst) {
+    if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u) {
+        const uint s = 2u * g + (kq >> 1u);
+        const uint prev = kq < 2u ? prev_w : rp[6u * g + 2u];
+        const nc_bg4_block6 b = nc_bg4_half6<Rate, K>(rp, prev, s, kq & 1u);
+        prev_w = rp[6u * g + 5u];
+        // The caller already offset dst by kq. Each thread now writes eight consecutive groups.
+        dst += 7u * kq;
+        #define NC_BG4_I8_6(G) dst[G] = nc_bg4_dec6<Rate, G>(b);
+        NC_BG4_I8_6(0u) NC_BG4_I8_6(1u) NC_BG4_I8_6(2u) NC_BG4_I8_6(3u)
+        NC_BG4_I8_6(4u) NC_BG4_I8_6(5u) NC_BG4_I8_6(6u) NC_BG4_I8_6(7u)
+        #undef NC_BG4_I8_6
+        return;
+    }
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
     constexpr uint SW  = nc_bg4_sw_words<Rate>(K);

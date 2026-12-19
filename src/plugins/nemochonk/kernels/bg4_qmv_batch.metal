@@ -1,6 +1,5 @@
 // NemoChonk BG4v3 batched expert-grouped matvec (prefill tails & universal fallback).
-// WPL8!=0 (KSC=4, K%256==0, N%2==0): 8 output rows/SG = 32 rows/TG via coalesced WPL_SN8.
-// WPL8==0: general fallback (4 rows/TG, 1 row/SG) supporting all 5 rates and arbitrary K/N.
+// Paired rows use 4 or 8 lanes per dot. The general path uses one full SIMD group per row.
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint grp = threadgroup_position_in_grid.y;
@@ -10,11 +9,12 @@ const uint live = groups[gbase + 1u];
 if (live == 0u) return;
 const auto pair = groups + gbase + 2u;
 
-if (WPL8 != 0) {
-    const uint sub = lane >> 3u;
-    const uint thrN = lane & 7u;
-    const uint lane_base = sub << 3u;
-    const uint n0 = threadgroup_position_in_grid.x * 32u + sg * 8u + sub * 2u;
+if (ROWS_PER_TG != 4) {
+    constexpr uint Lanes = nc_bg4_sub_lanes<RATE, uint(K)>();
+    const uint sub = lane / Lanes;
+    const uint thrN = lane % Lanes;
+    const uint lane_base = sub * Lanes;
+    const uint n0 = threadgroup_position_in_grid.x * uint(ROWS_PER_TG) + sg * (64u / Lanes) + sub * 2u;
     if (n0 >= uint(N)) return;
     if (expert >= uint(NBANK)) {
         if (thrN == 0u) {
@@ -37,13 +37,13 @@ if (WPL8 != 0) {
         const auto x3 = x + size_t((USE_SRC != 0) ? src_rows[p3] : p3) * uint(K);
         float o00, o01, o10, o11, o20, o21, o30, o31;
         if (rem >= 4u) {
-            nc_bg4_dot2_m_wpl_sn8<RATE, uint(K), uint(N), 4u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x2, x3, o00, o01, o10, o11, o20, o21, o30, o31);
+            nc_bg4_dot2_m_wpl_sub<RATE, uint(K), uint(N), 4u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x2, x3, o00, o01, o10, o11, o20, o21, o30, o31);
         } else if (rem == 3u) {
-            nc_bg4_dot2_m_wpl_sn8<RATE, uint(K), uint(N), 3u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x2, x0, o00, o01, o10, o11, o20, o21, o30, o31);
+            nc_bg4_dot2_m_wpl_sub<RATE, uint(K), uint(N), 3u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x2, x0, o00, o01, o10, o11, o20, o21, o30, o31);
         } else if (rem == 2u) {
-            nc_bg4_dot2_m_wpl_sn8<RATE, uint(K), uint(N), 2u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x0, x0, o00, o01, o10, o11, o20, o21, o30, o31);
+            nc_bg4_dot2_m_wpl_sub<RATE, uint(K), uint(N), 2u, T>(stream, srow, expert, n0, thrN, lane_base, x0, x1, x0, x0, o00, o01, o10, o11, o20, o21, o30, o31);
         } else {
-            const float2 r = nc_bg4_dot2_wpl_sn8<RATE, uint(K), uint(N), T>(stream, srow, expert, n0, thrN, lane_base, x0);
+            const float2 r = nc_bg4_dot2_wpl_sub<RATE, uint(K), uint(N), T>(stream, srow, expert, n0, thrN, lane_base, x0);
             o00 = r.x; o01 = r.y; o10 = 0.0f; o11 = 0.0f; o20 = 0.0f; o21 = 0.0f; o30 = 0.0f; o31 = 0.0f;
         }
         if (thrN == 0u) {
@@ -88,7 +88,8 @@ for (uint j = 0u; j < uint(BM); ++j) {
     acc[j] = 0.0f;
 }
 
-if ((uint(K) & 127u) == 0u) {
+constexpr bool Shuffle6 = NC_BG4_FAST6 && KSC == 6u;
+if ((uint(K) & 127u) == 0u || Shuffle6) {
     const uint end_l    = (lane + 1u) * KSC;
     const uint wi_l     = (end_l - 1u) >> 5u;
     const uint rshift_l = (0u - end_l) & 31u;
@@ -99,16 +100,17 @@ if ((uint(K) & 127u) == 0u) {
     const uint fword_l  = (FB == 1u) ? (lane >> 3u) : (lane >> 2u);
     const uint fshift_l = (FB == 1u) ? (lane & 7u)  : ((lane & 3u) << 1u);
 
-    if (KSC == 4u) {
-        const uint prev_lane = (lane - 8u) & 31u;
-        const bool hi_lanes = (lane >= 8u);
+    if (KSC == 4u || Shuffle6) {
+        // First lane holding word w is floor(32*w/KSC). Word zero uses the prior stripe.
+        const uint prev_lane = (KSC == 4u) ? ((lane - 8u) & 31u) : ((wi_l == 0u) ? 0u : ((wi_l - 1u) * 32u / 6u));
+        const bool hi_lanes = (wi_l != 0u);
         uint prev_carry = 0u;
         #pragma clang loop unroll_count(2)
         for (uint g = 0u; g < uint(K) / 128u; ++g) {
-            const uint cw = r0[g * 4u + wi_l];
+            const uint cw = r0[g * KSC + wi_l];
             const uint sh_prev = simd_shuffle(cw, prev_lane);
             const uint p0 = hi_lanes ? sh_prev : prev_carry;
-            prev_carry = simd_shuffle(cw, 24u);
+            prev_carry = simd_shuffle(cw, (KSC == 4u) ? 24u : 31u);
             const uint fw = (FB == 0u) ? 0u : f0[g * (4u * FB) + fword_l];
             const float4 z = float4(as_type<char4>(nc_bg4_decode_hot<RATE>(cw, p0, rshift_l, lshift_l, need_prev, fw, fshift_l, c0_l, c1_l)));
             const uint xoff = g * 32u;
@@ -118,6 +120,14 @@ if ((uint(K) & 127u) == 0u) {
                 for (uint j = 1u; j < uint(BM); ++j) {
                     if (j < live) acc[j] += dot(z, float4(xp[j][xoff]));
                 }
+            }
+        }
+        if (Shuffle6 && (uint(K) & 127u) != 0u && lane < 16u) {
+            const uint off = (uint(K) / 128u) * 32u;
+            const float4 z = float4(as_type<char4>(nc_bg4_decode_at<RATE>(r0, SW, off + lane)));
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < uint(BM); ++j) {
+                if (j < live) acc[j] += dot(z, float4(xp[j][off]));
             }
         }
     } else {

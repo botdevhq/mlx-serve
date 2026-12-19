@@ -1,6 +1,6 @@
 // NemoChonk BG4v3 fused 2-tier grouped w1 matvec + exact clamped_relu2(round_mid=1) + sign_w2 + RHT-256.
 // Zero-spill scalar-register implementation with BM <= 4 (TG mem <= 4 KiB, TG = 256 -> 8 SGs).
-// Uses coalesced 8-lane word-per-lane decode (8 rows/SG in parallel) for KSC==4 && K % 256 == 0,
+// Uses 4 or 8 lanes per paired output for aligned K,
 // and executes clamped_relu2 + sign in parallel across all 32 lanes of each RHT simdgroup.
 // Universal M1-M5+ safe (zero NAX / zero if-constexpr). Requires K % 128 == 0, N % 256 == 0, rot_w2 == 256.
 
@@ -17,14 +17,15 @@ int slot = -1;
 uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
 
 if (USE_GROUPS != 0) {
-    const device uint* group = groups + gy * uint(BM + 2);
-    live = group[1];
+    // Index, not a device pointer: an input under 8 elements arrives in the constant address space.
+    const uint gb = gy * uint(BM + 2);
+    live = groups[gb + 1u];
     if (live == 0u) return;
-    slot = int(group[0]);
-    p0 = group[2];
-    p1 = (live > 1u) ? group[3] : p0;
-    p2 = (live > 2u) ? group[4] : p0;
-    p3 = (live > 3u) ? group[5] : p0;
+    slot = int(groups[gb]);
+    p0 = groups[gb + 2u];
+    p1 = (live > 1u) ? groups[gb + 3u] : p0;
+    p2 = (live > 2u) ? groups[gb + 4u] : p0;
+    p3 = (live > 3u) ? groups[gb + 5u] : p0;
 } else {
     const uint eid = inds[gy];
     slot = (eid < uint(E)) ? bg4_map[eid] : -1;
@@ -53,21 +54,24 @@ const device T* xb1 = x_rot + size_t(p1 / uint(TOPK)) * uint(K);
 const device T* xb2 = x_rot + size_t(p2 / uint(TOPK)) * uint(K);
 const device T* xb3 = x_rot + size_t(p3 / uint(TOPK)) * uint(K);
 
-const bool use_wpl = ((uint(K) <= 1024u) || (USE_GROUPS != 0)) && ((uint(K) & 255u) == 0u) && ((N_LO == 0 || is_hi) ? (nc_bg4_ksc<RATE_HI>() == 4u) : (nc_bg4_ksc<RATE_LO>() == 4u));
-const uint thrM = lane >> 3u;
-const uint thrN = lane & 7u;
-const uint lane_base = thrM << 3u;
+const bool six = (N_LO == 0 || is_hi) ? nc_bg4_ksc<RATE_HI>() == 6u : nc_bg4_ksc<RATE_LO>() == 6u;
+const bool use_wpl = (uint(K) & 255u) == 0u &&
+    (six ? bool(NC_BG4_FAST6) : (uint(K) <= 1024u || USE_GROUPS != 0));
+const uint lanes = (N_LO == 0 || is_hi) ? nc_bg4_sub_lanes<RATE_HI, uint(K)>() : nc_bg4_sub_lanes<RATE_LO, uint(K)>();
+const uint thrM = lane / lanes;
+const uint thrN = lane % lanes;
+const uint lane_base = thrM * lanes;
 
 if (use_wpl) {
     if (USE_GROUPS == 0 || BM <= 1 || live == 1u) {
-        for (uint ri = 0u; ri < 32u; ri += 8u) {
+        for (uint ri = 0u; ri < 32u; ri += 64u / lanes) {
             const uint n_loc0 = sg * 32u + ri + thrM * 2u;
             const uint n0 = n_blk + n_loc0;
             float2 vals;
             if (N_LO == 0 || is_hi) {
-                vals = nc_bg4_dot2_wpl_sn8<RATE_HI, uint(K), uint(N), T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0);
+                vals = nc_bg4_dot2_wpl_sub<RATE_HI, uint(K), uint(N), T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0);
             } else {
-                vals = nc_bg4_dot2_wpl_sn8<RATE_LO, uint(K), uint(N), T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0);
+                vals = nc_bg4_dot2_wpl_sub<RATE_LO, uint(K), uint(N), T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0);
             }
             if (thrN == 0u) {
                 tg_h[0][n_loc0]      = vals.x;
@@ -75,15 +79,15 @@ if (use_wpl) {
             }
         }
     } else if (BM >= 2 && live == 2u) {
-        for (uint ri = 0u; ri < 32u; ri += 8u) {
+        for (uint ri = 0u; ri < 32u; ri += 64u / lanes) {
             const uint n_loc0 = sg * 32u + ri + thrM * 2u;
             const uint n0 = n_blk + n_loc0;
             float o00 = 0.0f, o01 = 0.0f, o10 = 0.0f, o11 = 0.0f;
             float d20 = 0.0f, d21 = 0.0f, d30 = 0.0f, d31 = 0.0f;
             if (N_LO == 0 || is_hi) {
-                nc_bg4_dot2_m_wpl_sn8<RATE_HI, uint(K), uint(N), 2u, T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0, xb1, xb0, xb0, o00, o01, o10, o11, d20, d21, d30, d31);
+                nc_bg4_dot2_m_wpl_sub<RATE_HI, uint(K), uint(N), 2u, T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0, xb1, xb0, xb0, o00, o01, o10, o11, d20, d21, d30, d31);
             } else {
-                nc_bg4_dot2_m_wpl_sn8<RATE_LO, uint(K), uint(N), 2u, T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0, xb1, xb0, xb0, o00, o01, o10, o11, d20, d21, d30, d31);
+                nc_bg4_dot2_m_wpl_sub<RATE_LO, uint(K), uint(N), 2u, T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0, xb1, xb0, xb0, o00, o01, o10, o11, d20, d21, d30, d31);
             }
             if (thrN == 0u) {
                 tg_h[0][n_loc0] = o00; tg_h[0][n_loc0 + 1u] = o01;
@@ -91,15 +95,15 @@ if (use_wpl) {
             }
         }
     } else if (BM >= 3 && live == 3u) {
-        for (uint ri = 0u; ri < 32u; ri += 8u) {
+        for (uint ri = 0u; ri < 32u; ri += 64u / lanes) {
             const uint n_loc0 = sg * 32u + ri + thrM * 2u;
             const uint n0 = n_blk + n_loc0;
             float o00 = 0.0f, o01 = 0.0f, o10 = 0.0f, o11 = 0.0f;
             float o20 = 0.0f, o21 = 0.0f, d30 = 0.0f, d31 = 0.0f;
             if (N_LO == 0 || is_hi) {
-                nc_bg4_dot2_m_wpl_sn8<RATE_HI, uint(K), uint(N), 3u, T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb0, o00, o01, o10, o11, o20, o21, d30, d31);
+                nc_bg4_dot2_m_wpl_sub<RATE_HI, uint(K), uint(N), 3u, T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb0, o00, o01, o10, o11, o20, o21, d30, d31);
             } else {
-                nc_bg4_dot2_m_wpl_sn8<RATE_LO, uint(K), uint(N), 3u, T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb0, o00, o01, o10, o11, o20, o21, d30, d31);
+                nc_bg4_dot2_m_wpl_sub<RATE_LO, uint(K), uint(N), 3u, T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb0, o00, o01, o10, o11, o20, o21, d30, d31);
             }
             if (thrN == 0u) {
                 tg_h[0][n_loc0] = o00; tg_h[0][n_loc0 + 1u] = o01;
@@ -108,15 +112,15 @@ if (use_wpl) {
             }
         }
     } else if (BM >= 4) {
-        for (uint ri = 0u; ri < 32u; ri += 8u) {
+        for (uint ri = 0u; ri < 32u; ri += 64u / lanes) {
             const uint n_loc0 = sg * 32u + ri + thrM * 2u;
             const uint n0 = n_blk + n_loc0;
             float o00 = 0.0f, o01 = 0.0f, o10 = 0.0f, o11 = 0.0f;
             float o20 = 0.0f, o21 = 0.0f, o30 = 0.0f, o31 = 0.0f;
             if (N_LO == 0 || is_hi) {
-                nc_bg4_dot2_m_wpl_sn8<RATE_HI, uint(K), uint(N), 4u, T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb3, o00, o01, o10, o11, o20, o21, o30, o31);
+                nc_bg4_dot2_m_wpl_sub<RATE_HI, uint(K), uint(N), 4u, T>(hi_s, hi_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb3, o00, o01, o10, o11, o20, o21, o30, o31);
             } else {
-                nc_bg4_dot2_m_wpl_sn8<RATE_LO, uint(K), uint(N), 4u, T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb3, o00, o01, o10, o11, o20, o21, o30, o31);
+                nc_bg4_dot2_m_wpl_sub<RATE_LO, uint(K), uint(N), 4u, T>(lo_s, lo_sc, le, n0, thrN, lane_base, xb0, xb1, xb2, xb3, o00, o01, o10, o11, o20, o21, o30, o31);
             }
             if (thrN == 0u) {
                 tg_h[0][n_loc0] = o00; tg_h[0][n_loc0 + 1u] = o01;

@@ -7,7 +7,7 @@ const chat_mod = @import("chat.zig");
 /// survive: streaming delivers the same `text[0..index]` non-streaming keeps.
 const StopCut = struct { index: usize, token_keep: usize, matched: []const u8 };
 
-fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []const u8) ?StopCut {
+pub fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []const u8) ?StopCut {
     const emitted = text.len - @min(token_len, text.len);
     var best: ?StopCut = null;
     for (stops) |stop_seq| {
@@ -21,7 +21,7 @@ fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []const u8
 }
 
 /// Bytes at the end of `text`, at most `fresh` of them, that could still begin a stop string.
-fn stopPrefixTail(text: []const u8, fresh: usize, stops: []const []const u8) usize {
+pub fn stopPrefixTail(text: []const u8, fresh: usize, stops: []const []const u8) usize {
     var hold: usize = 0;
     for (stops) |stop| {
         var n = @min(stop.len -| 1, fresh);

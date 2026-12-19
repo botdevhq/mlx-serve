@@ -97,7 +97,14 @@ test "mxfp8 qmv: 1..8 rows no worse than MLX's matmul against the fp32 truth (K 
     xfm.device_gen_override = .{ .gen = 16, .phone = false }; // the gate is a perf choice; the numerics are checked on every Mac
     defer xfm.device_gen_override = null;
     // 320: a tensor-parallel rank's half of a 640-wide expert.
-    for ([_][2]c_int{ .{ 640, 2560 }, .{ 2560, 640 }, .{ 320, 2560 }, .{ 2560, 320 } }) |nk| try mxfp8Case(nk[0], nk[1]);
+    for ([_][2]c_int{ .{ 640, 2560 }, .{ 2560, 640 }, .{ 320, 2560 }, .{ 2560, 320 } }) |nk| try mxfp8Case(nk[0], nk[1], &.{ 1, 3, 5, 8 });
+}
+
+test "mxfp8 qmv: wide verify rows vs MLX and fp32" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const g = @import("../../../mlx/device.zig").deviceGeneration();
+    if (g.gen != 17 or g.phone) return error.SkipZigTest;
+    for ([_]c_int{ 5632, 7168, 22528 }) |k| try mxfp8Case(256, k, &.{ 3, 4 });
 }
 
 test "mxfp8 qmv: only the measured GPU generations (M4, M5) take the kernel" {
@@ -126,7 +133,7 @@ test "mxfp8 qmv: only the measured GPU generations (M4, M5) take the kernel" {
     }
 }
 
-fn mxfp8Case(N: c_int, K: c_int) !void {
+fn mxfp8Case(N: c_int, K: c_int, row_counts: []const c_int) !void {
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x8E4);
     const rnd = prng.random();
@@ -147,7 +154,7 @@ fn mxfp8Case(N: c_int, K: c_int) !void {
     var deq_t = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(deq_t);
     try mlx.check(mlx.mlx_transpose(&deq_t, deq, s));
-    for ([_]c_int{ 1, 3, 5, 8 }) |rows| {
+    for (row_counts) |rows| {
         const x = try randBf16(rnd, &.{ 1, rows, K }, s);
         defer _ = mlx.mlx_array_free(x);
         var x32 = mlx.mlx_array_new();

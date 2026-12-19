@@ -174,6 +174,11 @@ pub fn isRoute(path: []const u8, comptime p: []const u8) bool {
     return std.mem.eql(u8, path, p);
 }
 
+fn chatFormatRejectReason(path: []const u8, tok: ?*const @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer) ?[]const u8 {
+    if (!isRoute(path, "/v1/responses")) return null;
+    return if (mistral5.active(tok orelse return null)) mistral5.NO_RESPONSES else null;
+}
+
 pub const max_media_request_bytes: usize = 512 * 1024 * 1024;
 
 /// A coding agent keeps its screenshots in the history, as base64: chat takes what media takes.
@@ -692,17 +697,14 @@ pub fn handleConnection(
     //    3D) models get a clean 400 instead of reaching a prefill that has
     //    no transformer to run (the SIGSEGV class documented on
     //    textGenRejectReason).
-    const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
-    // These two surfaces render through the generic template path, which would hand a Mistral 5
-    // model another family's turns and pass its raw markers through as text. Refused by name.
-    const chat_only: ?[]const u8 = if (lm.tokenizer) |t| (if (mistral5.active(t)) mistral5.CHAT_ONLY else null) else null;
+    const text_gen_reject = textGenRejectReason(textGenTargetOf(lm)) orelse chatFormatRejectReason(path, lm.tokenizer);
 
     // ── WebSocket upgrade for /v1/responses ──
     // Detect Upgrade: websocket BEFORE the regular route dispatch so the
     // GET method (used for the upgrade handshake) doesn't fall through to
     // the 404 branch.
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos])) {
-        if (text_gen_reject orelse chat_only) |reason| {
+        if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;
         }
@@ -746,7 +748,7 @@ pub fn handleConnection(
         const body = request[header_end + 4 .. total_read];
         try handleEmbeddings(allocator, stream, body, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/messages")) {
-        if (text_gen_reject orelse chat_only) |reason| {
+        if (text_gen_reject) |reason| {
             try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
             return;
         }
@@ -754,7 +756,7 @@ pub fn handleConnection(
         const body = request[header_end + 4 .. total_read];
         try handleAnthropicMessages(allocator, stream, body, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/responses")) {
-        if (text_gen_reject orelse chat_only) |reason| {
+        if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;
         }
@@ -1584,4 +1586,18 @@ test {
     _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
     _ = @import("../../plugins/qwen4_exp/bill.zig");
     _ = @import("../media/qwen_mrope.zig");
+}
+
+test "Mistral5 Messages and chat pass the format gate, Responses names both alternatives" {
+    const t = std.testing;
+    var tok = try mistral5.makeTestTekkenTokenizer(t.allocator);
+    defer tok.deinit();
+    try t.expect(chatFormatRejectReason("/v1/messages", &tok) == null);
+    try t.expect(chatFormatRejectReason("/v1/chat/completions", &tok) == null);
+    const message = chatFormatRejectReason("/v1/responses", &tok).?;
+    try t.expect(std.mem.indexOf(u8, message, "/v1/messages") != null);
+    try t.expect(std.mem.indexOf(u8, message, "/v1/chat/completions") != null);
+    tok.pretok_style = .gpt2;
+    try t.expect(chatFormatRejectReason("/v1/responses", &tok) == null);
+    try t.expect(chatFormatRejectReason("/v1/responses", null) == null);
 }

@@ -131,7 +131,7 @@ pub fn launchW1GroupedRht256(
             &ins,
             &outs,
             BG4_W1_GROUPED_RHT256_SOURCE,
-            bg4_v3.BG4_HEADER_SOURCE,
+            bg4_v3.ksc6Header(bg4_v3.BG4_HEADER_SOURCE),
         );
     }
     const dt = mlx.mlx_array_dtype(x_rot);
@@ -183,7 +183,7 @@ pub fn launchW2Grouped(
     if (w2_grouped_kernel == null) {
         const ins = [_][*:0]const u8{ "act_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "groups" };
         const outs = [_][*:0]const u8{"y"};
-        w2_grouped_kernel = try makeKernel("mlxserve_nemochonk_bg4_w2_grouped", &ins, &outs, BG4_W2_GROUPED_SOURCE, bg4_v3.BG4_HEADER_SOURCE);
+        w2_grouped_kernel = try makeKernel("mlxserve_nemochonk_bg4_w2_grouped", &ins, &outs, BG4_W2_GROUPED_SOURCE, bg4_v3.ksc6Header(bg4_v3.BG4_HEADER_SOURCE));
     }
     const dt = mlx.mlx_array_dtype(act_rot);
     const n: c_int = @intCast(layer.latent_dim);

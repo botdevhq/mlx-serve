@@ -34,12 +34,12 @@ threadgroup half* tg_s1 = (threadgroup half*)(tg_buf_v4 + ((USE_SRC == 0 && BM =
 
 constexpr uint K_SUBS = uint(K) >> 6u;
 constexpr uint RW = nc_bg4_rw_words<RATE>(uint(K));
-constexpr bool USE_FAST32 = (nc_bg4_ksc<RATE>() == 4u);
+constexpr bool USE_FAST32 = NC_BG4_FAST6 || nc_bg4_ksc<RATE>() == 4u;
 
 const size_t first = size_t(expert) * uint(N);
 const device uint* base_s = stream + first * RW;
 
-// KSC=4 fast decode: 2 threads/row (1 row/thread, 32 contiguous weights, compile-time phase).
+// Constant-phase decode: 2 threads/row (1 row/thread, 32 contiguous weights, compile-time phase).
 const uint fd_row = tid >> 1u;
 const uint fd_hi = tid & 1u;
 const device uint* fd_rp = base_s + size_t(min(ns_tg + fd_row, uint(N) - 1u)) * RW;
@@ -47,7 +47,7 @@ uint fd_prev = 0u;
 threadgroup half4* fd_wdst_a = ((threadgroup half4*)(tg_w0 + fd_row * TG_STRIDE)) + (fd_hi * 8u);
 threadgroup half4* fd_wdst_b = ((threadgroup half4*)(tg_s1 + fd_row * TG_STRIDE)) + (fd_hi * 8u);
 
-// General KSC!=4 decode: 4 threads/row (2 rows/thread, 16 weights/row).
+// General decode: 4 threads/row (2 rows/thread, 16 weights/row).
 const uint kq_u = tid & 3u;
 const uint r_base = tid >> 2u;
 const uint c0_u = NC_BG4_C0[kq_u];

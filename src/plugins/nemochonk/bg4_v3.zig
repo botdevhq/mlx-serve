@@ -4,6 +4,8 @@
 //! Preserves native MXFP4 MTP experts alongside BG4v3 main trunk routed banks.
 
 const std = @import("std");
+const env = @import("server_root").env;
+const log = @import("../../sdk/util/log.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const device = @import("../../mlx/device.zig");
@@ -41,12 +43,54 @@ var prefill_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var rht_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_qmm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+// Latch the choice with the kernel cache so launch geometry and compiled code always agree.
+var ksc6_fast_env: ?bool = null;
+
+fn ksc6Fast() bool {
+    if (ksc6_fast_env) |fast| return fast;
+    const name = .MLX_SERVE_BG4_KSC6_FAST;
+    const fast = std.mem.eql(u8, env.span(name) orelse env.info(name).default, "1");
+    ksc6_fast_env = fast;
+    return fast;
+}
+
+pub fn ksc6Header(comptime header: [:0]const u8) [*:0]const u8 {
+    return if (ksc6Fast()) "#define NC_BG4_FAST6 1\n" ++ header else header.ptr;
+}
+
+// One line per observed decode width, plus the first wider prefill.
+var ksc6_logged: [34]bool = @splat(false);
+
+fn traceKsc6(layer: *const Layer, rows: c_int, path: []const u8) void {
+    if (!ksc6Fast()) return;
+    const idx: usize = @intCast(@min(rows, 33));
+    if (ksc6_logged[idx]) return;
+    const a = &layer.w1;
+    const b = &layer.w2;
+    if (!isKsc6(a.hi.rate) and !isKsc6(a.lo.rate) and !isKsc6(b.hi.rate) and !isKsc6(b.lo.rate)) return;
+    ksc6_logged[idx] = true;
+    log.info("[nemochonk] BG4 KSC6 fast path={s} rows={d} W1={d}/{d} W2={d}/{d} L={d} U={d}\n", .{
+        path, rows, a.hi.rate, a.lo.rate, b.hi.rate, b.lo.rate, layer.latent_dim, layer.inter_dim,
+    });
+}
+
+fn qmvRowsPerTg(rate: u8, k: c_int, n: c_int, fast: bool) c_int {
+    if (@rem(k, 256) != 0 or @rem(n, 2) != 0) return 4;
+    if (!isKsc6(rate)) return 32;
+    if (!fast) return 4;
+    return if (@rem(k, 512) == 0) 32 else 64;
+}
+
 pub fn isValidRate(rate: i32) bool {
     return rate == 15 or rate == 20 or rate == 25 or rate == 30 or rate == 35;
 }
 
+fn isKsc6(rate: u8) bool {
+    return rate == 15 or rate == 25 or rate == 35;
+}
+
 pub fn coarseWords(k: usize, rate: u8) usize {
-    const ksc: usize = if (rate == 15 or rate == 25 or rate == 35) 6 else 4;
+    const ksc: usize = if (isKsc6(rate)) 6 else 4;
     return (k * ksc) / 128;
 }
 
@@ -451,15 +495,20 @@ fn launchW1Simd(s: Stream, layer: *const Layer, x_rot: Array, inds_u32: Array, r
     if (w1_simd_kernel == null) {
         const ins = [_][*:0]const u8{ "x_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "bg4_map", "inds" };
         const outs = [_][*:0]const u8{"y"};
-        w1_simd_kernel = try makeKernel("mlxserve_nemochonk_bg4_w1_simd", &ins, &outs, BG4_W1_SIMD_SOURCE, BG4_HEADER_SOURCE);
+        w1_simd_kernel = try makeKernel("mlxserve_nemochonk_bg4_w1_simd", &ins, &outs, BG4_W1_SIMD_SOURCE, ksc6Header(BG4_HEADER_SOURCE));
     }
     const dt = mlx.mlx_array_dtype(x_rot);
     const n: c_int = @intCast(layer.inter_dim);
     const k: c_int = @intCast(layer.latent_dim);
     const pairs = rows * topk;
+    // Mixed KSC tiers share one grid and keep the full-group single-row dot.
+    const rows_per_tg: c_int = if (isKsc6(layer.w1.hi.rate) and isKsc6(layer.w1.lo.rate))
+        qmvRowsPerTg(layer.w1.hi.rate, k, n, ksc6Fast())
+    else
+        4;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + 3, 4) * 128, pairs, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + rows_per_tg - 1, rows_per_tg) * 128, pairs, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ pairs, n }, 2, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
@@ -468,6 +517,7 @@ fn launchW1Simd(s: Stream, layer: *const Layer, x_rot: Array, inds_u32: Array, r
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", n));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", topk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS_PER_TG", rows_per_tg));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", @intCast(layer.num_experts)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_HI", @intCast(layer.n_hi)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_LO", @intCast(layer.n_lo)));
@@ -485,7 +535,7 @@ fn launchW2Simd(s: Stream, layer: *const Layer, act_rot: Array, inds_u32: Array,
     if (w2_simd_kernel == null) {
         const ins = [_][*:0]const u8{ "act_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "bg4_map", "inds", "scores" };
         const outs = [_][*:0]const u8{"y"};
-        w2_simd_kernel = try makeKernel("mlxserve_nemochonk_bg4_w2_simd", &ins, &outs, BG4_W2_SIMD_SOURCE, BG4_HEADER_SOURCE);
+        w2_simd_kernel = try makeKernel("mlxserve_nemochonk_bg4_w2_simd", &ins, &outs, BG4_W2_SIMD_SOURCE, ksc6Header(BG4_HEADER_SOURCE));
     }
     const dt = mlx.mlx_array_dtype(act_rot);
     const n: c_int = @intCast(layer.latent_dim);
@@ -686,7 +736,7 @@ fn launchQmvBatch(
     if (qmv_batch_kernel == null) {
         const ins = [_][*:0]const u8{ "x", "stream", "srow", "groups", "src_rows" };
         const outs = [_][*:0]const u8{"y"};
-        qmv_batch_kernel = try makeKernel("mlxserve_nemochonk_bg4_qmv_batch", &ins, &outs, BG4_QMV_BATCH_SOURCE, BG4_HEADER_SOURCE);
+        qmv_batch_kernel = try makeKernel("mlxserve_nemochonk_bg4_qmv_batch", &ins, &outs, BG4_QMV_BATCH_SOURCE, ksc6Header(BG4_HEADER_SOURCE));
     }
     const xc = try ensureContig(x, s);
     defer _ = mlx.mlx_array_free(xc);
@@ -695,8 +745,7 @@ fn launchQmvBatch(
     defer _ = mlx.mlx_array_free(grp_arr);
     const src_arg = if (use_src) src_rows else grp_arr;
 
-    const use_wpl8 = (bank.rate == 20 or bank.rate == 30) and @rem(k, 256) == 0 and @rem(n, 2) == 0;
-    const rows_per_tg: c_int = if (use_wpl8) 32 else 4;
+    const rows_per_tg = qmvRowsPerTg(bank.rate, k, n, ksc6Fast());
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + rows_per_tg - 1, rows_per_tg) * 128, @intCast(groups.n_groups), 1));
@@ -709,7 +758,7 @@ fn launchQmvBatch(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", @intCast(groups.width)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USE_SRC", @intFromBool(use_src)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NBANK", @intCast(bank.count)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WPL8", @intFromBool(use_wpl8)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS_PER_TG", rows_per_tg));
 
     var out: [1]Array = undefined;
     try runKernel(qmv_batch_kernel.?, cfg, &.{ xc, bank.stream, bank.scale, grp_arr, src_arg }, s, &out);
@@ -782,7 +831,7 @@ fn launchNaxQmm(
     if (nax_qmm_kernel == null) {
         const ins = [_][*:0]const u8{ "xq", "stream", "srow", "ascale", "tiles", "nbank" };
         const outs = [_][*:0]const u8{"y"};
-        nax_qmm_kernel = try makeKernel("mlxserve_nemochonk_bg4_nax_qmm", &ins, &outs, BG4_NAX_QMM_SOURCE, BG4_NAX_HEADER_SOURCE);
+        nax_qmm_kernel = try makeKernel("mlxserve_nemochonk_bg4_nax_qmm", &ins, &outs, BG4_NAX_QMM_SOURCE, ksc6Header(BG4_NAX_HEADER_SOURCE));
     }
     const tile_u32: [*]const u32 = @ptrCast(tiles.ptr);
     const tile_arr = mlx.mlx_array_new_data(tile_u32, &[_]c_int{@intCast(tiles.len * 3)}, 1, .uint32);
@@ -869,7 +918,7 @@ fn launchSimdQmm(
     if (simd_qmm_kernel == null) {
         const ins = [_][*:0]const u8{ "xh", "ascale", "stream", "srow", "tiles", "src_rows", "nbank" };
         const outs = [_][*:0]const u8{"y"};
-        simd_qmm_kernel = try makeKernel("mlxserve_nemochonk_bg4_simd_qmm", &ins, &outs, BG4_SIMD_QMM_SOURCE, BG4_SIMD_QMM_HEADER_SOURCE);
+        simd_qmm_kernel = try makeKernel("mlxserve_nemochonk_bg4_simd_qmm", &ins, &outs, BG4_SIMD_QMM_SOURCE, ksc6Header(BG4_SIMD_QMM_HEADER_SOURCE));
     }
     const tile_u32: [*]const u32 = @ptrCast(tiles.ptr);
     const tile_arr = mlx.mlx_array_new_data(tile_u32, &[_]c_int{@intCast(tiles.len * 3)}, 1, .uint32);
@@ -1367,8 +1416,9 @@ pub fn forward(
         return forwardCpu(s, layer, latent, inds_u32, wts_f32, clamp_scale);
     }
 
-    // Zero-sync GPU-grouped decode for MTP verify (R=2..4) and batched decode (R=2..32).
+    // Zero-sync GPU-grouped decode starts at three rows and batches up to four tokens per expert.
     if (bg4_decode.canUseGroupedDecode(layer, rows, topk)) {
+        traceKsc6(layer, rows, "grouped");
         return bg4_decode.forwardGroupedDecode(s, layer, latent, inds_u32, wts_f32, rows, topk, clamp_scale);
     }
 
@@ -1377,10 +1427,12 @@ pub fn forward(
         const x_rot = try launchRht(s, latent, layer.sign_w1, layer.rot_w1, false, clamp_scale);
         defer _ = mlx.mlx_array_free(x_rot);
         if (bg4_decode.canUseFusedW1Rht256(layer)) {
+            traceKsc6(layer, rows, "fused");
             const act_rot = try bg4_decode.launchW1GroupedRht256(s, layer, x_rot, inds_u32, null, rows, topk, 1, clamp_scale);
             defer _ = mlx.mlx_array_free(act_rot);
             return launchW2Simd(s, layer, act_rot, inds_u32, wts_f32, rows, topk);
         }
+        traceKsc6(layer, rows, "simd");
         const h1 = try launchW1Simd(s, layer, x_rot, inds_u32, rows, topk);
         defer _ = mlx.mlx_array_free(h1);
         const act_rot = try launchRht(s, h1, layer.sign_w2, layer.rot_w2, true, clamp_scale);
@@ -1394,6 +1446,7 @@ pub fn forward(
     // Cap simd_qmm tile_m to 32 on <=1024-row chunks (e.g., 512-tok M1-M4 prefill) so one hot
     // expert does not force BM=64 register pressure and zero-padded MMA across all ~460 small tiles.
     const tile_m: usize = if (mode == .simd_qmm and rows <= 1024) 32 else 64;
+    traceKsc6(layer, rows, @tagName(mode));
     return forwardPrefillGpu(s, layer, latent, inds_u32, wts_f32, clamp_scale, mode, 4, tile_m);
 }
 
@@ -1567,6 +1620,10 @@ test "nemochonk bg4_v3: GPU SIMD decode and batched prefill match exact CPU refe
         .{ .e = 16, .n_hi = 16, .topk = 10, .l = 768, .u = 4096, .r1 = 256, .r2 = 256, .hw1 = 20, .hw2 = 20, .lw1 = 20, .lw2 = 20, .rows = 1 },
         .{ .e = 16, .n_hi = 10, .topk = 10, .l = 768, .u = 4096, .r1 = 256, .r2 = 256, .hw1 = 30, .hw2 = 30, .lw1 = 20, .lw2 = 20, .rows = 4 },
         .{ .e = 16, .n_hi = 8, .topk = 10, .l = 768, .u = 4096, .r1 = 256, .r2 = 1024, .hw1 = 15, .hw2 = 35, .lw1 = 25, .lw2 = 30, .rows = 2 },
+        .{ .e = 8, .n_hi = 8, .topk = 4, .l = 768, .u = 4096, .r1 = 256, .r2 = 256, .hw1 = 25, .hw2 = 15, .lw1 = 25, .lw2 = 15, .rows = 1 },
+        .{ .e = 8, .n_hi = 4, .topk = 4, .l = 768, .u = 4096, .r1 = 256, .r2 = 256, .hw1 = 25, .hw2 = 15, .lw1 = 15, .lw2 = 25, .rows = 2 },
+        .{ .e = 4, .n_hi = 2, .topk = 4, .l = 768, .u = 1024, .r1 = 256, .r2 = 256, .hw1 = 25, .hw2 = 25, .lw1 = 15, .lw2 = 15, .rows = 3 },
+        .{ .e = 4, .n_hi = 2, .topk = 4, .l = 768, .u = 1024, .r1 = 256, .r2 = 1024, .hw1 = 35, .hw2 = 25, .lw1 = 25, .lw2 = 35, .rows = 4 },
     };
 
     for (cases, 0..) |tc, ci| {
@@ -1921,6 +1978,76 @@ test "nemochonk bg4_v3: Flash 422B widths (L=1536, U=7168, 1-tier 30/30) simd_qm
             const y_dec = try bg4_decode.forwardGroupedDecode(s, &layer, x_bf, inds_a, wts_a, rows, topk, 16.0);
             defer _ = mlx.mlx_array_free(y_dec);
             try checkClose(s, ref_f, y_dec);
+        }
+    }
+}
+
+test "nemochonk bg4_v3: KSC6 launch geometry respects the switch and paired row bounds" {
+    for ([_]u8{ 15, 25, 35 }) |rate| {
+        try testing.expectEqual(4, qmvRowsPerTg(rate, 768, 4096, false));
+        try testing.expectEqual(64, qmvRowsPerTg(rate, 768, 4096, true));
+        try testing.expectEqual(32, qmvRowsPerTg(rate, 4096, 768, true));
+        try testing.expectEqual(4, qmvRowsPerTg(rate, 384, 128, true));
+        try testing.expectEqual(4, qmvRowsPerTg(rate, 512, 127, true));
+    }
+    for ([_]u8{ 20, 30 }) |rate| {
+        for ([_]bool{ false, true }) |fast| {
+            try testing.expectEqual(32, qmvRowsPerTg(rate, 768, 4096, fast));
+            try testing.expectEqual(4, qmvRowsPerTg(rate, 128, 768, fast));
+        }
+    }
+    const nano: Layer = .{ .latent_dim = 768, .inter_dim = 4096 };
+    for (1..34) |rows| {
+        try testing.expectEqual(rows >= 3 and rows <= 32, bg4_decode.canUseGroupedDecode(&nano, @intCast(rows), 10));
+    }
+}
+
+test "nemochonk bg4_v3: KSC6 block edges, phase and fine planes agree with decodeI8At" {
+    const c0 = [_]u32{ 2256053735, 2307823053, 757290639, 202243275 };
+    const c1 = [_]u32{ 3975542247, 4239313087, 1619884813, 2437584051 };
+    var prng = std.Random.DefaultPrng.init(0x641425);
+    const random = prng.random();
+    var storage: [rowWords(7168, 35)]u32 = undefined;
+    for ([_]u8{ 15, 25, 35 }) |rate| {
+        const fb: usize = (rate - 15) / 10;
+        const delta: i32 = if (rate == 25) 24 else 12;
+        for ([_]usize{ 256, 768, 1536, 2048, 4096, 5632, 7168 }) |k| {
+            const row = storage[0..rowWords(k, rate)];
+            const sw = coarseWords(k, rate);
+            for (0..20) |trial| {
+                for (row) |*word| word.* = switch (trial) {
+                    0 => 0,
+                    1 => 0xffffffff,
+                    2 => 0x80000001,
+                    3 => 0xaaaaaaaa,
+                    else => random.int(u32),
+                };
+                var prev: u32 = 0;
+                for (0..k / 64) |s| {
+                    const w = row[3 * s ..][0..3];
+                    const stream = (@as(u128, prev) << 96) | (@as(u128, w[0]) << 64) | (@as(u128, w[1]) << 32) | w[2];
+                    prev = w[2];
+                    for (0..16) |g| {
+                        const edge: u32 = @intCast((stream >> @intCast(90 - 6 * g)) & 0x3fff);
+                        const x = edge ^ (edge >> 7) ^ 0x2a55;
+                        const a = x *% c0[g % 4];
+                        const b = x *% c1[g % 4] +% 0x5b93a71d;
+                        const actual = decodeI8At(row, sw, s * 16 + g, rate);
+                        for (actual, 0..) |v, i| {
+                            const shift: u5 = @intCast(i * 8);
+                            const u: i32 = @intCast((a >> shift) & 255);
+                            const t: i32 = @intCast((b >> shift) & 255);
+                            const coarse = (u >> 3) + (t >> 3) + 4 * ((u & 7) + (t & 7));
+                            const fine: i32 = if (fb == 0) 0 else blk: {
+                                const word = row[sw + 2 * fb * s + g * fb / 8];
+                                const bit: u5 = @intCast(i * 8 + g * fb % 8);
+                                break :blk @intCast((word >> bit) & @as(u32, if (fb == 1) 1 else 3));
+                            };
+                            try testing.expectEqual(coarse + delta * fine - rateBias(rate), @as(i32, v));
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -13,6 +13,8 @@ pub const ThinkBound = struct {
     budget: u32,
     opener_id: ?u32,
     closer_id: u32,
+    /// A call opener may also end a thought without an explicit closing marker.
+    implicit_closer_id: ?u32 = null,
     forced: []const u32,
     in_think: bool,
     /// A channel opener that also starts the answer (Gemma 4's `<|channel>`) opens the thought only when this
@@ -28,7 +30,7 @@ pub const ThinkBound = struct {
     fn stepPhase(self: *const ThinkBound, in_think: *bool, opener_seen: *bool, id: u32) StepKind {
         const after_opener = opener_seen.*;
         opener_seen.* = false;
-        if (id == self.closer_id) {
+        if (id == self.closer_id or id == self.implicit_closer_id) {
             in_think.* = false;
             return .closed;
         } else if (after_opener and id == self.opener_next.?) {

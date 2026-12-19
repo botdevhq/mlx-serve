@@ -175,7 +175,7 @@ inline uint nc_bg4_decode_hot(uint word, uint prev, uint rshift, uint lshift, bo
 }
 
 
-// Compile-time phase KSC=4 exact signed codebook decode (eliminates constant-table indexing & runtime shifts).
+// Compile-time phase exact signed codebook decode (eliminates constant-table indexing & runtime shifts).
 template <int Rate, uint Phase>
 inline uint nc_bg4_dec4_c(uint edge, uint fine_bits) {
     constexpr uint FB    = nc_bg4_fbits<Rate>();
@@ -192,10 +192,157 @@ inline uint nc_bg4_dec4_c(uint edge, uint fine_bits) {
     return (c + DELTA * fine_bits + OFF) ^ 0x80808080u;
 }
 
+#ifndef NC_BG4_FAST6
+#define NC_BG4_FAST6 0
+#endif
+
+// Four lanes cover 256 weights. Use eight when the longer step divides K.
+template <int Rate, uint K>
+constexpr uint nc_bg4_sub_lanes() {
+    return (nc_bg4_ksc<Rate>() == 6u && (K & 511u) != 0u) ? 4u : 8u;
+}
+
+struct nc_bg4_block6 {
+    uint4 coarse; // preceding word, then 96 bits in stream order
+    uint4 fine;
+};
+
+template <uint G>
+inline uint nc_bg4_edge6(uint4 words) {
+    constexpr uint End = (G + 1u) * 6u;
+    constexpr uint Wi = (End - 1u) >> 5u;
+    constexpr uint R = (0u - End) & 31u;
+    const uint hi = R > 18u ? (words[Wi] << (End & 31u)) : 0u;
+    return ((words[Wi + 1u] >> R) | hi) & 0x3FFFu;
+}
+
+template <int Rate, uint G>
+inline uint nc_bg4_dec6(nc_bg4_block6 b) {
+    constexpr uint FB = nc_bg4_fbits<Rate>();
+    constexpr uint Mask = ((1u << FB) - 1u) * 0x01010101u;
+    const uint fine = (b.fine[(G * FB) >> 3u] >> ((G * FB) & 7u)) & Mask;
+    return nc_bg4_dec4_c<Rate, G & 3u>(nc_bg4_edge6<G>(b.coarse), fine);
+}
+
+template <int Rate, uint K, uint Lanes, typename RowPtr>
+inline nc_bg4_block6 nc_bg4_load6(RowPtr row, uint s, uint thr, uint base, thread uint& carry) {
+    constexpr uint FB = nc_bg4_fbits<Rate>();
+    constexpr uint SW = nc_bg4_sw_words<Rate>(K);
+    const bool active = (K % (64u * Lanes) == 0u) || s < K / 64u;
+    // Odd blocks start four bytes off an eight-byte boundary.
+    const uint w2 = active ? row[3u * s + 2u] : 0u;
+    const uint up = simd_shuffle_up(w2, 1u);
+    const uint prev = thr == 0u ? carry : up;
+    carry = simd_shuffle(w2, base + Lanes - 1u);
+    nc_bg4_block6 b = { uint4(0u), uint4(0u) };
+    if (active) {
+        b.coarse = uint4(prev, row[3u * s], row[3u * s + 1u], w2);
+        if (FB == 1u) {
+            const uint2 f = nc_bg4_ld_u2(row + SW, s);
+            b.fine = uint4(f.x, f.y, 0u, 0u);
+        } else if (FB == 2u) {
+            b.fine = nc_bg4_ld_u4(row + SW, s);
+        }
+    }
+    return b;
+}
+
+// Each QMM thread writes eight groups. Rebase the upper 48 bits and their
+// preceding byte so both halves share the same eight compile-time shifts.
+template <int Rate, uint K, typename RowPtr>
+inline nc_bg4_block6 nc_bg4_half6(RowPtr row, uint prev, uint s, uint hi) {
+    constexpr uint FB = nc_bg4_fbits<Rate>();
+    constexpr uint SW = nc_bg4_sw_words<Rate>(K);
+    const uint w0 = row[3u * s], w1 = row[3u * s + 1u], w2 = row[3u * s + 2u];
+    nc_bg4_block6 b;
+    b.coarse = hi ? uint4(w1 >> 16u, (w1 << 16u) | (w2 >> 16u), w2 << 16u, 0u)
+                  : uint4(prev, w0, w1, 0u);
+    b.fine = uint4(0u);
+    if (FB == 1u) {
+        b.fine.x = row[SW + 2u * s + hi];
+    } else if (FB == 2u) {
+        const uint2 f = nc_bg4_ld_u2(row + SW, 2u * s + hi);
+        b.fine = uint4(f.x, f.y, 0u, 0u);
+    }
+    return b;
+}
+
+struct nc_bg4_acc6 {
+    float2 a, b, c, d;
+};
+
+template <uint Lanes>
+inline float nc_bg4_sum6(float x) {
+    if (Lanes == 32u) return simd_sum(x);
+    if (Lanes == 8u) x += simd_shuffle_down(x, 4u);
+    x += simd_shuffle_down(x, 2u);
+    return x + simd_shuffle_down(x, 1u);
+}
+
+template <uint Lanes>
+inline float2 nc_bg4_finish6(float2 v, float2 scale) {
+    return float2(nc_bg4_sum6<Lanes>(v.x), nc_bg4_sum6<Lanes>(v.y)) * scale;
+}
+
+template <int Rate, uint K, uint N, uint M, uint Lanes, bool Pair,
+          typename StreamPtr, typename ScalePtr, typename XPtr>
+inline nc_bg4_acc6 nc_bg4_dot6(StreamPtr stream, ScalePtr srow, uint expert, uint n,
+                               uint thr, uint base, XPtr x0, XPtr x1, XPtr x2, XPtr x3) {
+    constexpr uint RW = nc_bg4_rw_words<Rate>(K);
+    const size_t row = size_t(expert) * N + n;
+    const auto r0 = stream + row * RW;
+    uint carry0 = 0u, carry1 = 0u;
+    nc_bg4_acc6 out = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
+    #pragma clang loop unroll(disable)
+    for (uint step = 0u; step < K / 64u; step += Lanes) {
+        const uint s = step + thr;
+        const nc_bg4_block6 a = nc_bg4_load6<Rate, K, Lanes>(r0, s, thr, base, carry0);
+        nc_bg4_block6 b = a;
+        if (Pair) b = nc_bg4_load6<Rate, K, Lanes>(r0 + RW, s, thr, base, carry1);
+        if (K % (64u * Lanes) != 0u && s >= K / 64u) continue;
+        // Consume each decoded pair immediately, sharing it across up to four tokens.
+        #define NC_BG4_MAC6(X, A) { \
+            const float4 v = nc_bg4_ld4(X + off); \
+            A.x += dot(z0, v); \
+            if (Pair) A.y += dot(z1, v); \
+        }
+        #define NC_BG4_GROUP6(G) { \
+            const uint off = 64u * s + 4u * G; \
+            const float4 z0 = float4(as_type<char4>(nc_bg4_dec6<Rate, G>(a))); \
+            const float4 z1 = float4(as_type<char4>(nc_bg4_dec6<Rate, G>(b))); \
+            NC_BG4_MAC6(x0, out.a) \
+            if (M >= 2u) NC_BG4_MAC6(x1, out.b) \
+            if (M >= 3u) NC_BG4_MAC6(x2, out.c) \
+            if (M >= 4u) NC_BG4_MAC6(x3, out.d) \
+        }
+        NC_BG4_GROUP6(0u)  NC_BG4_GROUP6(1u)  NC_BG4_GROUP6(2u)  NC_BG4_GROUP6(3u)
+        NC_BG4_GROUP6(4u)  NC_BG4_GROUP6(5u)  NC_BG4_GROUP6(6u)  NC_BG4_GROUP6(7u)
+        NC_BG4_GROUP6(8u)  NC_BG4_GROUP6(9u)  NC_BG4_GROUP6(10u) NC_BG4_GROUP6(11u)
+        NC_BG4_GROUP6(12u) NC_BG4_GROUP6(13u) NC_BG4_GROUP6(14u) NC_BG4_GROUP6(15u)
+        #undef NC_BG4_GROUP6
+        #undef NC_BG4_MAC6
+    }
+    const float2 scale = float2(float(srow[row]), Pair ? float(srow[row + 1u]) : 0.0f) * nc_bg4_unit<Rate>();
+    out.a = nc_bg4_finish6<Lanes>(out.a, scale);
+    if (M >= 2u) out.b = nc_bg4_finish6<Lanes>(out.b, scale);
+    if (M >= 3u) out.c = nc_bg4_finish6<Lanes>(out.c, scale);
+    if (M >= 4u) out.d = nc_bg4_finish6<Lanes>(out.d, scale);
+    return out;
+}
+
 // Decode 32 contiguous weights (1 row per thread, 2 threads per row: hi_half in {0, 1}) for KSC=4
 // sub-block s into 8 contiguous half4 slots using compile-time phase constants.
 template <int Rate, uint K, typename RowPtr, typename Half4DstPtr>
 inline void nc_bg4_decode_half32_sub(RowPtr rp, thread uint& prev_w, uint s, uint hi_half, Half4DstPtr dst) {
+    if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u) {
+        const nc_bg4_block6 b = nc_bg4_half6<Rate, K>(rp, prev_w, s, hi_half);
+        prev_w = rp[3u * s + 2u];
+        #define NC_BG4_HALF6(G) dst[G] = half4(as_type<char4>(nc_bg4_dec6<Rate, G>(b)));
+        NC_BG4_HALF6(0u) NC_BG4_HALF6(1u) NC_BG4_HALF6(2u) NC_BG4_HALF6(3u)
+        NC_BG4_HALF6(4u) NC_BG4_HALF6(5u) NC_BG4_HALF6(6u) NC_BG4_HALF6(7u)
+        #undef NC_BG4_HALF6
+        return;
+    }
     constexpr uint FB = nc_bg4_fbits<Rate>();
     constexpr uint SW = nc_bg4_sw_words<Rate>(K);
     const uint2 cw = nc_bg4_ld_u2(rp, s);
@@ -270,10 +417,14 @@ inline void nc_bg4_wpl_word8_m(uint cw0, uint prev0, uint fw0a, uint fw0b,
     #undef NC_WPL_GM
 }
 
-// 8-lane sub-simdgroup coalesced word-per-lane 2-row dot for KSC==4 and K % 256 == 0 (e.g., K=768).
+// Subgroup width is nc_bg4_sub_lanes<Rate, K>() for both single and shared experts.
 template <int Rate, uint K, uint N, typename T, typename StreamPtr, typename ScalePtr, typename XPtr>
-inline float2 nc_bg4_dot2_wpl_sn8(StreamPtr stream, ScalePtr srow, uint expert, uint n,
+inline float2 nc_bg4_dot2_wpl_sub(StreamPtr stream, ScalePtr srow, uint expert, uint n,
                                   uint thrN, uint lane_base, XPtr x_row) {
+    if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
+        return nc_bg4_dot6<Rate, K, N, 1u, nc_bg4_sub_lanes<Rate, K>(), true>(
+            stream, srow, expert, n, thrN, lane_base, x_row, x_row, x_row, x_row).a;
+    }
     constexpr uint FB = nc_bg4_fbits<Rate>();
     constexpr uint SW = nc_bg4_sw_words<Rate>(K);
     constexpr uint RW = nc_bg4_rw_words<Rate>(K);
@@ -314,7 +465,7 @@ inline float2 nc_bg4_dot2_wpl_sn8(StreamPtr stream, ScalePtr srow, uint expert, 
 }
 
 template <int Rate, uint K, uint N, uint M, typename T, typename StreamPtr, typename ScalePtr, typename XPtr>
-inline void nc_bg4_dot2_m_wpl_sn8(StreamPtr stream, ScalePtr srow, uint expert, uint n0,
+inline void nc_bg4_dot2_m_wpl_sub(StreamPtr stream, ScalePtr srow, uint expert, uint n0,
                                   uint thrN, uint lane_base,
                                   XPtr x_base0, XPtr x_base1,
                                   XPtr x_base2, XPtr x_base3,
@@ -322,6 +473,13 @@ inline void nc_bg4_dot2_m_wpl_sn8(StreamPtr stream, ScalePtr srow, uint expert, 
                                   thread float& o10, thread float& o11,
                                   thread float& o20, thread float& o21,
                                   thread float& o30, thread float& o31) {
+    if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
+        const nc_bg4_acc6 v = nc_bg4_dot6<Rate, K, N, M, nc_bg4_sub_lanes<Rate, K>(), true>(
+            stream, srow, expert, n0, thrN, lane_base, x_base0, x_base1, x_base2, x_base3);
+        o00 = v.a.x; o01 = v.a.y; o10 = v.b.x; o11 = v.b.y;
+        o20 = v.c.x; o21 = v.c.y; o30 = v.d.x; o31 = v.d.y;
+        return;
+    }
     constexpr uint FB = nc_bg4_fbits<Rate>();
     constexpr uint SW = nc_bg4_sw_words<Rate>(K);
     constexpr uint RW = nc_bg4_rw_words<Rate>(K);
@@ -369,6 +527,10 @@ inline void nc_bg4_dot2_m_wpl_sn8(StreamPtr stream, ScalePtr srow, uint expert, 
 template <int Rate, uint K, uint N, typename T, typename StreamPtr, typename ScalePtr>
 inline float nc_bg4_dot1(StreamPtr stream, ScalePtr srow,
                          uint expert, uint n, uint lane, const device T* x_row) {
+    if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
+        return nc_bg4_dot6<Rate, K, N, 1u, 32u, false>(
+            stream, srow, expert, n, lane, 0u, x_row, x_row, x_row, x_row).a.x;
+    }
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
     constexpr uint W   = 8u + KSC;
@@ -430,9 +592,13 @@ inline float nc_bg4_dot1(StreamPtr stream, ScalePtr srow,
 }
 
 // Paired 2-row dot product sharing x_row across adjacent output rows n and n + 1.
-template <int Rate, uint K, uint N, typename T, bool UseWpl = true, typename StreamPtr, typename ScalePtr>
+template <int Rate, uint K, uint N, typename T, bool UseWpl4 = true, typename StreamPtr, typename ScalePtr>
 inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
                           uint expert, uint n, uint lane, const device T* x_row) {
+    if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
+        return nc_bg4_dot6<Rate, K, N, 1u, 32u, true>(
+            stream, srow, expert, n, lane, 0u, x_row, x_row, x_row, x_row).a;
+    }
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
     constexpr uint W   = 8u + KSC;
@@ -456,7 +622,7 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
         const uint c1_l = NC_BG4_C1[lane & 3u];
         const uint fword_l  = (FB == 1u) ? (lane >> 3u) : (lane >> 2u);
         const uint fshift_l = (FB == 1u) ? (lane & 7u)  : ((lane & 3u) << 1u);
-        if (UseWpl && KSC == 4u && (K & 1023u) == 0u) {
+        if (UseWpl4 && KSC == 4u && (K & 1023u) == 0u) {
             uint carry0 = 0u, carry1 = 0u;
             for (uint s = 0u; s < SW; s += 32u) {
                 const uint wi = s + lane;
@@ -552,6 +718,13 @@ inline void nc_bg4_dot2_m(StreamPtr stream, ScalePtr srow,
                           thread float& o10, thread float& o11,
                           thread float& o20, thread float& o21,
                           thread float& o30, thread float& o31) {
+    if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
+        const nc_bg4_acc6 v = nc_bg4_dot6<Rate, K, N, M, 32u, true>(
+            stream, srow, expert, n0, lane, 0u, x_base0, x_base1, x_base2, x_base3);
+        o00 = v.a.x; o01 = v.a.y; o10 = v.b.x; o11 = v.b.y;
+        o20 = v.c.x; o21 = v.c.y; o30 = v.d.x; o31 = v.d.y;
+        return;
+    }
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
     constexpr uint W   = 8u + KSC;

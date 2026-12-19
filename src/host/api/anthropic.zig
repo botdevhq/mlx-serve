@@ -7,6 +7,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
+const mistral5 = @import("../chat/mistral5.zig");
 const chat_mod = @import("../chat/chat.zig");
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -249,9 +250,6 @@ pub fn handleAnthropicMessages(
 ) !void {
     // No `lm.transformer.?` — engine-backed (GGUF) models have a null
     // transformer; the only gate below uses `config.has_hybrid_layers`.
-    const tok = lm.tokenizer.?;
-    const chat_config = lm.chat_config.?;
-    const config = lm.config.?;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
         log.warn("POST /v1/messages -> 400 (invalid JSON)\n", .{});
         try sendAnthropicError(allocator, stream, "invalid_request_error", "Invalid JSON in request body", 400);
@@ -268,58 +266,39 @@ pub fn handleAnthropicMessages(
         try sendAnthropicError(allocator, stream, "invalid_request_error", r.msg, r.code);
         return;
     }
-    var suppress_cjk = false;
-    if (parseSuppressCjk(root, lm, &suppress_cjk)) |msg| {
-        log.warn("POST /v1/messages -> 400 ({s})\n", .{msg});
-        try sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
-        return;
-    }
+    return serveMessages(allocator, stream, lm, root);
+}
 
-    // max_tokens is required in the Anthropic API, but through the one parse helper so a negative
-    // value is an omission and the `--max-tokens` launch default reaches this surface too.
-    const gen = requestProfile(stream.io, lm);
-    const max_tokens: u32 = generationMaxTokens(gen, root.get("max_tokens"), launchMaxTokensDefault());
-    // For the request log line only. This surface 400s on a missing budget, so
-    // the origin here is never `.auto`.
-    const max_tokens_origin = maxTokensOrigin(root.get("max_tokens"), launchMaxTokensDefault());
-    if (max_tokens == 0) {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'max_tokens' is required and must be > 0", 400);
-        return;
+fn parseParts(arena: std.mem.Allocator, msg: *chat_mod.Message, blocks: []const std.json.Value, media: *RequestMedia, vp: chat_mod.VisionPreproc, ordered: bool) !void {
+    msg.content = (try joinedTextParts(arena, blocks)).text;
+    const slot = try media.openImages();
+    var parts: std.ArrayList(chat_mod.ContentPart) = .empty;
+    for (blocks) |block| {
+        const imgs = media.images(slot);
+        const before = imgs.items.len;
+        if (!try appendAnthropicImageBlock(media.allocator, imgs, block, vp)) return error.InvalidImage;
+        if (!ordered or block != .object) continue;
+        if (imgs.items.len > before) {
+            try parts.append(arena, .image);
+        } else {
+            const kind = block.object.get("type") orelse continue;
+            if (kind != .string or !std.mem.eql(u8, kind.string, "text")) continue;
+            const text = block.object.get("text") orelse continue;
+            if (text != .string or text.string.len == 0) continue;
+            if (parts.getLastOrNull()) |prev| {
+                if (prev == .text) try parts.append(arena, .{ .text = "\n" });
+            }
+            try parts.append(arena, .{ .text = text.string });
+        }
     }
+    msg.images = media.imagesSlice(slot);
+    if (ordered and msg.images != null) msg.parts = parts.items;
+}
 
-    // Parse messages array (required)
-    if (messagesRejectReason(root)) |reason| {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
-        return;
-    }
+// The request arena owns joined text, ordered parts and calls. Only RequestMedia owns pixels.
+fn parseMessages(allocator: std.mem.Allocator, root: std.json.ObjectMap, media: *RequestMedia, vp: chat_mod.VisionPreproc, ordered: bool) !std.ArrayList(chat_mod.Message) {
     const messages_val = root.get("messages").?;
-
     var messages = std.ArrayList(chat_mod.Message).empty;
-    var image_decode_failed = false;
-    defer messages.deinit(allocator);
-
-    // Decoded image buffers for every message in this request. `Message`
-    // borrows them; this is the only thing that frees them.
-    var media = RequestMedia.init(allocator);
-    defer media.deinit();
-
-    // Track allocations for serialized tool arguments (need to outlive generation)
-    var arg_allocs = std.ArrayList([]const u8).empty;
-    defer {
-        for (arg_allocs.items) |a| allocator.free(a);
-        arg_allocs.deinit(allocator);
-    }
-    var tool_call_lists = std.ArrayList([]const chat_mod.ToolCall).empty;
-    defer {
-        for (tool_call_lists.items) |tcs| allocator.free(tcs);
-        tool_call_lists.deinit(allocator);
-    }
-    // Track allocated content strings (concatenated text)
-    var content_allocs = std.ArrayList([]const u8).empty;
-    defer {
-        for (content_allocs.items) |s| allocator.free(s);
-        content_allocs.deinit(allocator);
-    }
 
     // System prompt (Anthropic puts it at top level). Array form JOINS every
     // text block — Claude Code sends 2+ (identity + the instructions block),
@@ -329,7 +308,6 @@ pub fn handleAnthropicMessages(
             .string => |s| s,
             .array => |arr| blk: {
                 const joined = try joinedTextParts(allocator, arr.items);
-                if (joined.owned) try content_allocs.append(allocator, joined.text);
                 break :blk joined.text;
             },
             else => "",
@@ -361,56 +339,17 @@ pub fn handleAnthropicMessages(
                         if (!std.mem.eql(u8, btype, "tool_result")) continue;
 
                         const tool_use_id = if (block.object.get("tool_use_id")) |v| (if (v == .string) v.string else "") else "";
-                        var result_text: []const u8 = "";
-                        const result_imgs = try media.openImages();
+                        var result = chat_mod.Message{ .role = "tool", .content = "", .tool_call_id = tool_use_id };
                         if (block.object.get("content")) |rc| switch (rc) {
-                            .string => |s| result_text = s,
-                            .array => |result_arr| {
-                                const joined = try joinedTextParts(allocator, result_arr.items);
-                                if (joined.owned) try content_allocs.append(allocator, joined.text);
-                                result_text = joined.text;
-                                // Claude Code's Read tool returns an image as a block here.
-                                for (result_arr.items) |part| {
-                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config))) image_decode_failed = true;
-                                }
-                            },
+                            .string => |text| result.content = text,
+                            .array => |parts| try parseParts(allocator, &result, parts.items, media, vp, ordered),
                             else => {},
                         };
-                        try messages.append(allocator, .{ .role = "tool", .content = result_text, .tool_calls = null, .tool_call_id = tool_use_id, .images = media.imagesSlice(result_imgs) });
+                        try messages.append(allocator, result);
                     }
-
-                    // Collect text + image blocks into a single user message so
-                    // the vision encoder sees them attached to the right turn.
-                    var msg_text = std.ArrayList(u8).empty;
-                    defer msg_text.deinit(allocator);
-                    const img_slot = try media.openImages();
-                    for (arr.items) |block| {
-                        if (block != .object) continue;
-                        const btype = if (block.object.get("type")) |t| (if (t == .string) t.string else "") else "";
-                        if (std.mem.eql(u8, btype, "text")) {
-                            const text = if (block.object.get("text")) |t| (if (t == .string) t.string else "") else "";
-                            if (text.len > 0) {
-                                if (msg_text.items.len > 0) try msg_text.append(allocator, '\n');
-                                try msg_text.appendSlice(allocator, text);
-                            }
-                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config))) {
-                            image_decode_failed = true;
-                        }
-                    }
-                    if (msg_text.items.len > 0 or media.images(img_slot).items.len > 0) {
-                        const owned_text = if (msg_text.items.len > 0) blk: {
-                            const s = try allocator.dupe(u8, msg_text.items);
-                            try content_allocs.append(allocator, s);
-                            break :blk s;
-                        } else "";
-                        try messages.append(allocator, .{
-                            .role = "user",
-                            .content = owned_text,
-                            .tool_calls = null,
-                            .tool_call_id = null,
-                            .images = media.imagesSlice(img_slot),
-                        });
-                    }
+                    var user = chat_mod.Message{ .role = "user", .content = "" };
+                    try parseParts(allocator, &user, arr.items, media, vp, ordered);
+                    if (user.content.len > 0 or user.images != null) try messages.append(allocator, user);
                 },
                 else => {},
             };
@@ -445,7 +384,6 @@ pub fn handleAnthropicMessages(
                                 try args_buf.appendSlice(allocator, "{}");
                             }
                             const args_str = try args_buf.toOwnedSlice(allocator);
-                            try arg_allocs.append(allocator, args_str);
                             try tcs.append(allocator, .{ .id = tc_id, .name = tc_name, .arguments = args_str });
                         } else if (std.mem.eql(u8, btype, "thinking")) {
                             // History reasoning → Message.reasoning_content, same
@@ -461,26 +399,12 @@ pub fn handleAnthropicMessages(
                         }
                     }
 
-                    var msg_tool_calls: ?[]const chat_mod.ToolCall = null;
-                    if (tcs.items.len > 0) {
-                        const owned = try tcs.toOwnedSlice(allocator);
-                        try tool_call_lists.append(allocator, owned);
-                        msg_tool_calls = owned;
-                    } else {
-                        tcs.deinit(allocator);
-                    }
-
-                    const content: []const u8 = if (text_content.items.len > 0) blk: {
-                        const duped = try allocator.dupe(u8, text_content.items);
-                        try content_allocs.append(allocator, duped);
-                        break :blk duped;
-                    } else "";
-                    const msg_reasoning: ?[]const u8 = if (think_content.items.len > 0) blk: {
-                        const duped = try allocator.dupe(u8, think_content.items);
-                        try content_allocs.append(allocator, duped);
-                        break :blk duped;
-                    } else null;
-                    try messages.append(allocator, .{ .role = "assistant", .content = content, .tool_calls = msg_tool_calls, .tool_call_id = null, .reasoning_content = msg_reasoning });
+                    try messages.append(allocator, .{
+                        .role = "assistant",
+                        .content = try text_content.toOwnedSlice(allocator),
+                        .tool_calls = if (tcs.items.len == 0) null else try tcs.toOwnedSlice(allocator),
+                        .reasoning_content = if (think_content.items.len == 0) null else try think_content.toOwnedSlice(allocator),
+                    });
                 },
                 else => {},
             };
@@ -490,7 +414,6 @@ pub fn handleAnthropicMessages(
                 .string => |s| s,
                 .array => |arr| blk: {
                     const joined = try joinedTextParts(allocator, arr.items);
-                    if (joined.owned) try content_allocs.append(allocator, joined.text);
                     break :blk joined.text;
                 },
                 else => "",
@@ -501,13 +424,106 @@ pub fn handleAnthropicMessages(
         }
     }
 
-    if (try chat_mod.foldSystemMessages(allocator, &messages, true)) |joined| try content_allocs.append(allocator, joined);
+    _ = try chat_mod.foldSystemMessages(allocator, &messages, true);
+    return messages;
+}
 
-    if (image_decode_failed) {
-        log.warn("POST /v1/messages -> 400 (undecodable image)\n", .{});
-        try sendAnthropicError(allocator, stream, "invalid_request_error", IMAGE_DECODE_REJECT, 400);
+fn thinkingOptions(root: std.json.ObjectMap, v15: bool) struct { enabled: ?bool, budget: ?i32 } {
+    // Short Messages requests use v15's minimum effort unless the client opts in.
+    var thinking_on: ?bool = if (v15) false else null;
+    var budget_tokens: ?i32 = null;
+    if (root.get("thinking")) |think_val| {
+        thinking_on = false;
+        if (think_val == .object) {
+            const think_type = if (think_val.object.get("type")) |t| (if (t == .string) t.string else "") else "";
+            thinking_on = std.mem.eql(u8, think_type, "enabled") or std.mem.eql(u8, think_type, "adaptive");
+            if (think_val.object.get("budget_tokens")) |bt| {
+                if (bt == .integer) budget_tokens = clampJsonI32(bt.integer);
+            }
+        }
+    }
+    return .{ .enabled = thinking_on, .budget = budget_tokens };
+}
+
+fn renderTekken(allocator: std.mem.Allocator, tok: *const Tokenizer, messages: []const chat_mod.Message, tools_json: ?[]const u8, word: ?[]const u8, off: bool, schema: ?std.json.Value, continuing: bool) ![]u32 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = if (tools_json) |json| try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) else null;
+    var format: std.json.ObjectMap = .empty;
+    if (schema) |sv| {
+        var nested: std.json.ObjectMap = .empty;
+        try nested.put(a, "schema", sv);
+        try format.put(a, "type", .{ .string = "json_schema" });
+        try format.put(a, "json_schema", .{ .object = nested });
+    }
+    return mistral5.render(allocator, tok, messages, tools, mistral5.effort(word, off), if (schema != null) .{ .object = format } else null, continuing);
+}
+
+// v15 opens reasoning in the generation. A tool call may close it implicitly.
+fn tekkenThinkBound(a: std.mem.Allocator, budget: i32) !request_mod.ThinkBound {
+    return .{
+        .budget = @intCast(budget),
+        .opener_id = 34,
+        .closer_id = 35,
+        .implicit_closer_id = 9,
+        .in_think = false,
+        .forced = try a.dupe(u32, &.{35}),
+    };
+}
+
+fn tekkenToolForce(a: std.mem.Allocator, tok: *const Tokenizer, choice: chat_mod.ForcedTool) !request_mod.ToolForce {
+    var ids: std.ArrayList(u32) = .empty;
+    errdefer ids.deinit(a);
+    try ids.append(a, 9);
+    if (choice == .name) {
+        const name = try tok.encodeTekkenText(a, choice.name);
+        defer a.free(name);
+        try ids.appendSlice(a, name);
+        try ids.append(a, 32);
+    }
+    return .{ .forced = try ids.toOwnedSlice(a), .opener_at = 0, .in_think = false, .closer_id = null };
+}
+
+fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, root: std.json.ObjectMap) !void {
+    const tok = lm.tokenizer.?;
+    const chat_config = lm.chat_config.?;
+    const config = lm.config.?;
+    var suppress_cjk = false;
+    if (parseSuppressCjk(root, lm, &suppress_cjk)) |msg| {
+        log.warn("POST /v1/messages -> 400 ({s})\n", .{msg});
+        try sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
         return;
     }
+
+    // max_tokens is required in the Anthropic API, but through the one parse helper so a negative
+    // value is an omission and the `--max-tokens` launch default reaches this surface too.
+    const gen = requestProfile(stream.io, lm);
+    const max_tokens: u32 = generationMaxTokens(gen, root.get("max_tokens"), launchMaxTokensDefault());
+    // For the request log line only. This surface 400s on a missing budget, so
+    // the origin here is never `.auto`.
+    const max_tokens_origin = maxTokensOrigin(root.get("max_tokens"), launchMaxTokensDefault());
+    if (max_tokens == 0) {
+        try sendAnthropicError(allocator, stream, "invalid_request_error", "'max_tokens' is required and must be > 0", 400);
+        return;
+    }
+
+    // Parse messages array (required)
+    if (messagesRejectReason(root)) |reason| {
+        try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
+        return;
+    }
+    const v15 = mistral5.active(tok);
+    var media = RequestMedia.init(allocator);
+    defer media.deinit();
+    var request_arena = std.heap.ArenaAllocator.init(allocator);
+    defer request_arena.deinit();
+    const arena = request_arena.allocator();
+    var messages = parseMessages(arena, root, &media, visionPreprocFromConfig(config), v15) catch |err| {
+        if (err != error.InvalidImage) return err;
+        try sendAnthropicError(allocator, stream, "invalid_request_error", IMAGE_DECODE_REJECT, 400);
+        return;
+    };
     if (messages.items.len == 0) {
         try sendAnthropicError(allocator, stream, "invalid_request_error", "No valid messages found in request", 400);
         return;
@@ -581,24 +597,12 @@ pub fn handleAnthropicMessages(
         }
     }
 
-    // Thinking config. An absent `thinking` object consults the arch default
+    // Outside v15 an absent `thinking` object consults the arch default
     // (muse+tools delivers its always-on reasoning as thinking blocks rather
     // than paying for it and discarding it); a PRESENT object decides
     // explicitly, exactly as before.
     const default_budget = defaultReasoningBudget(gen);
-    var thinking_on: ?bool = null;
-    var budget_tokens: ?i32 = null;
-    if (root.get("thinking")) |think_val| {
-        thinking_on = false;
-        if (think_val == .object) {
-            const think_type = if (think_val.object.get("type")) |t| (if (t == .string) t.string else "") else "";
-            thinking_on = std.mem.eql(u8, think_type, "enabled") or std.mem.eql(u8, think_type, "adaptive");
-            if (think_val.object.get("budget_tokens")) |bt| {
-                if (bt == .integer) budget_tokens = clampJsonI32(bt.integer);
-            }
-        }
-    }
-
+    const opts = thinkingOptions(root, v15);
     // `output_config` (Claude Code's spelling; see parseAnthropicOutputConfig).
     // The effort word is an explicit thinking signal, so it displaces the arch
     // default and OR's with a present `thinking` object — the OpenAI surface's
@@ -615,10 +619,10 @@ pub fn handleAnthropicMessages(
         return;
     };
     const request_effort = if (output_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
-    const thinking = resolveThinking(gen, thinking_on, request_effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
+    const thinking = resolveThinking(gen, opts.enabled, request_effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
     var enable_thinking = thinking.enable;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
-    const reasoning_budget = forcedReasoningBudget(gen, budget_tokens orelse default_budget);
+    const reasoning_budget = forcedReasoningBudget(gen, opts.budget orelse default_budget);
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
     const model_name = echoModelName(root, config.model_type);
 
@@ -647,7 +651,7 @@ pub fn handleAnthropicMessages(
     // prompt (so the model aims at the shape) plus the grammar mask below (so
     // the shape is guaranteed). Before the render, or the instruction never
     // reaches the prompt.
-    if (output_cfg.schema != null) {
+    if (!v15 and output_cfg.schema != null) {
         var schema_instruction = std.ArrayList(u8).empty;
         defer schema_instruction.deinit(allocator);
         try schema_instruction.appendSlice(allocator, "Respond with valid JSON only. No other text, no markdown, no explanation. ");
@@ -660,15 +664,20 @@ pub fn handleAnthropicMessages(
             try schema_instruction.appendSlice(allocator, out.written());
         }
         if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
-            const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, schema_instruction.items });
-            try content_allocs.append(allocator, combined);
-            messages.items[0].content = combined;
+            messages.items[0].content = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ messages.items[0].content, schema_instruction.items });
         } else {
-            const instruction = try allocator.dupe(u8, schema_instruction.items);
-            try content_allocs.append(allocator, instruction);
-            try messages.insert(allocator, 0, .{ .role = "system", .content = instruction, .tool_calls = null, .tool_call_id = null });
+            const instruction = try arena.dupe(u8, schema_instruction.items);
+            try messages.insert(arena, 0, .{ .role = "system", .content = instruction, .tool_calls = null, .tool_call_id = null });
         }
     }
+
+    if (v15) if (tool_choice_instruction) |instruction| {
+        if (std.mem.eql(u8, messages.items[0].role, "system")) {
+            messages.items[0].content = try std.mem.concat(arena, u8, &.{ messages.items[0].content, instruction });
+        } else {
+            try messages.insert(arena, 0, .{ .role = "system", .content = instruction });
+        }
+    };
 
     // Log request
     const last_msg = messages.items[messages.items.len - 1];
@@ -699,13 +708,21 @@ pub fn handleAnthropicMessages(
             try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
             return;
         }
-        try dropMedia(allocator, messages.items, &content_allocs);
+        var dropped: std.ArrayList([]const u8) = .empty;
+        try dropMedia(arena, messages.items, &dropped);
     }
     var tokenize_sw = Stopwatch.init(stream.io);
     // The `thinking` budget object carries no effort string, but
     // `output_config.effort` does — templates that read the word (dsv4,
     // qwen3.8) get it; requests without one still render their default.
-    var prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, enable_thinking, effort_word, continue_final);
+    var prompt_ids_raw = if (v15)
+        renderTekken(allocator, tok, messages.items, effective_tools_json, effort_word, !enable_thinking, output_cfg.schema, continue_final) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try sendAnthropicError(allocator, stream, "invalid_request_error", "Mistral 5 needs a user message and valid tool definitions", 400);
+            return;
+        }
+    else
+        try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, enable_thinking, effort_word, continue_final);
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
     if (output_cfg.schema != null and !has_tools and enable_thinking and reasoning_budget < 0) {
@@ -721,9 +738,12 @@ pub fn handleAnthropicMessages(
         .deferred => {},
         .fallback_thinking_off => {
             schema_proto_active = false;
-            allocator.free(prompt_ids_raw);
             enable_thinking = false;
-            prompt_ids_raw = try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, false, effort_word, continue_final);
+            allocator.free(prompt_ids_raw);
+            prompt_ids_raw = if (v15)
+                try renderTekken(allocator, tok, messages.items, effective_tools_json, null, true, output_cfg.schema, continue_final)
+            else
+                try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, false, effort_word, continue_final);
             log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
         },
         .no_mask, .token_zero => schema_proto_active = false,
@@ -854,13 +874,19 @@ pub fn handleAnthropicMessages(
         }
     }
 
-    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget);
+    var think_bound: ?request_mod.ThinkBound = if (v15)
+        if (enable_thinking and reasoning_budget >= 0 and sampling.constraint == null) try tekkenThinkBound(allocator, reasoning_budget) else null
+    else
+        armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget);
     defer if (think_bound) |tb| allocator.free(tb.forced);
-    const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
+    const surface_budget: i32 = if (!v15 and think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
     if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
-    var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
+    var tool_force = if (v15 and forced_tool != null)
+        try tekkenToolForce(allocator, tok, forced_tool.?)
+    else
+        armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
     // One token per tick: no draft round can carry the turn past the forced opener.
@@ -957,13 +983,122 @@ fn handleAnthropicNonStreaming(
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 
-    // Apply stop sequences; remember WHICH one matched (Anthropic reports it
-    // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
+    const response = try formatAnthropicResult(allocator, stream.io, lm, tok, result, sampling, promptOpensThink(allocator, lm, tok, prompt_ids), stop_sequences, model_name, has_tools, tools_json, allow_parallel_tools, reasoning_budget, prompt_token_count, tokenize_ns, timer.read() / std.time.ns_per_ms);
+    defer allocator.free(response);
+    try sendResponse(stream, "200 OK", "application/json", response);
+}
+
+// Both deliveries consume the same token IDs. Only the visible channel can match a
+// client stop, and neither a partial UTF-8 scalar nor a possible stop prefix goes out.
+pub const TekkenReply = struct {
+    arena: std.mem.Allocator,
+    has_tools: bool,
+    stops: []const []const u8,
+    budget: i32,
+    reply: mistral5.Reply = .{ .strict_controls = true },
+    text_sent: usize = 0,
+    thought_sent: usize = 0,
+    thinking_tokens: u32 = 0,
+    matched: ?[]const u8 = null,
+
+    const Delta = union(enum) { text: []const u8, thinking: []const u8, none };
+
+    pub fn feed(self: *TekkenReply, id: u32, piece: []const u8) !Delta {
+        const stops_mod = @import("../chat/stops.zig");
+        const incomplete = @import("format.zig").utf8TrailingIncomplete;
+        switch (try self.reply.feed(self.arena, id, piece, self.has_tools)) {
+            .reasoning => {
+                self.thinking_tokens += 1;
+                if (self.budget >= 0 and self.thinking_tokens > self.budget) return .none;
+                const thought = self.reply.reasoning.items;
+                const end = thought.len - incomplete(thought);
+                const bytes = thought[self.thought_sent..end];
+                self.thought_sent = end;
+                return if (bytes.len == 0) .none else .{ .thinking = bytes };
+            },
+            .content => {
+                const text = self.reply.content.items;
+                var end = text.len;
+                if (stops_mod.stopSequenceCut(text[self.text_sent..], piece.len, self.stops)) |cut| {
+                    end = self.text_sent + cut.index;
+                    self.matched = cut.matched;
+                } else {
+                    end -= stops_mod.stopPrefixTail(text, end - self.text_sent, self.stops);
+                    end -= incomplete(text[0..end]);
+                }
+                const bytes = text[self.text_sent..end];
+                self.text_sent = end;
+                return if (bytes.len == 0) .none else .{ .text = bytes };
+            },
+            .marker => {
+                // A stop cannot span separate text blocks. Flush complete scalars first.
+                if (id != 34) return .none;
+                const held = self.tail();
+                self.text_sent += held.len;
+                return if (held.len == 0) .none else .{ .text = held };
+            },
+            else => return .none,
+        }
+    }
+
+    pub fn tail(self: *const TekkenReply) []const u8 {
+        if (self.matched != null) return "";
+        const text = self.reply.content.items;
+        return text[self.text_sent .. text.len - @import("format.zig").utf8TrailingIncomplete(text)];
+    }
+
+    pub fn calls(self: *const TekkenReply, allocator: std.mem.Allocator, finish: []const u8, details: ?[]const u8, tools_json: ?[]const u8, parallel: bool) !?[]chat_mod.ParsedToolCall {
+        if (!self.has_tools or self.matched != null or !shouldParseToolCalls(details) or !std.mem.eql(u8, finish, "stop")) return null;
+        const parsed = try self.reply.calls(self.arena, allocator);
+        return @import("../chat/tools/pipeline.zig").finishParsed(allocator, parsed, tools_json, parallel);
+    }
+
+    fn decode(self: *TekkenReply, tok: *const Tokenizer, result: request_mod.GenerationResult) !void {
+        var piece: std.ArrayList(u8) = .empty;
+        var remaining = result.text.len;
+        for (result.token_ids) |id| {
+            piece.clearRetainingCapacity();
+            try tok.decodeAppend(self.arena, id, &piece);
+            // Loop trimming shortens the emitted bytes but can retain the original IDs.
+            if (piece.items.len > remaining) break;
+            remaining -= piece.items.len;
+            _ = try self.feed(id, piece.items);
+            if (self.matched != null or remaining == 0) break;
+        }
+        self.reply.content.shrinkRetainingCapacity(self.text_sent + self.tail().len);
+        self.reply.reasoning.shrinkRetainingCapacity(self.thought_sent);
+    }
+};
+
+fn formatAnthropicResult(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    result: request_mod.GenerationResult,
+    sampling: request_mod.SamplingParams,
+    opens_think: bool,
+    stop_sequences: []const []const u8,
+    model_name: []const u8,
+    has_tools: bool,
+    tools_json: ?[]const u8,
+    allow_parallel_tools: bool,
+    reasoning_budget: i32,
+    prompt_token_count: u32,
+    tokenize_ns: u64,
+    elapsed_ms: u64,
+) ![]u8 {
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const native = mistral5.active(tok) and !constrained_proto;
+    var pool = std.heap.ArenaAllocator.init(allocator);
+    defer pool.deinit();
+    var typed = TekkenReply{ .arena = pool.allocator(), .has_tools = has_tools, .stops = stop_sequences, .budget = reasoning_budget };
     var final_text: []const u8 = result.text;
     var matched_stop_seq: ?[]const u8 = null;
-    const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
+    if (native) {
+        try typed.decode(tok, result);
+        matched_stop_seq = typed.matched;
+    } else if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
         final_text = result.text[0..cut.index];
         matched_stop_seq = cut.matched;
     }
@@ -975,12 +1110,10 @@ fn handleAnthropicNonStreaming(
     // is authoritative and marker text inside it is DATA.
     var normalized_text: ?[]u8 = null;
     defer if (normalized_text) |n| allocator.free(n);
-    if (sampling.constraint == null or sampling.constraint.?.proto == null) {
+    if (!native and !constrained_proto) {
         normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text);
         if (normalized_text) |n| final_text = n;
     }
-
-    const elapsed_ms = timer.read() / std.time.ns_per_ms;
 
     // Build content blocks array
     var content = std.ArrayList(u8).empty;
@@ -1000,22 +1133,22 @@ fn handleAnthropicNonStreaming(
     // the request's thinking flag shaped the prompt, never the delivery.
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
-    var thinking_tokens: u32 = 0;
+    var thinking_tokens: u32 = typed.thinking_tokens;
     {
-        const think_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think);
+        const think_split = if (native) typed.reply.split() else try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think);
         // Reasoning is never fed back to the parser, so it is cut here.
         const split_reasoning: ?[]const u8 = if (think_split.reasoning_content) |r| blk: {
-            const t = if (has_tools) chat_mod.trimLeakedToolMarkup(r) else r;
+            const t = if (has_tools and !native) chat_mod.trimLeakedToolMarkup(r) else r;
             break :blk if (t.len > 0) t else null;
         } else null;
         if (split_reasoning) |reasoning| {
             // The whole thought: output_tokens bills it even when the budget cuts the block below.
-            thinking_tokens = countTextTokens(allocator, lm, tok, reasoning);
+            if (!native) thinking_tokens = countTextTokens(allocator, lm, tok, reasoning);
             // Apply budget truncation
             var truncated_reasoning = reasoning;
             var trunc_allocated = false;
             defer if (trunc_allocated) allocator.free(truncated_reasoning);
-            if (reasoning_budget >= 0) {
+            if (!native and reasoning_budget >= 0) {
                 const r_ids = try tok.encode(allocator, reasoning);
                 defer allocator.free(r_ids);
                 const budget_usize: usize = @intCast(reasoning_budget);
@@ -1038,7 +1171,10 @@ fn handleAnthropicNonStreaming(
 
     // Check for tool calls
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
-        const found_calls = try parseToolCallsForRequest(allocator, final_text, tools_json, allow_parallel_tools);
+        const found_calls = if (native)
+            try typed.calls(allocator, finish_reason, result.finish_details, tools_json, allow_parallel_tools)
+        else
+            try parseToolCallsForRequest(allocator, final_text, tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -1055,7 +1191,7 @@ fn handleAnthropicNonStreaming(
             });
 
             // The same pre-markup text the stream flushes as a text delta.
-            const tu_preamble = visibleToolPreamble(chat_mod.trimLeakedToolMarkup(final_text));
+            const tu_preamble = if (native) final_text else visibleToolPreamble(chat_mod.trimLeakedToolMarkup(final_text));
             if (tu_preamble.len > 0) {
                 if (block_count > 0) try content.append(allocator, ',');
                 const esc_pre = try jsonEscape(allocator, tu_preamble);
@@ -1071,7 +1207,7 @@ fn handleAnthropicNonStreaming(
             // Emit tool_use content blocks
             for (tool_calls) |tc| {
                 if (block_count > 0) try content.append(allocator, ',');
-                const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
+                const tc_id = try responses_mod.makeId(io, allocator, "toolu");
                 defer allocator.free(tc_id);
                 const esc_name = try jsonEscape(allocator, tc.name);
                 defer allocator.free(esc_name);
@@ -1087,7 +1223,7 @@ fn handleAnthropicNonStreaming(
             // No tool calls — emit text block. Nothing parsed, so any tool
             // markup still in here is unparsed wreckage: cut it at emission.
             if (block_count > 0) try content.append(allocator, ',');
-            const esc_text = try jsonEscape(allocator, if (routed != null) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+            const esc_text = try jsonEscape(allocator, if (native or routed != null) final_text else chat_mod.trimLeakedToolMarkup(final_text));
             defer allocator.free(esc_text);
             const text_block = try std.fmt.allocPrint(allocator,
                 \\{{"type":"text","text":{s}}}
@@ -1098,7 +1234,7 @@ fn handleAnthropicNonStreaming(
     } else {
         // No tools — emit text block
         if (block_count > 0) try content.append(allocator, ',');
-        const esc_text = try jsonEscape(allocator, if (routed != null or !has_tools) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+        const esc_text = try jsonEscape(allocator, if (native or routed != null or !has_tools) final_text else chat_mod.trimLeakedToolMarkup(final_text));
         defer allocator.free(esc_text);
         const text_block = try std.fmt.allocPrint(allocator,
             \\{{"type":"text","text":{s}}}
@@ -1134,10 +1270,10 @@ fn handleAnthropicNonStreaming(
 
     const usage = try formatAnthropicUsage(allocator, prompt_token_count, result.completion_tokens, result.cached_tokens, thinking_tokens);
     defer allocator.free(usage);
-    const response = try std.fmt.allocPrint(allocator,
+    return std.fmt.allocPrint(allocator,
         \\{{"id":"msg_{d}","type":"message","role":"assistant","content":{s},"model":"{s}","stop_reason":"{s}","stop_sequence":{s},"usage":{s}{s}}}
     , .{
-        nowMs(stream.io),
+        nowMs(io),
         content.items,
         model_name,
         stop_reason,
@@ -1145,8 +1281,6 @@ fn handleAnthropicNonStreaming(
         usage,
         timings_field,
     });
-    defer allocator.free(response);
-    try sendResponse(stream, "200 OK", "application/json", response);
 }
 
 // ── tests ──
@@ -1187,4 +1321,248 @@ test "anthropicRunFinish: a slot aborted under a connected client is a shutdown,
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, true, "abort"));
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, false, "stop"));
     try std.testing.expectEqualStrings("length", try anthropicRunFinish(false, false, "length"));
+}
+
+test "Mistral5 Anthropic effort defaults to low unless thinking or effort is requested" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "{}", "low" },
+        .{ "{\"thinking\":{\"type\":\"enabled\"}}", "high" },
+        .{ "{\"output_config\":{\"effort\":\"max\"}}", "max" },
+        .{ "{\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"low\"}}", "low" },
+    }) |case| {
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{})).object;
+        const opts = thinkingOptions(root, true);
+        const word = parseAnthropicOutputConfig(root).effort;
+        const request = if (word) |w| reasoningEffortFromWord(w, -1) else null;
+        const resolved = resolveThinking(.{}, opts.enabled, request, true, -1);
+        const effort_word = if (resolved.effort) |cfg| cfg.effort else null;
+        try std.testing.expectEqualStrings(case[1], mistral5.effort(effort_word, !resolved.enable));
+    }
+}
+
+test "Mistral5 Anthropic turns keep system, history, function schema, thinking and effort" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try mistral5.makeTestTekkenTokenizer(t.allocator);
+    defer tok.deinit();
+    const body =
+        \\{"system":[{"type":"text","text":"one"},{"type":"text","text":"two"}],
+        \\"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"max"},
+        \\"tools":[{"name":"read","description":"file","input_schema":{"type":"object","required":["p"]}}],
+        \\"messages":[{"role":"user","content":"start"},
+        \\{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"ok"},{"type":"tool_use","id":"a","name":"read","input":{"p":"x"}}]},
+        \\{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"done"}]},{"type":"text","text":"next"}]}]}
+    ;
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+    var media = RequestMedia.init(t.allocator);
+    defer media.deinit();
+    const msgs = try parseMessages(a, root, &media, .{}, true);
+    const tools = try buildOpenAIToolsJson(a, root.get("tools").?.array);
+    const cfg = parseAnthropicOutputConfig(root);
+    const opts = thinkingOptions(root, true);
+    try t.expectEqual(true, opts.enabled.?);
+    try t.expectEqual(1024, opts.budget.?);
+    const ids = try renderTekken(a, &tok, msgs.items, tools, cfg.effort, opts.enabled == false, cfg.schema, false);
+    const decoded = try tok.decode(a, ids, false);
+    try t.expectEqualStrings(
+        \\<s>[SYSTEM_PROMPT]one
+        \\two[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "read", "description": "file", "parameters": {"type": "object", "required": ["p"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]start[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]read[ARGS]{"p": "x"}</s>[TOOL_RESULTS]done[/TOOL_RESULTS][INST]next[/INST]
+    , decoded);
+    const disabled = (try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"thinking":{"type":"disabled"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}
+    , .{})).object;
+    const schema = parseAnthropicOutputConfig(disabled).schema;
+    const low = try renderTekken(a, &tok, msgs.items[0..2], null, null, thinkingOptions(disabled, true).enabled == false, schema, false);
+    try t.expect(std.mem.indexOf(u8, try tok.decode(a, low, false), "{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"low\"}") != null);
+    try t.expectError(error.MissingUser, renderTekken(a, &tok, msgs.items[0..1], null, null, false, null, false));
+}
+
+test "Mistral5 Anthropic base64 images in user and tool blocks keep ordered Pixtral spans" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try mistral5.makeTestTekkenTokenizer(t.allocator);
+    defer tok.deinit();
+    const url = try @import("../media/request_media.zig").solidPngUrl(a, 2, 1, .{ 10, 20, 30, 255 });
+    const img = try std.json.Stringify.valueAlloc(a, .{ .type = "image", .source = .{ .type = "base64", .media_type = "image/png", .data = url["data:image/png;base64,".len..] } }, .{});
+    const body = try std.fmt.allocPrint(a,
+        \\{{"messages":[{{"role":"user","content":[{{"type":"text","text":"z"}},{{"type":"text","text":"a"}},{s},{{"type":"text","text":"b[IMG]"}}]}},
+        \\{{"role":"assistant","content":[{{"type":"tool_use","id":"a","name":"snap"}}]}},
+        \\{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"a","content":[{{"type":"text","text":"c"}},{s},{{"type":"text","text":"d"}},{{"type":"text","text":"e"}}]}}]}}]}}
+    , .{ img, img });
+    const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+    var media = RequestMedia.init(t.allocator);
+    defer media.deinit();
+    const msgs = try parseMessages(a, root, &media, .{ .mode = .plugin_rgb }, true);
+    const ids = try renderTekken(a, &tok, msgs.items, null, null, false, null, false);
+    const ph = @import("../media/placeholders.zig");
+    const items = try ph.collectMediaItems(a, msgs.items);
+    try t.expectEqual(2, items.len);
+    try t.expectEqual(2, items[0].image[0].width);
+    const cfg = @import("../../sdk/config/model.zig").ModelConfig{ .image_token_id = 10 };
+    const out = try ph.expandRuns(a, ids, items, &.{ &.{ 10, 12, 10, 13 }, &.{ 10, 13 } }, &.{ 101, 103 }, .{ .config = &cfg });
+    try t.expectEqual(2, out.media.len);
+    try t.expectEqual(101, out.media[0].key);
+    try t.expectEqual(103, out.media[1].key);
+    const i = out.media[0].start;
+    const j = out.media[1].start;
+    try t.expectEqualSlices(u32, &.{ 1122, 1010, 1097, 10, 12, 10, 13, 1098 }, out.ids[i - 3 .. i + 5]);
+    try t.expectEqualSlices(u32, &.{ 1099, 10, 13, 1100, 1010, 1101 }, out.ids[j - 1 .. j + 5]);
+    const generic = try parseMessages(a, root, &media, .{ .mode = .plugin_rgb }, false);
+    try t.expect(generic.items[0].parts == null and generic.items[2].parts == null);
+    try t.expectEqualStrings("z\na\nb[IMG]", generic.items[0].content);
+}
+
+test "Mistral5 Anthropic nonstream delivers typed content, stop reasons and distinct tool IDs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try mistral5.makeTestTekkenTokenizer(t.allocator);
+    defer tok.deinit();
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    const Case = struct {
+        raw: []const u8,
+        finish: []const u8 = "stop",
+        reason: []const u8,
+        text: []const u8,
+        calls: usize = 0,
+        parallel: bool = true,
+        detail: ?[]const u8 = null,
+    };
+    const calls = "[TOOL_CALLS]read[CALL_ID]foreign[ARGS]{\"n\":1}[TOOL_CALLS]next[ARGS]{}";
+    for ([_]Case{
+        .{ .raw = "yes" ++ calls, .text = "yes", .reason = "tool_use", .calls = 2 },
+        .{ .raw = "yes" ++ calls, .text = "yes", .reason = "tool_use", .calls = 1, .parallel = false },
+        .{ .raw = "ok", .text = "ok", .reason = "end_turn" },
+        .{ .raw = "a[TOOL_CALLS]read[ARGS]{", .text = "a", .reason = "max_tokens", .finish = "length" },
+        .{ .raw = "goSTOP" ++ calls, .text = "go", .reason = "stop_sequence" },
+        .{ .raw = "go" ++ calls, .text = "go", .reason = "end_turn", .detail = "repetition_loop" },
+    }) |c| {
+        const raw = try std.mem.concat(a, u8, &.{ "[THINK]planSTOP[/THINK][ARGS][MODEL_SETTINGS]", c.raw });
+        const ids = try tok.encode(a, raw);
+        const result = request_mod.GenerationResult{
+            .token_ids = ids,
+            .text = raw,
+            .finish_reason = c.finish,
+            .finish_details = c.detail,
+            .prompt_tokens = 10,
+            .completion_tokens = @intCast(ids.len),
+            .prefill_tps = 0,
+            .decode_tps = 0,
+        };
+        const json = try formatAnthropicResult(t.allocator, t.io, &lm, &tok, result, .{}, false, &.{"STOP"}, "m", true, null, c.parallel, 4, 10, 0, 0);
+        defer t.allocator.free(json);
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{})).object;
+        try t.expectEqualStrings(c.reason, obj.get("stop_reason").?.string);
+        if (std.mem.eql(u8, c.reason, "stop_sequence")) try t.expectEqualStrings("STOP", obj.get("stop_sequence").?.string);
+        const blocks = obj.get("content").?.array.items;
+        try t.expectEqual(2 + c.calls, blocks.len);
+        try t.expectEqualStrings("plan", blocks[0].object.get("thinking").?.string);
+        try t.expectEqualStrings(c.text, blocks[1].object.get("text").?.string);
+        if (c.calls > 0) {
+            try t.expectEqualStrings("tool_use", blocks[2].object.get("type").?.string);
+            try t.expectEqualStrings("read", blocks[2].object.get("name").?.string);
+            try t.expectEqual(1, blocks[2].object.get("input").?.object.get("n").?.integer);
+            const first = blocks[2].object.get("id").?.string;
+            try t.expect(std.mem.startsWith(u8, first, "toolu_"));
+            if (c.calls == 2) try t.expect(!std.mem.eql(u8, first, blocks[3].object.get("id").?.string));
+        }
+        try t.expect(std.mem.indexOf(u8, json, "foreign") == null);
+    }
+}
+
+test "Mistral5 Anthropic visible stops can straddle UTF-8 tokens and incomplete tails" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var r = TekkenReply{ .arena = pool.allocator(), .has_tools = false, .stops = &.{"x\xc3\xa9!"}, .budget = -1 };
+    try t.expectEqualStrings("ok", (try r.feed(1001, "okx\xc3")).text);
+    try t.expect((try r.feed(1002, "\xa9")) == .none);
+    try t.expect((try r.feed(1003, "!more")) == .none);
+    try t.expectEqualStrings("x\xc3\xa9!", r.matched.?);
+    try t.expectEqualStrings("", r.tail());
+    r = .{ .arena = pool.allocator(), .has_tools = false, .stops = &.{"x\xc3\xa9!"}, .budget = -1 };
+    try t.expectEqualStrings("ok", (try r.feed(1001, "okx\xc3")).text);
+    try t.expectEqualStrings("x", r.tail());
+}
+
+test "Mistral5 Anthropic flushes held text before a new thinking block" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    var r = TekkenReply{ .arena = pool.allocator(), .has_tools = false, .stops = &.{"STOP"}, .budget = -1 };
+    try t.expectEqualStrings("ok", (try r.feed(1001, "okST")).text);
+    const held = try r.feed(34, "[THINK]");
+    try t.expect(held == .text);
+    try t.expectEqualStrings("ST", held.text);
+    try t.expectEqualStrings("plan", (try r.feed(1002, "plan")).thinking);
+    _ = try r.feed(35, "[/THINK]");
+    try t.expectEqualStrings("OP", (try r.feed(1003, "OP")).text);
+    try t.expect(r.matched == null);
+    try t.expectEqualStrings("", r.tail());
+}
+
+test "Mistral5 Anthropic forced names use literal tokens and a call ends a budgeted thought" {
+    const t = std.testing;
+    var tok = try mistral5.makeTestTekkenTokenizer(t.allocator);
+    defer tok.deinit();
+    var force = try tekkenToolForce(t.allocator, &tok, .{ .name = "read" });
+    defer t.allocator.free(force.forced);
+    try t.expectEqualSlices(u32, &.{ 9, 1114, 1101, 1097, 1100, 32 }, force.due(&.{}, 0, 32).?.tokens);
+    const any = try tekkenToolForce(t.allocator, &tok, .any);
+    defer t.allocator.free(any.forced);
+    try t.expectEqualSlices(u32, &.{9}, any.forced);
+    var bound = try tekkenThinkBound(t.allocator, 2);
+    defer t.allocator.free(bound.forced);
+    bound.observe(&.{ 34, 1010 });
+    try t.expect(!bound.due());
+    bound.observe(&.{ 34, 1010, 1011 });
+    try t.expect(bound.due());
+    try t.expectEqualSlices(u32, &.{35}, bound.forced);
+    bound.observe(&.{ 34, 1010, 1011, 9, 1012, 32 });
+    try t.expect(!bound.in_think and !bound.due());
+}
+
+test "Anthropic constrained JSON and generic templates keep their own delivery" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try mistral5.makeTestTekkenTokenizer(t.allocator);
+    defer tok.deinit();
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    const payload = "{\"data\":\"[THINK]<think>literal</think>[TOOL_CALLS]\"}";
+    var result = request_mod.GenerationResult{
+        .token_ids = &.{},
+        .text = try a.dupe(u8, payload),
+        .constraint_payload_byte = 0,
+        .finish_reason = "stop",
+        .prompt_tokens = 1,
+        .completion_tokens = 10,
+        .prefill_tps = 0,
+        .decode_tps = 0,
+    };
+    const proto = rp_mod.Protocol.jsonOnly();
+    var constraint: request_mod.Constraint = undefined;
+    constraint.proto = &proto;
+    const json = try formatAnthropicResult(a, t.io, &lm, &tok, result, .{ .constraint = &constraint }, false, &.{}, "m", false, null, true, -1, 1, 0, 0);
+    const blocks = (try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{})).object.get("content").?.array.items;
+    try t.expectEqual(1, blocks.len);
+    try t.expectEqualStrings(payload, blocks[0].object.get("text").?.string);
+    tok.pretok_style = .gpt2;
+    result.text = try a.dupe(u8, "<think>plan</think>answer");
+    const generic = try formatAnthropicResult(a, t.io, &lm, &tok, result, .{}, false, &.{}, "m", false, null, true, -1, 1, 0, 0);
+    const parts = (try std.json.parseFromSliceLeaky(std.json.Value, a, generic, .{})).object.get("content").?.array.items;
+    try t.expectEqual(2, parts.len);
+    try t.expectEqualStrings("plan", parts[0].object.get("thinking").?.string);
+    try t.expectEqualStrings("answer", parts[1].object.get("text").?.string);
 }

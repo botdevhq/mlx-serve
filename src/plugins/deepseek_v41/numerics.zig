@@ -74,6 +74,8 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_INKLING2_FUSED", .other_model },
     .{ "MLX_SERVE_INKLING2_TREE", .other_model },
     .{ "QWEN4_QSA_PAIR", .other_model },
+    .{ "MLX_SERVE_BG4_KSC6_FAST", .other_model },
+    .{ "MLX_SERVE_NEMOCHONK_MXFP8_QMV", .other_model },
 };
 
 fn classified(name: []const u8) bool {

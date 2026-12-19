@@ -7,6 +7,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
+const mistral5 = @import("../chat/mistral5.zig");
 const chat_mod = @import("../chat/chat.zig");
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -186,13 +187,17 @@ pub fn handleAnthropicStreaming(
     // answer into reasoning_content and left `content` empty.
     // A model that opens the block itself is picked up by `saw_think_open`.
     var channel_armed = false; // the `<|channel>` marker that may open a Gemma 4 thought
-    const gated_stream = has_tools or (sampling.constraint == null and reasoningDialect(config) == .harmony);
     // Constrained requests route through the protocol, not the response-side
     // close scan. The stream seeds the think arm while the payload has not
     // begun (a generated opener must strip, not leak), and flips straight to
     // the content arm when the generator reports a DIRECT answer — the whole
     // point is that no reasoning block exists to scan for.
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const native = mistral5.active(tok) and !constrained_proto;
+    const gated_stream = !native and (has_tools or (sampling.constraint == null and reasoningDialect(config) == .harmony));
+    var pool = std.heap.ArenaAllocator.init(allocator);
+    defer pool.deinit();
+    var typed = TekkenStream{ .reply = .{ .arena = pool.allocator(), .has_tools = has_tools, .stops = stop_sequences, .budget = reasoning_budget } };
     var in_think_block = prompt_opened_think and !constrained_proto;
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
     defer if (delivery) |*d| d.deinit(allocator);
@@ -269,6 +274,16 @@ pub fn handleAnthropicStreaming(
             running.?.stream.cancel();
             client_gone = true;
             break;
+        }
+        if (native) {
+            const id = next_id orelse break;
+            raw_buf.clearRetainingCapacity();
+            try decodeTokenAppend(allocator, lm, tok, id, &raw_buf);
+            try typed.feed(allocator, stream, id, raw_buf.items);
+            matched_stop_seq = typed.reply.matched;
+            stopped = matched_stop_seq != null;
+            try beatStreamKeepalive(stream, .anthropic_ping);
+            continue;
         }
         // UTF-8 carry handling
         var token_text: []const u8 = if (next_id) |token_id| blk: {
@@ -689,7 +704,11 @@ pub fn handleAnthropicStreaming(
     // Handle tool calls
     var finish_reason: []const u8 = try anthropicRunFinish(client_gone, stopped, ts.finish_reason);
 
-    if (gated_stream and !client_gone) {
+    if (native and !client_gone) {
+        finish_reason = try typed.finish(allocator, stream, finish_reason, ts.finish_details, tools_json, allow_parallel_tools);
+        block_index = typed.index;
+        think_tokens = @intCast(typed.reply.thinking_tokens);
+    } else if (gated_stream and !client_gone) {
         if (log.isDebug() and text_buf.items.len > 0) {
             log.debug("  raw generated text before tool parse ({d}b): {s}\n", .{ text_buf.items.len, text_buf.items[0..@min(text_buf.items.len, 4000)] });
             if (env.get(.MLX_SERVE_RAW_DUMP_FILE)) |dump_path| {
@@ -737,14 +756,7 @@ pub fn handleAnthropicStreaming(
                 try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
             }
 
-            for (tool_calls) |tc| {
-                const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
-                defer allocator.free(tc_id);
-                try sendToolUseStart(allocator, stream, block_index, tc_id, tc.name);
-                try sendInputJsonDelta(allocator, stream, block_index, tc.arguments);
-                try sendBlockStop(stream, block_index);
-                block_index += 1;
-            }
+            try sendToolBlocks(allocator, stream, &block_index, tool_calls);
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
             // No tool calls — flush buffered tokens, splitting thinking from
@@ -809,6 +821,54 @@ pub fn handleAnthropicStreaming(
         total_prompt, ts.completion_tokens, perf, stop_reason,
     });
 }
+
+fn sendToolBlocks(a: std.mem.Allocator, stream: *Conn, index: *u32, calls: []const chat_mod.ParsedToolCall) !void {
+    for (calls) |tc| {
+        const id = try responses_mod.makeId(stream.io, a, "toolu");
+        defer a.free(id);
+        try sendToolUseStart(a, stream, index.*, id, tc.name);
+        try sendInputJsonDelta(a, stream, index.*, tc.arguments);
+        try sendBlockStop(stream, index.*);
+        index.* += 1;
+    }
+}
+
+const TekkenStream = struct {
+    reply: @import("anthropic.zig").TekkenReply,
+    index: u32 = 0,
+    thinking: bool = false,
+    text: bool = false,
+
+    fn sendText(self: *TekkenStream, a: std.mem.Allocator, stream: *Conn, bytes: []const u8) !void {
+        try endAnthropicThinking(a, stream, &self.index, &self.thinking);
+        if (!self.text) {
+            try openAnthropicTextBlock(stream, self.index);
+            self.text = true;
+        }
+        try emitAnthropicTextDelta(a, stream, self.index, bytes);
+    }
+
+    fn feed(self: *TekkenStream, a: std.mem.Allocator, stream: *Conn, id: u32, piece: []const u8) !void {
+        switch (try self.reply.feed(id, piece)) {
+            .thinking => |bytes| try sendAnthropicThinking(a, stream, &self.index, &self.thinking, &self.text, bytes),
+            .text => |bytes| try self.sendText(a, stream, bytes),
+            .none => {},
+        }
+    }
+
+    fn finish(self: *TekkenStream, a: std.mem.Allocator, stream: *Conn, reason: []const u8, details: ?[]const u8, tools_json: ?[]const u8, parallel: bool) ![]const u8 {
+        const tail = self.reply.tail();
+        if (tail.len > 0) try self.sendText(a, stream, tail);
+        try endAnthropicThinking(a, stream, &self.index, &self.thinking);
+        if (self.text) {
+            try sendBlockStop(stream, self.index);
+            self.index += 1;
+        }
+        const calls = try self.reply.calls(self.reply.arena, reason, details, tools_json, parallel) orelse return reason;
+        try sendToolBlocks(a, stream, &self.index, calls);
+        return toolCallFinishReason(reason);
+    }
+};
 
 fn formatAnthropicMessageStart(allocator: std.mem.Allocator, id: i64, model_name: []const u8, prompt_tokens: u32) ![]u8 {
     return try std.fmt.allocPrint(allocator,
@@ -1150,4 +1210,80 @@ test "Anthropic SSE emitters: zero heap allocations on normal tokens, bit-exact 
         defer a.free(want_big);
         try testing.expectEqualStrings(want_big, raw_big);
     }
+}
+
+test "Mistral5 Anthropic SSE has ordered typed blocks, split UTF-8 and no control tokens" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const pool = arena.allocator();
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    try sendAnthropicEvent(&conn, "message_start", try formatAnthropicMessageStart(pool, 1, "m", 5));
+    var state = TekkenStream{ .reply = .{ .arena = pool, .has_tools = true, .stops = &.{"STOP"}, .budget = 4 } };
+    const pieces = [_]struct { u32, []const u8 }{
+        .{ 34, "[THINK]" },   .{ 1100, "STOP" },    .{ 35, "[/THINK]" },    .{ 36, "[MODEL_SETTINGS]" },
+        .{ 1101, "\xc3" },    .{ 1102, "\xa9" },    .{ 9, "[TOOL_CALLS]" }, .{ 1103, "read" },
+        .{ 33, "[CALL_ID]" }, .{ 1104, "foreign" }, .{ 32, "[ARGS]" },      .{ 1105, "{\"n\":" },
+        .{ 1106, "1}" },
+    };
+    for (pieces) |p| try state.feed(a, &conn, p[0], p[1]);
+    const reason = try state.finish(a, &conn, "stop", null, null, true);
+    try sendAnthropicEvent(&conn, "message_delta", try formatAnthropicMessageDelta(pool, anthropicStopReason(reason, null), "null", 5, pieces.len, 0, state.reply.thinking_tokens, ""));
+    try sendAnthropicEvent(&conn, "message_stop", "{\"type\":\"message_stop\"}");
+    _ = std.c.close(sv[0]);
+    var buf: [8192]u8 = undefined;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = std.c.recv(sv[1], &buf[got], buf.len - got, 0);
+        if (n <= 0) break;
+        got += @intCast(n);
+    }
+    const wire = buf[0..got];
+    for ([_][]const u8{ "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]", "[MODEL_SETTINGS]", "foreign" }) |marker|
+        try testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+    var events = std.mem.tokenizeSequence(u8, wire, "\n\n");
+    for ([_][]const u8{
+        "message_start",       "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop",
+        "content_block_start", "content_block_delta", "content_block_stop",  "content_block_start", "content_block_delta",
+        "content_block_stop",  "message_delta",       "message_stop",
+    }, 0..) |kind, pos| {
+        var fields = std.mem.splitSequence(u8, events.next().?, "\ndata: ");
+        try testing.expectEqualStrings(kind, fields.next().?["event: ".len..]);
+        const event = (try std.json.parseFromSliceLeaky(std.json.Value, pool, fields.next().?, .{})).object;
+        try testing.expectEqualStrings(kind, event.get("type").?.string);
+        if (pos >= 1 and pos <= 10) try testing.expectEqual(@as(i64, if (pos <= 4) 0 else if (pos <= 7) 1 else 2), event.get("index").?.integer);
+        switch (pos) {
+            1 => try testing.expectEqualStrings("thinking", event.get("content_block").?.object.get("type").?.string),
+            2 => {
+                const delta = event.get("delta").?.object;
+                try testing.expectEqualStrings("thinking_delta", delta.get("type").?.string);
+                try testing.expectEqualStrings("STOP", delta.get("thinking").?.string);
+            },
+            3 => try testing.expectEqualStrings("signature_delta", event.get("delta").?.object.get("type").?.string),
+            5 => try testing.expectEqualStrings("text", event.get("content_block").?.object.get("type").?.string),
+            6 => {
+                const delta = event.get("delta").?.object;
+                try testing.expectEqualStrings("text_delta", delta.get("type").?.string);
+                try testing.expectEqualStrings("\xc3\xa9", delta.get("text").?.string);
+            },
+            8 => {
+                const block = event.get("content_block").?.object;
+                try testing.expectEqualStrings("tool_use", block.get("type").?.string);
+                try testing.expectEqualStrings("read", block.get("name").?.string);
+                try testing.expect(std.mem.startsWith(u8, block.get("id").?.string, "toolu_"));
+            },
+            9 => {
+                const delta = event.get("delta").?.object;
+                try testing.expectEqualStrings("input_json_delta", delta.get("type").?.string);
+                try testing.expectEqualStrings("{\"n\":1}", delta.get("partial_json").?.string);
+            },
+            11 => try testing.expectEqualStrings("tool_use", event.get("delta").?.object.get("stop_reason").?.string),
+            else => {},
+        }
+    }
+    try testing.expect(events.next() == null);
 }
