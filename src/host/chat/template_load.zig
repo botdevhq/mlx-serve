@@ -55,15 +55,7 @@ pub fn familyFallbackTemplate(model_type: []const u8) ?[]const u8 {
 /// no `include` statement, so rendering the pointer fails and drops SILENTLY to
 /// the generic format — the model then answers in another family's markers.
 /// The file it names is always the sidecar the caller already falls back to.
-fn isIncludeStub(template: []const u8) bool {
-    const t = std.mem.trim(u8, template, " \t\r\n");
-    if (!std.mem.startsWith(u8, t, "{%") or !std.mem.endsWith(u8, t, "%}")) return false;
-    const body = std.mem.trim(u8, t[2 .. t.len - 2], " \t\r\n-");
-    if (!std.mem.startsWith(u8, body, "include")) return false;
-    // Exactly one statement: a second `{%` would make it a real template.
-    return std.mem.indexOf(u8, t[2..], "{%") == null;
-}
-
+///
 /// The `chat_template` entry of tokenizer_config.json, as a string.
 ///
 /// HF allows TWO shapes and we only handled one: a bare string, or a LIST of
@@ -78,25 +70,7 @@ fn isIncludeStub(template: []const u8) bool {
 /// the first entry when nothing is named "default", and returns null for any
 /// other shape so the caller drops to its chat_template.jinja / family
 /// fallback instead of panicking.
-fn chatTemplateFromValue(v: ?std.json.Value) ?[]const u8 {
-    const val = v orelse return null;
-    switch (val) {
-        .string => |s| return if (isIncludeStub(s)) null else s,
-        .array => |arr| {
-            var first: ?[]const u8 = null;
-            for (arr.items) |entry| {
-                if (entry != .object) continue;
-                const tpl = entry.object.get("template") orelse continue;
-                if (tpl != .string) continue;
-                if (first == null) first = tpl.string;
-                const name = entry.object.get("name") orelse continue;
-                if (name == .string and std.mem.eql(u8, name.string, "default")) return tpl.string;
-            }
-            return first;
-        },
-        else => return null,
-    }
-}
+const chatTemplateFromValue = @import("../../sdk/config/chat_template.zig").chatTemplateFromValue;
 
 /// `name` in the tokenizer's dir, else beside the weights: a release can keep `tokenizer.json` in
 /// `tokenizer-compat/` and its config and template at the root. Caller frees.

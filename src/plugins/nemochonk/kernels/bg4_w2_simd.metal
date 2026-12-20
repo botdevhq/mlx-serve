@@ -20,7 +20,7 @@ for (uint k = sg; k < uint(TOPK); k += uint(E_SGS)) {
     const float wt = scores[pair];
     const device T* x_row = act_rot + size_t(pair) * uint(K);
     if (slot >= 0 && uint(slot) < uint(N_HI)) {
-        const uint le = uint(slot);
+        const auto le = NC_BG4_EXPERT(uint(slot), uint(slot), false);
         #pragma clang loop unroll(full)
         for (uint ri = 0u; ri < uint(W2_ROWS); ri += 2u) {
             const uint n = n_base + ri;
@@ -34,7 +34,7 @@ for (uint k = sg; k < uint(TOPK); k += uint(E_SGS)) {
             }
         }
     } else if (N_LO > 0 && slot >= 0 && uint(slot) < uint(N_HI + N_LO)) {
-        const uint le = uint(slot) - uint(N_HI);
+        const auto le = NC_BG4_EXPERT(uint(slot) - uint(N_HI), uint(slot), false);
         #pragma clang loop unroll(full)
         for (uint ri = 0u; ri < uint(W2_ROWS); ri += 2u) {
             const uint n = n_base + ri;

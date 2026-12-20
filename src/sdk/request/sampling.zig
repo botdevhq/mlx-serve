@@ -47,6 +47,8 @@ pub const SamplingParams = struct {
     /// Read only by `Generator.initWithOptions`, which then wires
     /// `Transformer.suppress_mask_cjk` instead of `suppress_mask`.
     suppress_cjk: bool = false,
+    /// Borrowed control IDs with request lifetime. The generator owns the resulting mask.
+    suppress_tokens: []const u32 = &.{},
     /// Seeded draws go through `keyed_sample`: a token's noise is a hash of
     /// (seed, position, id), so a draft shares the draw its verify row makes
     /// (row-exact archs, `ModelConfig.rowExactDecode`).

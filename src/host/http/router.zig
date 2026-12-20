@@ -139,6 +139,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/load-model",
     "/v1/load-progress",
     "/v1/messages",
+    "/v1/messages/count_tokens",
     "/v1/models",
     "/v1/models/rescan",
     "/v1/providers",
@@ -172,6 +173,10 @@ pub fn isRoute(path: []const u8, comptime p: []const u8) bool {
         if (!routeExists(p)) @compileError("dispatched path missing from ROUTE_PATHS: " ++ p);
     }
     return std.mem.eql(u8, path, p);
+}
+
+fn isMessagesRoute(path: []const u8) bool {
+    return isRoute(path, "/v1/messages") or isRoute(path, "/v1/messages/count_tokens");
 }
 
 fn chatFormatRejectReason(path: []const u8, tok: ?*const @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer) ?[]const u8 {
@@ -585,7 +590,11 @@ pub fn handleConnection(
     }
     // Counted from here to the response's end: a burst's requests decide their spec mode before any reaches the
     // engine, so the engine's own count misses them (`request_options.requestHasCompany`).
-    const text_gen = isTextGenRoute(method, path);
+    const count_tokens = isRoute(path, "/v1/messages/count_tokens");
+    if (count_tokens and !std.mem.eql(u8, method, "POST")) {
+        return sendAnthropicError(allocator, stream, "not_found_error", "Unknown endpoint", 404);
+    }
+    const text_gen = !count_tokens and isTextGenRoute(method, path);
     if (text_gen) _ = request_options.text_gen_live.fetchAdd(1, .monotonic);
     defer if (text_gen) {
         _ = request_options.text_gen_live.fetchSub(1, .monotonic);
@@ -597,6 +606,7 @@ pub fn handleConnection(
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
+            if (isMessagesRoute(path)) return sendUnknownModel(allocator, stream, path);
             try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "No model is registered at that path; load it first with POST /v1/load-model", 404);
             return;
         },
@@ -629,7 +639,7 @@ pub fn handleConnection(
         };
         if (target) |t| {
             if (textGenRejectReason(t)) |reason| {
-                if (isRoute(path, "/v1/messages")) {
+                if (isMessagesRoute(path)) {
                     try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
                 } else if (std.mem.startsWith(u8, path, "/api/")) {
                     try sendOllamaError(allocator, stream, "400 Bad Request", reason);
@@ -665,10 +675,10 @@ pub fn handleConnection(
     }
     // A body its handler can only refuse must not load a model to earn that 400 (a client's probe
     // reloaded the 70 GB default its user had just unloaded). Parsed only when a load would follow.
-    if (text_gen and !isResident(registry, stream.io, requested_model_id)) {
+    if ((text_gen or count_tokens) and !isResident(registry, stream.io, requested_model_id)) {
         if (bodyRejectReason(allocator, path, request_body)) |reason| {
             log.warn("{s} {s} -> 400 ({s}, no model loaded)\n", .{ method, path, reason });
-            if (isRoute(path, "/v1/messages")) {
+            if (isMessagesRoute(path)) {
                 try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
             } else {
                 try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -684,6 +694,7 @@ pub fn handleConnection(
             try handlePropsNoModel(allocator, stream);
             return;
         }
+        if (err == error.UnknownModelId and isMessagesRoute(path)) return sendUnknownModel(allocator, stream, path);
         try sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, err);
         return;
     };
@@ -747,14 +758,15 @@ pub fn handleConnection(
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
         try handleEmbeddings(allocator, stream, body, lm);
-    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/messages")) {
+    } else if (std.mem.eql(u8, method, "POST") and isMessagesRoute(path)) {
         if (text_gen_reject) |reason| {
             try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
             return;
         }
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const body = request[header_end + 4 .. total_read];
-        try handleAnthropicMessages(allocator, stream, body, lm);
+        if (count_tokens)
+            try handleAnthropicMessages(allocator, stream, request_body, lm, .count_tokens)
+        else
+            try handleAnthropicMessages(allocator, stream, request_body, lm, .generate);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/responses")) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -875,9 +887,9 @@ fn isStatusRoute(method: []const u8, path: []const u8) bool {
 fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     if (std.mem.eql(u8, method, "POST")) {
         const routes = [_][]const u8{
-            "/v1/chat/completions", "/v1/completions", "/v1/messages",
-            "/v1/responses",        "/api/chat",       "/api/generate",
-            "/v1/audio/transcriptions",
+            "/v1/chat/completions",     "/v1/completions",           "/v1/messages",
+            "/v1/responses",            "/api/chat",                 "/api/generate",
+            "/v1/audio/transcriptions", "/v1/messages/count_tokens",
         };
         for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
         return false;
@@ -896,11 +908,16 @@ fn isResident(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
 
 /// What the handler at `path` would refuse `body` for before reading the model, or null: the handler's own check.
 fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []const u8) ?[]const u8 {
-    const check: *const fn (std.json.ObjectMap) ?[]const u8 =
-        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason
-        else return null;
+    const check: *const fn (std.json.ObjectMap) ?[]const u8 = if (isRoute(path, "/v1/chat/completions"))
+        chat_completions_api.messagesRejectReason
+    else if (isRoute(path, "/v1/messages/count_tokens"))
+        anthropic_api.countTokensRejectReason
+    else if (isRoute(path, "/v1/messages"))
+        anthropic_api.messagesRejectReason
+    else if (isRoute(path, "/v1/completions"))
+        completions_api.promptRejectReason
+    else
+        return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
     defer parsed.deinit();
     if (parsed.value != .object) return "Request body must be a JSON object";
@@ -948,7 +965,7 @@ fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []co
 /// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.
 fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) !void {
     const msg = "Unknown model id; GET /v1/models lists the models this server serves";
-    if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "not_found_error", msg, 404);
+    if (isMessagesRoute(path)) return sendAnthropicError(allocator, stream, "not_found_error", msg, 404);
     if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaError(allocator, stream, "404 Not Found", msg);
     return sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", msg, 404);
 }
@@ -993,6 +1010,8 @@ test "routeExists answers endpoint existence without consulting the model" {
     // the server implements EVERYTHING (llmprobe: "server answers unknown paths
     // with HTTP 503" → every surface scored absent, live).
     try std.testing.expect(routeExists("/v1/chat/completions"));
+    try std.testing.expect(routeExists("/v1/messages/count_tokens"));
+    try std.testing.expect(!routeExists("/v1/messages/count_tokens/extra"));
     try std.testing.expect(routeExists("/v1/images/edits"));
     try std.testing.expect(routeExists("/v1/embeddings"));
     try std.testing.expect(routeExists("/health"));
@@ -1040,6 +1059,7 @@ test "isTextGenRoute covers exactly the guarded surfaces" {
     try std.testing.expect(isTextGenRoute("POST", "/v1/chat/completions"));
     try std.testing.expect(isTextGenRoute("POST", "/v1/completions"));
     try std.testing.expect(isTextGenRoute("POST", "/v1/messages"));
+    try std.testing.expect(isTextGenRoute("POST", "/v1/messages/count_tokens"));
     try std.testing.expect(isTextGenRoute("POST", "/v1/responses"));
     try std.testing.expect(isTextGenRoute("POST", "/api/chat"));
     try std.testing.expect(isTextGenRoute("POST", "/api/generate"));
@@ -1062,6 +1082,11 @@ test "a body its handler can only refuse is refused without a model" {
     try std.testing.expectEqualStrings("'prompt' is a required field", R(a, "/v1/completions", "{\"model\":\"m\"}").?);
     // A null prompt is missing to the handler, so it must not load a model to say so.
     try std.testing.expectEqualStrings("'prompt' is a required field", R(a, "/v1/completions", "{\"prompt\":null}").?);
+    const count = "/v1/messages/count_tokens";
+    try std.testing.expectEqualStrings("Invalid JSON in request body", R(a, count, "{") orelse "");
+    try std.testing.expectEqualStrings("'messages' is required", R(a, count, "{\"model\":\"m\"}") orelse "");
+    try std.testing.expectEqualStrings("'messages' must be an array", R(a, count, "{\"messages\":null}") orelse "");
+    try std.testing.expect(R(a, count, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}") == null);
     try std.testing.expectEqualStrings("'messages' is required", R(a, "/v1/messages", "{\"max_tokens\":8}").?);
     try std.testing.expectEqualStrings("Invalid JSON in request body", R(a, "/v1/chat/completions", "{nope").?);
     try std.testing.expectEqualStrings("Request body must be a JSON object", R(a, "/v1/completions", "[1]").?);
@@ -1184,6 +1209,8 @@ test "an unauthenticated POST under --api-key-strict is refused before its body 
     var buf: [2048]u8 = undefined;
     const chat = try keylessStrictReply("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 104857600\r\nExpect: 100-continue\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, chat, "HTTP/1.1 401"));
+    const count = try keylessStrictReply("POST /v1/messages/count_tokens?beta=true HTTP/1.1\r\nContent-Length: 200\r\nExpect: 100-continue\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, count, "HTTP/1.1 401"));
     const form = try keylessStrictReply("POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 104857600\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, form, "HTTP/1.1 401"));
 }
@@ -1370,6 +1397,7 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
     const cases = [_][2][]const u8{
         .{ "/v1/chat/completions", "\"type\":\"model_not_found\"" },
         .{ "/v1/messages", "\"type\":\"not_found_error\"" },
+        .{ "/v1/messages/count_tokens?beta=true", "\"type\":\"not_found_error\"" },
         .{ "/api/chat", "{\"error\":\"" },
     };
     for (cases) |c| {

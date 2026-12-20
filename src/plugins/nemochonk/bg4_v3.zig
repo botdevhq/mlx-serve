@@ -4,7 +4,7 @@
 //! Preserves native MXFP4 MTP experts alongside BG4v3 main trunk routed banks.
 
 const std = @import("std");
-const env = @import("server_root").env;
+const env = @import("../../env.zig");
 const log = @import("../../sdk/util/log.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -33,36 +33,57 @@ pub const BG4_PREFILL_REDUCE_SOURCE = kernelSource("plugins/nemochonk/kernels/bg
 pub const BG4_RHT_QUANT_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_rht_quant.metal");
 pub const BG4_NAX_QMM_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_v3_nax_qmm.metal");
 
-var rht_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var rht_half_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var w1_simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var w2_simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var qmv_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var simd_qmm_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var rht_kernel: Ksc6Kernels = .{};
+var rht_half_kernel: Ksc6Kernels = .{};
+var w1_simd_kernel: Ksc6Kernels = .{};
+var w2_simd_kernel: Ksc6Kernels = .{};
+var qmv_batch_kernel: Ksc6Kernels = .{};
+var simd_qmm_kernel: Ksc6Kernels = .{};
 var prefill_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var rht_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var nax_qmm_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var rht_quant_kernel: Ksc6Kernels = .{};
+var nax_qmm_kernel: Ksc6Kernels = .{};
 
-// Latch the choice with the kernel cache so launch geometry and compiled code always agree.
-var ksc6_fast_env: ?bool = null;
-
-fn ksc6Fast() bool {
-    if (ksc6_fast_env) |fast| return fast;
-    const name = .MLX_SERVE_BG4_KSC6_FAST;
-    const fast = std.mem.eql(u8, env.span(name) orelse env.info(name).default, "1");
-    ksc6_fast_env = fast;
-    return fast;
+pub fn ksc6Mode(latent: u32, inter: u32, is_ragged: bool) struct { fast: bool, source: enum { auto, env } } {
+    if (env.flagOverride(.MLX_SERVE_BG4_KSC6_FAST)) |fast| return .{ .fast = fast, .source = .env };
+    return .{ .fast = is_ragged or (latent <= 1024 and inter <= 4096), .source = .auto };
 }
 
-pub fn ksc6Header(comptime header: [:0]const u8) [*:0]const u8 {
-    return if (ksc6Fast()) "#define NC_BG4_FAST6 1\n" ++ header else header.ptr;
-}
+// Specialize the ABI as well as the code. Dense kernels bind no extra input.
+pub const RAGGED_HEADER = "#define NC_BG4_RAGGED 1\n";
+
+pub const Ksc6Kernels = struct {
+    slots: [2][2]?mlx.mlx_fast_metal_kernel = @splat(@splat(null)),
+
+    pub fn get(
+        self: *Ksc6Kernels,
+        fast: bool,
+        table: Array,
+        comptime name: [:0]const u8,
+        comptime ins: []const [*:0]const u8,
+        outs: []const [*:0]const u8,
+        source: [*:0]const u8,
+        comptime header: [:0]const u8,
+    ) !mlx.mlx_fast_metal_kernel {
+        const ragged = table.ctx != null;
+        const slot = &self.slots[@intFromBool(ragged)][@intFromBool(fast)];
+        if (slot.*) |k| return k;
+        const fast_header = "#define NC_BG4_FAST6 1\n";
+        if (ragged) {
+            const text: [*:0]const u8 = if (fast) fast_header ++ RAGGED_HEADER ++ header else RAGGED_HEADER ++ header;
+            slot.* = try makeKernel(name ++ "_ragged", ins ++ .{"widths"}, outs, source, text);
+        } else {
+            const text: [*:0]const u8 = if (fast) fast_header ++ header else header.ptr;
+            slot.* = try makeKernel(name.ptr, ins, outs, source, text);
+        }
+        return slot.*.?;
+    }
+};
 
 // One line per observed decode width, plus the first wider prefill.
 var ksc6_logged: [34]bool = @splat(false);
 
 fn traceKsc6(layer: *const Layer, rows: c_int, path: []const u8) void {
-    if (!ksc6Fast()) return;
+    if (!layer.fast6) return;
     const idx: usize = @intCast(@min(rows, 33));
     if (ksc6_logged[idx]) return;
     const a = &layer.w1;
@@ -216,11 +237,55 @@ pub fn validateMap(map: []const i32, num_experts: u32) !void {
     }
 }
 
+// Indexed by packed slot. Prefix counts hidden rows within this bank.
+// Both streams start at prefix * rowWords(latent, rate), even for W2.
+const Span = extern struct { width: u32, prefix: u32 };
+const WidthPlan = struct {
+    max: u32 = 0,
+    totals: [2]u32 = .{ 0, 0 },
+    table: Array = .{},
+};
+
+fn planWidths(widths: []const u32, spans: []Span, n_hi: u32, limit: u32) !WidthPlan {
+    var plan = WidthPlan{};
+    if (widths.len == 0 or widths.len != spans.len or n_hi > widths.len) return error.Bg4BadWidth;
+    for (widths, spans, 0..) |u, *span, slot| {
+        if (u == 0 or u > limit or u % 256 != 0) return error.Bg4BadWidth;
+        const sum = &plan.totals[@intFromBool(slot >= n_hi)];
+        if (u > std.math.maxInt(c_int) - sum.*) return error.Bg4BadWidth;
+        span.* = .{ .width = u, .prefix = sum.* };
+        sum.* += u;
+        plan.max = @max(plan.max, u);
+    }
+    return plan;
+}
+
+fn flatWords(total: u32, latent: u32, rate: u8) !c_int {
+    const words = @as(u64, total) * rowWords(latent, rate);
+    return std.math.cast(c_int, words) orelse error.Bg4BadWidth;
+}
+
+fn uploadSpans(owned: *std.ArrayList(Array), spans: []const Span) !Array {
+    const raw = mlx.mlx_array_new_data(spans.ptr, &[_]c_int{ @intCast(spans.len), 2 }, 2, .uint32);
+    if (raw.ctx == null) return error.Bg4BadTensor;
+    defer _ = mlx.mlx_array_free(raw);
+    return keepArray(owned, raw);
+}
+
 pub const BankProj = struct {
     stream: Array = .{},
     scale: Array = .{},
     count: u32 = 0,
     rate: u8 = 20,
+    table: Array = .{},
+    slot_base: u32 = 0,
+    up: bool = false,
+
+    fn configure(self: *const BankProj, cfg: mlx.mlx_fast_metal_kernel_config) !void {
+        if (self.table.ctx == null) return;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SLOT_BASE", @intCast(self.slot_base)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "UP", @intFromBool(self.up)));
+    }
 };
 
 pub const TierPair = struct {
@@ -235,17 +300,22 @@ pub const Layer = struct {
     sign_w2: Array = .{},
     map: Array = .{},
     map_host: []i32 = &.{},
+    spans: []Span = &.{},
+    table: Array = .{},
     num_experts: u32 = 0,
     n_hi: u32 = 0,
     n_lo: u32 = 0,
     latent_dim: u32 = 0,
     inter_dim: u32 = 0,
+    fast6: bool = false,
     rot_w1: u32 = 256,
     rot_w2: u32 = 256,
 
     pub fn deinit(self: *Layer) void {
         if (self.map_host.len > 0) gpa.free(self.map_host);
         self.map_host = &.{};
+        if (self.spans.len > 0) gpa.free(self.spans);
+        self.spans = &.{};
     }
 };
 
@@ -288,15 +358,32 @@ fn loadBank(
     rate: u8,
     n: u32,
     k: u32,
+    plan: WidthPlan,
+    slot_base: u32,
 ) !BankProj {
-    const rw: c_int = @intCast(rowWords(k, rate));
-    const st = try getTensor(src, prefix, base, bank ++ "." ++ proj ++ ".stream", .uint32, &.{ @intCast(count), @intCast(n), rw });
-    const sc = try getTensor(src, prefix, base, bank ++ "." ++ proj ++ ".scale", .float16, &.{ @intCast(count), @intCast(n) });
+    const up = comptime std.mem.eql(u8, proj, "w1");
+    const hi = comptime std.mem.eql(u8, bank, "bg4_hi");
+    const total = plan.totals[@intFromBool(!hi)];
+    const flat = plan.table.ctx != null;
+    const l = if (up) k else n;
+    const st_shape: []const c_int = if (flat)
+        &.{try flatWords(total, l, rate)}
+    else
+        &.{ @intCast(count), @intCast(n), @intCast(rowWords(k, rate)) };
+    const sc_shape: []const c_int = if (flat)
+        &.{if (up) @intCast(total) else std.math.cast(c_int, @as(u64, count) * l) orelse return error.Bg4BadWidth}
+    else
+        &.{ @intCast(count), @intCast(n) };
+    const st = try getTensor(src, prefix, base, bank ++ "." ++ proj ++ ".stream", .uint32, st_shape);
+    const sc = try getTensor(src, prefix, base, bank ++ "." ++ proj ++ ".scale", .float16, sc_shape);
     return .{
         .stream = try keepArray(owned, st),
         .scale = try keepArray(owned, sc),
         .count = count,
         .rate = rate,
+        .table = plan.table,
+        .slot_base = slot_base,
+        .up = up,
     };
 }
 
@@ -312,9 +399,10 @@ fn loadTierPair(
     rate_lo: u8,
     n: u32,
     k: u32,
+    plan: WidthPlan,
 ) !TierPair {
-    const hi_opt: ?BankProj = if (n_hi > 0) try loadBank(src, owned, prefix, base, "bg4_hi", proj, n_hi, rate_hi, n, k) else null;
-    const lo_opt: ?BankProj = if (n_lo > 0) try loadBank(src, owned, prefix, base, "bg4_lo", proj, n_lo, rate_lo, n, k) else null;
+    const hi_opt: ?BankProj = if (n_hi > 0) try loadBank(src, owned, prefix, base, "bg4_hi", proj, n_hi, rate_hi, n, k, plan, 0) else null;
+    const lo_opt: ?BankProj = if (n_lo > 0) try loadBank(src, owned, prefix, base, "bg4_lo", proj, n_lo, rate_lo, n, k, plan, n_hi) else null;
     // When one bank is empty, alias its Metal binding to the active bank (zero extra RAM).
     const hi = hi_opt orelse blk: {
         const ref = lo_opt.?;
@@ -350,6 +438,9 @@ pub fn loadLayer(
     base: []const u8,
     moe_ordinal: u32,
 ) !Layer {
+    for ([_]u32{ c.num_experts, c.moe_latent_size, c.moe_intermediate_size }) |dim| {
+        if (dim == 0 or dim > std.math.maxInt(c_int)) return error.Bg4BadWidth;
+    }
     const meta_a = try getTensor(src, prefix, base, "bg4_meta", .int32, &.{12});
     try mlx.check(mlx.mlx_array_eval(meta_a));
     const meta_ptr = mlx.mlx_array_data_int32(meta_a) orelse return error.Bg4BadMeta;
@@ -363,6 +454,22 @@ pub fn loadLayer(
     const map_host = try gpa.alloc(i32, c.num_experts);
     errdefer gpa.free(map_host);
     @memcpy(map_host, map_ptr[0..c.num_experts]);
+
+    const widths = getTensor(src, prefix, base, "bg4_expert_u", .uint32, &.{@intCast(c.num_experts)}) catch |err| switch (err) {
+        error.Bg4MissingTensor => Array{},
+        else => return err,
+    };
+    var spans: []Span = &.{};
+    errdefer if (spans.len > 0) gpa.free(spans);
+    var plan = WidthPlan{ .max = c.moe_intermediate_size };
+    if (widths.ctx != null) {
+        if (meta.rot_w2 != 256 or c.moe_latent_size % 256 != 0) return error.Bg4BadWidth;
+        try mlx.check(mlx.mlx_array_eval(widths));
+        const ptr = mlx.mlx_array_data_uint32(widths) orelse return error.Bg4BadWidth;
+        spans = try gpa.alloc(Span, c.num_experts);
+        plan = try planWidths(ptr[0..c.num_experts], spans, meta.n_hi, c.moe_intermediate_size);
+        plan.table = try uploadSpans(owned, spans);
+    }
 
     const sign_w1 = try loadSigns(src, owned, prefix, base, "bg4_sign_w1", c.moe_latent_size);
     const sign_w2 = try loadSigns(src, owned, prefix, base, "bg4_sign_w2", c.moe_intermediate_size);
@@ -378,6 +485,7 @@ pub fn loadLayer(
         meta.rate_lo_w1,
         c.moe_intermediate_size,
         c.moe_latent_size,
+        plan,
     );
     const w2 = try loadTierPair(
         src,
@@ -391,6 +499,7 @@ pub fn loadLayer(
         meta.rate_lo_w2,
         c.moe_latent_size,
         c.moe_intermediate_size,
+        plan,
     );
     return .{
         .w1 = w1,
@@ -403,7 +512,10 @@ pub fn loadLayer(
         .n_hi = meta.n_hi,
         .n_lo = meta.n_lo,
         .latent_dim = c.moe_latent_size,
-        .inter_dim = c.moe_intermediate_size,
+        .inter_dim = plan.max,
+        .table = plan.table,
+        .spans = spans,
+        .fast6 = ksc6Mode(c.moe_latent_size, c.moe_intermediate_size, plan.table.ctx != null).fast,
         .rot_w1 = meta.rot_w1,
         .rot_w2 = meta.rot_w2,
     };
@@ -451,6 +563,18 @@ fn runKernel(
     }
 }
 
+pub inline fn runWithTable(
+    k: mlx.mlx_fast_metal_kernel,
+    cfg: mlx.mlx_fast_metal_kernel_config,
+    table: Array,
+    inputs: anytype,
+    s: Stream,
+    res: []Array,
+) !void {
+    if (table.ctx == null) return runKernel(k, cfg, &inputs, s, res);
+    return runKernel(k, cfg, &(inputs ++ [_]Array{table}), s, res);
+}
+
 fn ensureContig(a: Array, s: Stream) !Array {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -458,12 +582,10 @@ fn ensureContig(a: Array, s: Stream) !Array {
     return out;
 }
 
-fn launchRht(s: Stream, x: Array, signs: Array, rot: u32, act: bool, clamp_scale: f32) !Array {
-    if (rht_kernel == null) {
-        const ins = [_][*:0]const u8{ "x", "signs", "params" };
-        const outs = [_][*:0]const u8{"y"};
-        rht_kernel = try makeKernel("mlxserve_nemochonk_bg4_rht", &ins, &outs, BG4_RHT_SOURCE, "");
-    }
+fn launchRht(s: Stream, x: Array, signs: Array, row_widths: Array, rot: u32, act: bool, clamp_scale: f32) !Array {
+    const ins = [_][*:0]const u8{ "x", "signs", "params" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try rht_kernel.get(false, row_widths, "mlxserve_nemochonk_bg4_rht", &ins, &outs, BG4_RHT_SOURCE, "");
     const xc = try ensureContig(x, s);
     defer _ = mlx.mlx_array_free(xc);
     const sh = mlx.getShape(xc);
@@ -487,23 +609,28 @@ fn launchRht(s: Stream, x: Array, signs: Array, rot: u32, act: bool, clamp_scale
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ACT", @intFromBool(act)));
 
     var out: [1]Array = undefined;
-    try runKernel(rht_kernel.?, cfg, &.{ xc, signs, p_arr }, s, &out);
+    try runWithTable(kernel, cfg, row_widths, [_]Array{ xc, signs, p_arr }, s, &out);
     return out[0];
 }
 
+fn useFusedW1(layer: *const Layer) !bool {
+    if (bg4_decode.canUseFusedW1Rht256(layer)) return true;
+    // The standalone W1 leaves ragged tails unwritten and its RHT has no width mask.
+    if (layer.table.ctx != null) return error.Bg4RaggedRequiresFusedW1;
+    return false;
+}
+
 fn launchW1Simd(s: Stream, layer: *const Layer, x_rot: Array, inds_u32: Array, rows: c_int, topk: c_int) !Array {
-    if (w1_simd_kernel == null) {
-        const ins = [_][*:0]const u8{ "x_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "bg4_map", "inds" };
-        const outs = [_][*:0]const u8{"y"};
-        w1_simd_kernel = try makeKernel("mlxserve_nemochonk_bg4_w1_simd", &ins, &outs, BG4_W1_SIMD_SOURCE, ksc6Header(BG4_HEADER_SOURCE));
-    }
+    const ins = [_][*:0]const u8{ "x_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "bg4_map", "inds" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try w1_simd_kernel.get(layer.fast6, layer.table, "mlxserve_nemochonk_bg4_w1_simd", &ins, &outs, BG4_W1_SIMD_SOURCE, BG4_HEADER_SOURCE);
     const dt = mlx.mlx_array_dtype(x_rot);
     const n: c_int = @intCast(layer.inter_dim);
     const k: c_int = @intCast(layer.latent_dim);
     const pairs = rows * topk;
     // Mixed KSC tiers share one grid and keep the full-group single-row dot.
     const rows_per_tg: c_int = if (isKsc6(layer.w1.hi.rate) and isKsc6(layer.w1.lo.rate))
-        qmvRowsPerTg(layer.w1.hi.rate, k, n, ksc6Fast())
+        qmvRowsPerTg(layer.w1.hi.rate, k, n, layer.fast6)
     else
         4;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -523,8 +650,8 @@ fn launchW1Simd(s: Stream, layer: *const Layer, x_rot: Array, inds_u32: Array, r
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_LO", @intCast(layer.n_lo)));
 
     var out: [1]Array = undefined;
-    try runKernel(w1_simd_kernel.?, cfg, &.{
-        x_rot,          layer.w1.hi.stream, layer.w1.hi.scale,
+    try runWithTable(kernel, cfg, layer.table, [_]Array{
+        x_rot,              layer.w1.hi.stream, layer.w1.hi.scale,
         layer.w1.lo.stream, layer.w1.lo.scale,  layer.map,
         inds_u32,
     }, s, &out);
@@ -532,11 +659,9 @@ fn launchW1Simd(s: Stream, layer: *const Layer, x_rot: Array, inds_u32: Array, r
 }
 
 fn launchW2Simd(s: Stream, layer: *const Layer, act_rot: Array, inds_u32: Array, weights_f32: Array, rows: c_int, topk: c_int) !Array {
-    if (w2_simd_kernel == null) {
-        const ins = [_][*:0]const u8{ "act_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "bg4_map", "inds", "scores" };
-        const outs = [_][*:0]const u8{"y"};
-        w2_simd_kernel = try makeKernel("mlxserve_nemochonk_bg4_w2_simd", &ins, &outs, BG4_W2_SIMD_SOURCE, ksc6Header(BG4_HEADER_SOURCE));
-    }
+    const ins = [_][*:0]const u8{ "act_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "bg4_map", "inds", "scores" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try w2_simd_kernel.get(layer.fast6, layer.table, "mlxserve_nemochonk_bg4_w2_simd", &ins, &outs, BG4_W2_SIMD_SOURCE, BG4_HEADER_SOURCE);
     const dt = mlx.mlx_array_dtype(act_rot);
     const n: c_int = @intCast(layer.latent_dim);
     const k: c_int = @intCast(layer.inter_dim);
@@ -560,7 +685,7 @@ fn launchW2Simd(s: Stream, layer: *const Layer, act_rot: Array, inds_u32: Array,
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W2_ROWS", w2_rows));
 
     var out: [1]Array = undefined;
-    try runKernel(w2_simd_kernel.?, cfg, &.{
+    try runWithTable(kernel, cfg, layer.table, [_]Array{
         act_rot,            layer.w2.hi.stream, layer.w2.hi.scale,
         layer.w2.lo.stream, layer.w2.lo.scale,  layer.map,
         inds_u32,           weights_f32,
@@ -581,6 +706,14 @@ const PrefillPlan = struct {
     max_hi_tile: u32,
     max_lo_tile: u32,
     ends: [4]usize, // [hi_small, hi_nax, lo_small, lo_nax]
+
+    fn rowWidths(self: *const PrefillPlan, a: std.mem.Allocator, part: usize, spans: []const Span, slot_base: u32) ![]u32 {
+        const start = if (part == 0) 0 else self.ends[part - 1];
+        const slots = self.slots[start..self.ends[part]];
+        const u = try a.alloc(u32, slots.len);
+        for (slots, u) |local, *w| w.* = spans[slot_base + local].width;
+        return u;
+    }
 
     fn build(
         arena: std.mem.Allocator,
@@ -724,6 +857,7 @@ const Groups = struct {
 
 fn launchQmvBatch(
     s: Stream,
+    fast6: bool,
     x: Array,
     bank: *const BankProj,
     groups: Groups,
@@ -733,11 +867,9 @@ fn launchQmvBatch(
     n: c_int,
     k: c_int,
 ) !Array {
-    if (qmv_batch_kernel == null) {
-        const ins = [_][*:0]const u8{ "x", "stream", "srow", "groups", "src_rows" };
-        const outs = [_][*:0]const u8{"y"};
-        qmv_batch_kernel = try makeKernel("mlxserve_nemochonk_bg4_qmv_batch", &ins, &outs, BG4_QMV_BATCH_SOURCE, ksc6Header(BG4_HEADER_SOURCE));
-    }
+    const ins = [_][*:0]const u8{ "x", "stream", "srow", "groups", "src_rows" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try qmv_batch_kernel.get(fast6, bank.table, "mlxserve_nemochonk_bg4_qmv_batch", &ins, &outs, BG4_QMV_BATCH_SOURCE, BG4_HEADER_SOURCE);
     const xc = try ensureContig(x, s);
     defer _ = mlx.mlx_array_free(xc);
     const dt = mlx.mlx_array_dtype(xc);
@@ -745,9 +877,10 @@ fn launchQmvBatch(
     defer _ = mlx.mlx_array_free(grp_arr);
     const src_arg = if (use_src) src_rows else grp_arr;
 
-    const rows_per_tg = qmvRowsPerTg(bank.rate, k, n, ksc6Fast());
+    const rows_per_tg = qmvRowsPerTg(bank.rate, k, n, fast6);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try bank.configure(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(n + rows_per_tg - 1, rows_per_tg) * 128, @intCast(groups.n_groups), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_out, n }, 2, dt));
@@ -761,7 +894,7 @@ fn launchQmvBatch(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS_PER_TG", rows_per_tg));
 
     var out: [1]Array = undefined;
-    try runKernel(qmv_batch_kernel.?, cfg, &.{ xc, bank.stream, bank.scale, grp_arr, src_arg }, s, &out);
+    try runWithTable(kernel, cfg, bank.table, [_]Array{ xc, bank.stream, bank.scale, grp_arr, src_arg }, s, &out);
     return out[0];
 }
 
@@ -771,6 +904,7 @@ fn launchRhtQuant(
     s: Stream,
     x: Array,
     signs: Array,
+    row_widths: Array,
     src_rows: Array,
     use_src: bool,
     m_live: c_int,
@@ -779,11 +913,9 @@ fn launchRhtQuant(
     act: bool,
     clamp_scale: f32,
 ) !QuantOut {
-    if (rht_quant_kernel == null) {
-        const ins = [_][*:0]const u8{ "x", "signs", "src_rows", "params", "meta" };
-        const outs = [_][*:0]const u8{ "xq", "ascale" };
-        rht_quant_kernel = try makeKernel("mlxserve_nemochonk_bg4_rht_quant", &ins, &outs, BG4_RHT_QUANT_SOURCE, "");
-    }
+    const ins = [_][*:0]const u8{ "x", "signs", "src_rows", "params", "meta" };
+    const outs = [_][*:0]const u8{ "xq", "ascale" };
+    const kernel = try rht_quant_kernel.get(false, row_widths, "mlxserve_nemochonk_bg4_rht_quant", &ins, &outs, BG4_RHT_QUANT_SOURCE, "");
     const xc = try ensureContig(x, s);
     defer _ = mlx.mlx_array_free(xc);
     const dt = mlx.mlx_array_dtype(xc);
@@ -812,12 +944,13 @@ fn launchRhtQuant(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USE_SRC", @intFromBool(use_src)));
 
     var out: [2]Array = undefined;
-    try runKernel(rht_quant_kernel.?, cfg, &.{ xc, signs, src_arg, p_arr, m_arr }, s, &out);
+    try runWithTable(kernel, cfg, row_widths, [_]Array{ xc, signs, src_arg, p_arr, m_arr }, s, &out);
     return .{ .xq = out[0], .ascale = out[1] };
 }
 
 fn launchNaxQmm(
     s: Stream,
+    fast6: bool,
     xq: Array,
     ascale: Array,
     bank: *const BankProj,
@@ -828,11 +961,9 @@ fn launchNaxQmm(
     k: c_int,
     out_dt: mlx.mlx_dtype,
 ) !Array {
-    if (nax_qmm_kernel == null) {
-        const ins = [_][*:0]const u8{ "xq", "stream", "srow", "ascale", "tiles", "nbank" };
-        const outs = [_][*:0]const u8{"y"};
-        nax_qmm_kernel = try makeKernel("mlxserve_nemochonk_bg4_nax_qmm", &ins, &outs, BG4_NAX_QMM_SOURCE, ksc6Header(BG4_NAX_HEADER_SOURCE));
-    }
+    const ins = [_][*:0]const u8{ "xq", "stream", "srow", "ascale", "tiles", "nbank" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try nax_qmm_kernel.get(fast6, bank.table, "mlxserve_nemochonk_bg4_nax_qmm", &ins, &outs, BG4_NAX_QMM_SOURCE, BG4_NAX_HEADER_SOURCE);
     const tile_u32: [*]const u32 = @ptrCast(tiles.ptr);
     const tile_arr = mlx.mlx_array_new_data(tile_u32, &[_]c_int{@intCast(tiles.len * 3)}, 1, .uint32);
     defer _ = mlx.mlx_array_free(tile_arr);
@@ -846,6 +977,7 @@ fn launchNaxQmm(
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try bank.configure(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles_x * tg_x, @intCast(tiles.len), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_out, n }, 2, out_dt));
@@ -856,18 +988,16 @@ fn launchNaxQmm(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAIRED", paired));
 
     var out: [1]Array = undefined;
-    try runKernel(nax_qmm_kernel.?, cfg, &.{ xq, bank.stream, bank.scale, ascale, tile_arr, nb_arr }, s, &out);
+    try runWithTable(kernel, cfg, bank.table, [_]Array{ xq, bank.stream, bank.scale, ascale, tile_arr, nb_arr }, s, &out);
     return out[0];
 }
 
 const HalfOut = struct { xh: Array, ascale: Array };
 
-fn launchRhtHalf(s: Stream, x: Array, signs: Array, rot: u32, act: bool, clamp_scale: f32, pad_rows: c_int) !HalfOut {
-    if (rht_half_kernel == null) {
-        const ins = [_][*:0]const u8{ "x", "signs", "params", "meta" };
-        const outs = [_][*:0]const u8{ "xh", "ascale" };
-        rht_half_kernel = try makeKernel("mlxserve_nemochonk_bg4_rht_half", &ins, &outs, BG4_RHT_HALF_SOURCE, "");
-    }
+fn launchRhtHalf(s: Stream, x: Array, signs: Array, row_widths: Array, rot: u32, act: bool, clamp_scale: f32, pad_rows: c_int) !HalfOut {
+    const ins = [_][*:0]const u8{ "x", "signs", "params", "meta" };
+    const outs = [_][*:0]const u8{ "xh", "ascale" };
+    const kernel = try rht_half_kernel.get(false, row_widths, "mlxserve_nemochonk_bg4_rht_half", &ins, &outs, BG4_RHT_HALF_SOURCE, "");
     const xc = try ensureContig(x, s);
     defer _ = mlx.mlx_array_free(xc);
     const sh = mlx.getShape(xc);
@@ -897,12 +1027,13 @@ fn launchRhtHalf(s: Stream, x: Array, signs: Array, rot: u32, act: bool, clamp_s
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ACT", @intFromBool(act)));
 
     var out: [2]Array = undefined;
-    try runKernel(rht_half_kernel.?, cfg, &.{ xc, signs, p_arr, m_arr }, s, &out);
+    try runWithTable(kernel, cfg, row_widths, [_]Array{ xc, signs, p_arr, m_arr }, s, &out);
     return .{ .xh = out[0], .ascale = out[1] };
 }
 
 fn launchSimdQmm(
     s: Stream,
+    fast6: bool,
     xh: Array,
     ascale: Array,
     bank: *const BankProj,
@@ -915,11 +1046,9 @@ fn launchSimdQmm(
     k: c_int,
     out_dt: mlx.mlx_dtype,
 ) !Array {
-    if (simd_qmm_kernel == null) {
-        const ins = [_][*:0]const u8{ "xh", "ascale", "stream", "srow", "tiles", "src_rows", "nbank" };
-        const outs = [_][*:0]const u8{"y"};
-        simd_qmm_kernel = try makeKernel("mlxserve_nemochonk_bg4_simd_qmm", &ins, &outs, BG4_SIMD_QMM_SOURCE, ksc6Header(BG4_SIMD_QMM_HEADER_SOURCE));
-    }
+    const ins = [_][*:0]const u8{ "xh", "ascale", "stream", "srow", "tiles", "src_rows", "nbank" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try simd_qmm_kernel.get(fast6, bank.table, "mlxserve_nemochonk_bg4_simd_qmm", &ins, &outs, BG4_SIMD_QMM_SOURCE, BG4_SIMD_QMM_HEADER_SOURCE);
     const tile_u32: [*]const u32 = @ptrCast(tiles.ptr);
     const tile_arr = mlx.mlx_array_new_data(tile_u32, &[_]c_int{@intCast(tiles.len * 3)}, 1, .uint32);
     defer _ = mlx.mlx_array_free(tile_arr);
@@ -933,6 +1062,7 @@ fn launchSimdQmm(
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try bank.configure(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles_x * 128, @intCast(tiles.len), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ m_out, n }, 2, out_dt));
@@ -944,7 +1074,7 @@ fn launchSimdQmm(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USE_SRC", @intFromBool(use_src)));
 
     var out: [1]Array = undefined;
-    try runKernel(simd_qmm_kernel.?, cfg, &.{ xh, ascale, bank.stream, bank.scale, tile_arr, src_arg, nb_arr }, s, &out);
+    try runWithTable(kernel, cfg, bank.table, [_]Array{ xh, ascale, bank.stream, bank.scale, tile_arr, src_arg, nb_arr }, s, &out);
     return out[0];
 }
 
@@ -1059,7 +1189,7 @@ fn forwardPrefillGpu(
         _ = mlx.mlx_array_free(x_rot);
     };
     if (has_small) {
-        x_rot = try launchRht(s, latent, layer.sign_w1, layer.rot_w1, false, clamp_scale);
+        x_rot = try launchRht(s, latent, layer.sign_w1, .{}, layer.rot_w1, false, clamp_scale);
     }
 
     var x_half: HalfOut = .{ .xh = .{}, .ascale = .{} };
@@ -1070,7 +1200,7 @@ fn forwardPrefillGpu(
         _ = mlx.mlx_array_free(x_half.ascale);
     };
     if (has_tiled and mode == .simd_qmm) {
-        x_half = try launchRhtHalf(s, latent, layer.sign_w1, layer.rot_w1, false, clamp_scale, 0);
+        x_half = try launchRhtHalf(s, latent, layer.sign_w1, .{}, layer.rot_w1, false, clamp_scale, 0);
     }
 
     var part_arrs: [4]Array = .{ .{}, .{}, .{}, .{} };
@@ -1093,34 +1223,45 @@ fn forwardPrefillGpu(
         const src_arr = mlx.mlx_array_new_data(plan.src[prev..end].ptr, &[_]c_int{m_part}, 1, .uint32);
         defer _ = mlx.mlx_array_free(src_arr);
 
+        // RHT precedes W2 and the tiled paths compute a scale across each live row.
+        var row_widths: Array = .{};
+        if (layer.spans.len != 0) {
+            const u = try plan.rowWidths(aa, part, layer.spans, b1.slot_base);
+            row_widths = mlx.mlx_array_new_data(u.ptr, &[_]c_int{m_part}, 1, .uint32);
+            if (row_widths.ctx == null) return error.Bg4BadTensor;
+        }
+        defer if (row_widths.ctx != null) {
+            _ = mlx.mlx_array_free(row_widths);
+        };
+
         if (!is_tiled) {
             const grp = try Groups.fromSortedSlots(aa, plan.slots[prev..end]);
-            const h1 = try launchQmvBatch(s, x_rot, b1, grp, src_arr, true, m_part, u_dim, l_dim);
+            const h1 = try launchQmvBatch(s, layer.fast6, x_rot, b1, grp, src_arr, true, m_part, u_dim, l_dim);
             defer _ = mlx.mlx_array_free(h1);
-            const act_rot = try launchRht(s, h1, layer.sign_w2, layer.rot_w2, true, clamp_scale);
+            const act_rot = try launchRht(s, h1, layer.sign_w2, row_widths, layer.rot_w2, true, clamp_scale);
             defer _ = mlx.mlx_array_free(act_rot);
-            part_arrs[part] = try launchQmvBatch(s, act_rot, b2, grp, src_arr, false, m_part, l_dim, u_dim);
+            part_arrs[part] = try launchQmvBatch(s, layer.fast6, act_rot, b2, grp, src_arr, false, m_part, l_dim, u_dim);
         } else if (mode == .simd_qmm) {
             const tiles = if (is_hi) plan.tiles_hi else plan.tiles_lo;
             const max_live = if (is_hi) plan.max_hi_tile else plan.max_lo_tile;
-            const h1 = try launchSimdQmm(s, x_half.xh, x_half.ascale, b1, tiles, src_arr, true, max_live, m_part, u_dim, l_dim, dt);
+            const h1 = try launchSimdQmm(s, layer.fast6, x_half.xh, x_half.ascale, b1, tiles, src_arr, true, max_live, m_part, u_dim, l_dim, dt);
             defer _ = mlx.mlx_array_free(h1);
-            const act_h = try launchRhtHalf(s, h1, layer.sign_w2, layer.rot_w2, true, clamp_scale, 64);
+            const act_h = try launchRhtHalf(s, h1, layer.sign_w2, row_widths, layer.rot_w2, true, clamp_scale, 64);
             defer _ = mlx.mlx_array_free(act_h.xh);
             defer _ = mlx.mlx_array_free(act_h.ascale);
-            part_arrs[part] = try launchSimdQmm(s, act_h.xh, act_h.ascale, b2, tiles, src_arr, false, max_live, m_part, l_dim, u_dim, dt);
+            part_arrs[part] = try launchSimdQmm(s, layer.fast6, act_h.xh, act_h.ascale, b2, tiles, src_arr, false, max_live, m_part, l_dim, u_dim, dt);
         } else {
             const tiles = if (is_hi) plan.tiles_hi else plan.tiles_lo;
             const max_live = if (is_hi) plan.max_hi_tile else plan.max_lo_tile;
-            const q1 = try launchRhtQuant(s, latent, layer.sign_w1, src_arr, true, m_part, l_dim, layer.rot_w1, false, clamp_scale);
+            const q1 = try launchRhtQuant(s, latent, layer.sign_w1, .{}, src_arr, true, m_part, l_dim, layer.rot_w1, false, clamp_scale);
             defer _ = mlx.mlx_array_free(q1.xq);
             defer _ = mlx.mlx_array_free(q1.ascale);
-            const h1 = try launchNaxQmm(s, q1.xq, q1.ascale, b1, tiles, max_live, m_part, u_dim, l_dim, dt);
+            const h1 = try launchNaxQmm(s, layer.fast6, q1.xq, q1.ascale, b1, tiles, max_live, m_part, u_dim, l_dim, dt);
             defer _ = mlx.mlx_array_free(h1);
-            const q2 = try launchRhtQuant(s, h1, layer.sign_w2, src_arr, false, m_part, u_dim, layer.rot_w2, true, clamp_scale);
+            const q2 = try launchRhtQuant(s, h1, layer.sign_w2, row_widths, src_arr, false, m_part, u_dim, layer.rot_w2, true, clamp_scale);
             defer _ = mlx.mlx_array_free(q2.xq);
             defer _ = mlx.mlx_array_free(q2.ascale);
-            part_arrs[part] = try launchNaxQmm(s, q2.xq, q2.ascale, b2, tiles, max_live, m_part, l_dim, u_dim, dt);
+            part_arrs[part] = try launchNaxQmm(s, layer.fast6, q2.xq, q2.ascale, b2, tiles, max_live, m_part, l_dim, u_dim, dt);
         }
     }
 
@@ -1298,15 +1439,15 @@ pub fn forwardCpu(
     const lo_w2_sc = try evalAsF32(s, layer.w2.lo.scale);
     defer _ = mlx.mlx_array_free(lo_w2_sc);
 
-    const hi_w1_st_s = mlx.mlx_array_data_uint32(hi_w1_st).?[0 .. @as(usize, @max(layer.w1.hi.count, 1)) * u_dim * rowWords(l_dim, layer.w1.hi.rate)];
-    const hi_w1_sc_s = mlx.mlx_array_data_float32(hi_w1_sc).?[0 .. @as(usize, @max(layer.w1.hi.count, 1)) * u_dim];
-    const lo_w1_st_s = mlx.mlx_array_data_uint32(lo_w1_st).?[0 .. @as(usize, @max(layer.w1.lo.count, 1)) * u_dim * rowWords(l_dim, layer.w1.lo.rate)];
-    const lo_w1_sc_s = mlx.mlx_array_data_float32(lo_w1_sc).?[0 .. @as(usize, @max(layer.w1.lo.count, 1)) * u_dim];
+    const hi_w1_st_s = mlx.mlx_array_data_uint32(hi_w1_st).?[0..mlx.mlx_array_size(hi_w1_st)];
+    const hi_w1_sc_s = mlx.mlx_array_data_float32(hi_w1_sc).?[0..mlx.mlx_array_size(hi_w1_sc)];
+    const lo_w1_st_s = mlx.mlx_array_data_uint32(lo_w1_st).?[0..mlx.mlx_array_size(lo_w1_st)];
+    const lo_w1_sc_s = mlx.mlx_array_data_float32(lo_w1_sc).?[0..mlx.mlx_array_size(lo_w1_sc)];
 
-    const hi_w2_st_s = mlx.mlx_array_data_uint32(hi_w2_st).?[0 .. @as(usize, @max(layer.w2.hi.count, 1)) * l_dim * rowWords(u_dim, layer.w2.hi.rate)];
-    const hi_w2_sc_s = mlx.mlx_array_data_float32(hi_w2_sc).?[0 .. @as(usize, @max(layer.w2.hi.count, 1)) * l_dim];
-    const lo_w2_st_s = mlx.mlx_array_data_uint32(lo_w2_st).?[0 .. @as(usize, @max(layer.w2.lo.count, 1)) * l_dim * rowWords(u_dim, layer.w2.lo.rate)];
-    const lo_w2_sc_s = mlx.mlx_array_data_float32(lo_w2_sc).?[0 .. @as(usize, @max(layer.w2.lo.count, 1)) * l_dim];
+    const hi_w2_st_s = mlx.mlx_array_data_uint32(hi_w2_st).?[0..mlx.mlx_array_size(hi_w2_st)];
+    const hi_w2_sc_s = mlx.mlx_array_data_float32(hi_w2_sc).?[0..mlx.mlx_array_size(hi_w2_sc)];
+    const lo_w2_st_s = mlx.mlx_array_data_uint32(lo_w2_st).?[0..mlx.mlx_array_size(lo_w2_st)];
+    const lo_w2_sc_s = mlx.mlx_array_data_float32(lo_w2_sc).?[0..mlx.mlx_array_size(lo_w2_sc)];
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -1338,26 +1479,26 @@ pub fn forwardCpu(
             const is_hi = slot < layer.n_hi;
             const le: usize = if (is_hi) slot else slot - layer.n_hi;
 
-            if (is_hi) {
-                bg4MatvecCpu(hi_w1_st_s, hi_w1_sc_s, le, u_dim, l_dim, layer.w1.hi.rate, x_rot, h1, dt);
-            } else {
-                bg4MatvecCpu(lo_w1_st_s, lo_w1_sc_s, le, u_dim, l_dim, layer.w1.lo.rate, x_rot, h1, dt);
-            }
-            for (h1, act) |v, *a| {
+            const u = if (layer.spans.len == 0) u_dim else layer.spans[slot].width;
+            const prefix = if (layer.spans.len == 0) le * u_dim else layer.spans[slot].prefix;
+            const rate1 = if (is_hi) layer.w1.hi.rate else layer.w1.lo.rate;
+            const st1 = if (is_hi) hi_w1_st_s else lo_w1_st_s;
+            const sc1 = if (is_hi) hi_w1_sc_s else lo_w1_sc_s;
+            bg4MatvecCpu(st1[prefix * rowWords(l_dim, rate1) ..], sc1[prefix..], 0, u, l_dim, rate1, x_rot, h1[0..u], dt);
+            for (h1[0..u], act[0..u]) |v, *a| {
                 const z = v * inv_clamp;
                 const th: f32 = if (z > 20.0) 1.0 else if (z < -20.0) -1.0 else std.math.tanh(z);
                 const c_val = roundToDtype(clamp_scale * th, dt);
                 const rv = if (c_val > 0.0 or std.math.isNan(c_val)) c_val else 0.0;
                 a.* = roundToDtype(rv * rv, dt);
             }
-            fwhtCpu(act_rot, act, s2_p, layer.rot_w2);
-            for (act_rot) |*v| v.* = roundToDtype(v.*, dt);
+            fwhtCpu(act_rot[0..u], act[0..u], s2_p[0..u], layer.rot_w2);
+            for (act_rot[0..u]) |*v| v.* = roundToDtype(v.*, dt);
 
-            if (is_hi) {
-                bg4MatvecCpu(hi_w2_st_s, hi_w2_sc_s, le, l_dim, u_dim, layer.w2.hi.rate, act_rot, h2, dt);
-            } else {
-                bg4MatvecCpu(lo_w2_st_s, lo_w2_sc_s, le, l_dim, u_dim, layer.w2.lo.rate, act_rot, h2, dt);
-            }
+            const rate2 = if (is_hi) layer.w2.hi.rate else layer.w2.lo.rate;
+            const st2 = if (is_hi) hi_w2_st_s else lo_w2_st_s;
+            const sc2 = if (is_hi) hi_w2_sc_s else lo_w2_sc_s;
+            bg4MatvecCpu(st2[prefix * rowWords(l_dim, rate2) ..], sc2[le * l_dim ..], 0, l_dim, u, rate2, act_rot[0..u], h2, dt);
             const wt = wt_p[pair];
             for (0..l_dim) |d| out_buf[r * l_dim + d] += wt * h2[d];
         }
@@ -1424,9 +1565,10 @@ pub fn forward(
 
     // Fast zero-sort SIMD path for solo decode (R=1) and non-grouped small batches (R <= 16).
     if (rows <= 16 or rows * topk < 64) {
-        const x_rot = try launchRht(s, latent, layer.sign_w1, layer.rot_w1, false, clamp_scale);
+        const fused = try useFusedW1(layer);
+        const x_rot = try launchRht(s, latent, layer.sign_w1, .{}, layer.rot_w1, false, clamp_scale);
         defer _ = mlx.mlx_array_free(x_rot);
-        if (bg4_decode.canUseFusedW1Rht256(layer)) {
+        if (fused) {
             traceKsc6(layer, rows, "fused");
             const act_rot = try bg4_decode.launchW1GroupedRht256(s, layer, x_rot, inds_u32, null, rows, topk, 1, clamp_scale);
             defer _ = mlx.mlx_array_free(act_rot);
@@ -1435,7 +1577,7 @@ pub fn forward(
         traceKsc6(layer, rows, "simd");
         const h1 = try launchW1Simd(s, layer, x_rot, inds_u32, rows, topk);
         defer _ = mlx.mlx_array_free(h1);
-        const act_rot = try launchRht(s, h1, layer.sign_w2, layer.rot_w2, true, clamp_scale);
+        const act_rot = try launchRht(s, h1, layer.sign_w2, .{}, layer.rot_w2, true, clamp_scale);
         defer _ = mlx.mlx_array_free(act_rot);
         return launchW2Simd(s, layer, act_rot, inds_u32, wts_f32, rows, topk);
     }
@@ -1544,6 +1686,7 @@ fn makeSynthLayer(
         .n_lo = n_lo,
         .latent_dim = l_dim,
         .inter_dim = u_dim,
+        .fast6 = ksc6Mode(l_dim, u_dim, false).fast,
         .rot_w1 = rot_w1,
         .rot_w2 = rot_w2,
     };
@@ -1624,6 +1767,8 @@ test "nemochonk bg4_v3: GPU SIMD decode and batched prefill match exact CPU refe
         .{ .e = 8, .n_hi = 4, .topk = 4, .l = 768, .u = 4096, .r1 = 256, .r2 = 256, .hw1 = 25, .hw2 = 15, .lw1 = 15, .lw2 = 25, .rows = 2 },
         .{ .e = 4, .n_hi = 2, .topk = 4, .l = 768, .u = 1024, .r1 = 256, .r2 = 256, .hw1 = 25, .hw2 = 25, .lw1 = 15, .lw2 = 15, .rows = 3 },
         .{ .e = 4, .n_hi = 2, .topk = 4, .l = 768, .u = 1024, .r1 = 256, .r2 = 1024, .hw1 = 35, .hw2 = 25, .lw1 = 25, .lw2 = 35, .rows = 4 },
+        .{ .e = 8, .n_hi = 8, .topk = 2, .l = 1536, .u = 7168, .r1 = 256, .r2 = 256, .hw1 = 25, .hw2 = 15, .lw1 = 25, .lw2 = 15, .rows = 1 },
+        .{ .e = 8, .n_hi = 8, .topk = 1, .l = 768, .u = 256, .r1 = 256, .r2 = 256, .hw1 = 25, .hw2 = 15, .lw1 = 25, .lw2 = 15, .rows = 1 },
     };
 
     for (cases, 0..) |tc, ci| {
@@ -1670,6 +1815,12 @@ test "nemochonk bg4_v3: GPU SIMD decode and batched prefill match exact CPU refe
         const diff = try maxAbsDiff(s, y_gpu, y_cpu);
         const tol = @max(@as(f32, 0.05), diff.max_ref * 0.02);
         try testing.expect(diff.max_abs <= tol);
+
+        if (tc.rows == 1 and tc.topk <= 2) {
+            const grouped = try bg4_decode.forwardGroupedDecode(s, &layer, x_bf, inds_a, wts_a, 1, @intCast(tc.topk), 16.0);
+            defer _ = mlx.mlx_array_free(grouped);
+            try testing.expect((try maxAbsDiff(s, grouped, y_cpu)).max_abs <= tol);
+        }
 
         // Also test batched SIMD prefill path (`qmv_only`) directly.
         const y_batch = try forwardPrefillGpu(s, &layer, x_bf, inds_a, wts_a, 16.0, .qmv_only, 0, 64);
@@ -1982,6 +2133,71 @@ test "nemochonk bg4_v3: Flash 422B widths (L=1536, U=7168, 1-tier 30/30) simd_qm
     }
 }
 
+test "nemochonk bg4_v3: GPU KSC6 partial SIMD group with alternating headers" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const k = 768;
+    const n = 70;
+    const rate = 25;
+    const rw = comptime rowWords(k, rate);
+    var prng = std.Random.DefaultPrng.init(17);
+    var words: [n * rw]u32 = undefined;
+    for (&words) |*w| w.* = prng.random().int(u32);
+    const scales: [n]f32 = @splat(1);
+    const x: [k]f32 = @splat(1);
+    const stream = mlx.mlx_array_new_data(&words, &.{ 1, n, rw }, 3, .uint32);
+    defer _ = mlx.mlx_array_free(stream);
+    const scale = mlx.mlx_array_new_data(&scales, &.{ 1, n }, 2, .float32);
+    defer _ = mlx.mlx_array_free(scale);
+    const input = mlx.mlx_array_new_data(&x, &.{ 1, k }, 2, .float32);
+    defer _ = mlx.mlx_array_free(input);
+    const bank: BankProj = .{ .stream = stream, .scale = scale, .count = 1, .rate = rate };
+    var data = [_]u32{ 0, 1, 0 };
+    const groups: Groups = .{ .data = &data, .width = 1, .n_groups = 1 };
+    var want: [n]f32 = undefined;
+    bg4MatvecCpu(&words, &scales, 0, n, k, rate, &x, &want, .float32);
+    for ([_]bool{ true, false, true }) |fast| {
+        const y = try launchQmvBatch(s, fast, input, &bank, groups, .{}, false, 1, n, k);
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_array_eval(y));
+        const got = mlx.mlx_array_data_float32(y).?;
+        for (want, 0..) |v, i| try testing.expectApproxEqAbs(v, got[i], 0.0001);
+    }
+}
+
+test "nemochonk bg4_v3: KSC6 default follows each layer and both projection grids" {
+    const name = .MLX_SERVE_BG4_KSC6_FAST;
+    const saved = env.override(name, null);
+    defer saved.restore();
+    const Case = struct { value: ?[*:0]const u8, forced: ?bool = null };
+    for ([_]Case{
+        .{ .value = null },                   .{ .value = "auto" },                .{ .value = "bad" },
+        .{ .value = "1", .forced = true },    .{ .value = "yes", .forced = true }, .{ .value = "TRUE", .forced = true },
+        .{ .value = "0", .forced = false },   .{ .value = "no", .forced = false }, .{ .value = "False", .forced = false },
+        .{ .value = "on", .forced = true },   .{ .value = "oN", .forced = true },  .{ .value = "off", .forced = false },
+        .{ .value = "OfF", .forced = false },
+    }) |case| {
+        if (case.value) |v| env.set(name, v);
+        const mode = ksc6Mode(768, 4096, false);
+        try testing.expectEqual(case.forced != null, mode.source == .env);
+        const nano = mode.fast;
+        const flash = ksc6Mode(1536, 7168, false).fast;
+        const ragged = ksc6Mode(1536, 7168, true);
+        try testing.expectEqual(case.forced orelse true, ragged.fast);
+        try testing.expectEqual(mode.source, ragged.source);
+        try testing.expectEqual(case.forced orelse true, nano);
+        try testing.expectEqual(case.forced orelse false, flash);
+        try testing.expectEqual(nano, ksc6Mode(1024, 4096, false).fast);
+        try testing.expectEqual(flash, ksc6Mode(1025, 4096, false).fast);
+        try testing.expectEqual(flash, ksc6Mode(768, 4097, false).fast);
+        try testing.expectEqual(if (nano) @as(c_int, 64) else 4, qmvRowsPerTg(25, 768, 4096, nano));
+        try testing.expectEqual(if (nano) @as(c_int, 32) else 4, qmvRowsPerTg(15, 4096, 768, nano));
+        try testing.expectEqual(if (flash) @as(c_int, 32) else 4, qmvRowsPerTg(25, 1536, 7168, flash));
+        try testing.expectEqual(if (flash) @as(c_int, 32) else 4, qmvRowsPerTg(15, 7168, 1536, flash));
+    }
+}
+
 test "nemochonk bg4_v3: KSC6 launch geometry respects the switch and paired row bounds" {
     for ([_]u8{ 15, 25, 35 }) |rate| {
         try testing.expectEqual(4, qmvRowsPerTg(rate, 768, 4096, false));
@@ -2050,4 +2266,484 @@ test "nemochonk bg4_v3: KSC6 block edges, phase and fine planes agree with decod
             }
         }
     }
+}
+
+test "nemochonk bg4_v3: ragged widths reset prefixes at the split" {
+    const widths = [_]u32{ 1792, 2304, 7168, 256 };
+    var spans: [4]Span = undefined;
+    const layout = try planWidths(&widths, &spans, 2, 7168);
+    try testing.expectEqual(@as(u32, 7168), layout.max);
+    try testing.expectEqualSlices(u32, &.{ 4096, 7424 }, &layout.totals);
+    try testing.expectEqualSlices(Span, &.{
+        .{ .width = 1792, .prefix = 0 }, .{ .width = 2304, .prefix = 1792 },
+        .{ .width = 7168, .prefix = 0 }, .{ .width = 256, .prefix = 7168 },
+    }, &spans);
+    for ([_]u32{ 0, 1, 255, 257, 7424 }) |bad| {
+        try testing.expectError(error.Bg4BadWidth, planWidths(&.{bad}, spans[0..1], 1, 7168));
+    }
+    for ([_]u32{ 0, 4 }) |split| {
+        const single = try planWidths(&widths, &spans, split, 7168);
+        try testing.expectEqual(@as(u32, 11520), single.totals[@intFromBool(split == 0)]);
+    }
+    try testing.expectError(error.Bg4BadWidth, planWidths(&.{ 2147483392, 256 }, spans[0..2], 2, 2147483392));
+    try testing.expectError(error.Bg4BadWidth, flatWords(36864000, 1536, 35));
+    try testing.expectEqual(@as(c_int, 616562688), try flatWords(512 * 7168, 1536, 35));
+}
+
+test "nemochonk bg4_v3: ragged widths follow sorted groups and partial prefill tiles" {
+    const widths = [_]u32{ 256, 512, 768, 1024, 1280, 1536 };
+    const map = [_]i32{ 2, 5, 3, 0, 1, 4 };
+    const ids = @as([67]u32, @splat(0)) ++ @as([2]u32, @splat(1)) ++ @as([59]u32, @splat(2)) ++ @as([3]u32, @splat(3)) ++ @as([12]u32, @splat(4)) ++ @as([17]u32, @splat(5));
+    for ([_]usize{ 32, 64 }) |tile_m| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var spans: [6]Span = undefined;
+        _ = try planWidths(&widths, &spans, 3, 1536);
+        const plan = try PrefillPlan.build(a, &map, 3, &ids, 1, 4, tile_m);
+        var start: usize = 0;
+        for (plan.ends, 0..) |end, part| {
+            const base: u32 = if (part < 2) 0 else 3;
+            const u = try plan.rowWidths(a, part, &spans, base);
+            for (u, plan.src[start..end], start..) |width, src, dst| {
+                try testing.expectEqual(widths[@intCast(map[ids[src]])], width);
+                try testing.expectEqual(dst, plan.inverse[src]);
+            }
+            var seen: usize = 0;
+            if (part % 2 == 0) {
+                const groups = try Groups.fromSortedSlots(a, plan.slots[start..end]);
+                for (0..groups.n_groups) |i| {
+                    const g = groups.data[i * (groups.width + 2) ..];
+                    for (g[2..][0..g[1]]) |idx| try testing.expectEqual(widths[base + g[0]], u[idx]);
+                    seen += g[1];
+                }
+            } else {
+                for (if (part == 1) plan.tiles_hi else plan.tiles_lo) |tile| {
+                    try testing.expectEqual(seen, tile.first);
+                    try testing.expect(tile.live > 0 and tile.live <= tile_m);
+                    for (u[tile.first..][0..tile.live]) |width| try testing.expectEqual(widths[base + tile.expert], width);
+                    seen += tile.live;
+                }
+            }
+            try testing.expectEqual(end - start, seen);
+            start = end;
+        }
+    }
+}
+
+const RaggedFixture = struct {
+    const Weights = @import("../../sdk/weights/resident.zig").Weights;
+    const prefix = "layers.5.experts.bg4_";
+    const widths = [_]u32{ 256, 768, 512, 256 };
+    const cfg = config.Config{ .num_experts = 4, .moe_latent_size = 256, .moe_intermediate_size = 1024 };
+    const meta = [_]i32{ 3001, 0, 0, 2, 2, 35, 30, 20, 25, 256, 256, 1 };
+
+    fn put(w: *Weights, key: []const u8, data: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype) !void {
+        const a = mlx.mlx_array_new_data(data, shape.ptr, @intCast(shape.len), dtype);
+        errdefer _ = mlx.mlx_array_free(a);
+        try w.put(key, a);
+    }
+
+    // Both layouts consume the same random words. Move the W2 fine plane
+    // behind the full coarse plane in the dense control and mask extra W1 rows.
+    fn fill(w: *Weights, flat: bool) !void {
+        try put(w, prefix ++ "meta", &meta, &.{12}, .int32);
+        try put(w, prefix ++ "map", &[_]i32{ 1, 3, 2, 0 }, &.{4}, .int32);
+        if (flat) try put(w, prefix ++ "expert_u", &widths, &.{4}, .uint32);
+        var prng = std.Random.DefaultPrng.init(57);
+        const rng = prng.random();
+        var signs: [1024]f32 = undefined;
+        for (&signs) |*v| v.* = if (rng.boolean()) 1 else -1;
+        try put(w, prefix ++ "sign_w1", &signs, &.{256}, .float32);
+        try put(w, prefix ++ "sign_w2", &signs, &.{1024}, .float32);
+        inline for (.{ "hi.", "lo." }, 0..) |bank_name, bank| {
+            inline for (.{ "w1.", "w2." }, 0..) |proj, j| {
+                const key = prefix ++ bank_name ++ proj;
+                const rate = meta[5 + bank * 2 + j];
+                const n: usize = if (j == 0) 1024 else 256;
+                const rw = rowWords(if (j == 0) 256 else 1024, rate);
+                const st = try testing.allocator.alloc(u32, 2 * n * rw);
+                defer testing.allocator.free(st);
+                @memset(st, 0);
+                var sc: [2 * n]f16 = @splat(0);
+                var wi: usize = 0;
+                var si: usize = 0;
+                for (widths[bank * 2 ..][0..2], 0..) |u, le| {
+                    const k = if (j == 0) 256 else u;
+                    const sw = coarseWords(k, rate);
+                    const fw = fineWords(k, rate);
+                    for (0..if (j == 0) u else 256) |r| {
+                        const off = if (flat) wi else (le * n + r) * rw;
+                        const fine = off + (if (flat) sw else coarseWords(if (j == 0) 256 else 1024, rate));
+                        for (st[off..][0..sw]) |*v| v.* = rng.int(u32);
+                        for (st[fine..][0..fw]) |*v| v.* = rng.int(u32);
+                        sc[if (flat) si else le * n + r] = @floatCast(0.02 + 0.03 * rng.float(f32));
+                        wi += sw + fw;
+                        si += 1;
+                    }
+                }
+                try put(w, key ++ "stream", st.ptr, if (flat) &.{@intCast(wi)} else &.{ 2, n, @intCast(rw) }, .uint32);
+                try put(w, key ++ "scale", &sc, if (flat) &.{@intCast(si)} else &.{ 2, n }, .float16);
+            }
+        }
+    }
+
+    fn load(owned: *std.ArrayList(Array), flat: bool) !Layer {
+        var weights = Weights.init(testing.allocator);
+        defer weights.deinit();
+        try fill(&weights, flat);
+        return loadLayer(&weights.source(), &cfg, owned, "", "layers.5", 0);
+    }
+
+    fn inputs(rows: usize) [3]Array {
+        var x: [80 * 256]f32 = undefined;
+        var ids: [80 * 2]u32 = undefined;
+        var weights: [80 * 2]f32 = undefined;
+        var prng = std.Random.DefaultPrng.init(73);
+        for (x[0 .. rows * 256]) |*v| v.* = prng.random().float(f32) - 0.5;
+        for (0..rows) |i| {
+            ids[2 * i] = @intCast(i % 2);
+            ids[2 * i + 1] = if (i == 0) 3 else 2;
+            weights[2 * i] = 0.75;
+            weights[2 * i + 1] = 0.25;
+        }
+        const m: c_int = @intCast(rows);
+        return .{
+            mlx.mlx_array_new_data(&x, &[_]c_int{ m, 256 }, 2, .float32),
+            mlx.mlx_array_new_data(&ids, &[_]c_int{ m, 2 }, 2, .uint32),
+            mlx.mlx_array_new_data(&weights, &[_]c_int{ m, 2 }, 2, .float32),
+        };
+    }
+};
+
+test "nemochonk bg4_v3: ragged safetensors survive 1-D narrowing and bind both banks" {
+    const load = @import("../../sdk/weights/load.zig");
+    const Tensors = @import("../../sdk/testing/tensors.zig").Tensors;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var t = Tensors.init(arena.allocator(), 57);
+    const base = "language_model.model.layers.5.experts.bg4_";
+    const meta = [_]i32{ 3001, 0, 0, 1, 1, 35, 35, 35, 35, 256, 256, 1 };
+    const widths = [_]u32{ 256, 512 };
+    try t.put(base ++ "meta", .{}, .I32, &.{12}, std.mem.asBytes(&meta));
+    try t.put(base ++ "map", .{}, .I32, &.{2}, std.mem.asBytes(&[_]i32{ 1, 0 }));
+    try t.put(base ++ "expert_u", .{}, .U32, &.{2}, std.mem.asBytes(&widths));
+    try t.fill(base ++ "sign_w1", .{}, &.{256}, .F32, 1);
+    try t.fill(base ++ "sign_w2", .{}, &.{512}, .F32, -1);
+    inline for (.{ "hi", "lo" }, widths) |bank, u| {
+        inline for (.{ "w1", "w2" }, .{ u, 256 }) |proj, rows| {
+            const key = base ++ bank ++ "." ++ proj;
+            try t.words(key ++ ".stream", .{}, &.{u * rowWords(256, 35)});
+            try t.fill(key ++ ".scale", .{}, &.{rows}, .F16, 1.0009765625); // Next f16 after 1 rounds to 1 in bf16.
+        }
+    }
+    const control = "language_model.model.layers.5.ffn_norm.weight";
+    try t.fill(control, .{}, &.{256}, .F16, 1);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = try t.bytes() });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    const saved = load.narrow_1d_cached;
+    defer load.narrow_1d_cached = saved;
+    load.narrow_1d_cached = true;
+    var w = try load.loadWeightsOpt(testing.io, testing.allocator, dir, .{});
+    defer w.deinit();
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(w.get(control).?));
+    var owned: std.ArrayList(Array) = .empty;
+    defer freeOwned(&owned);
+    const cfg = config.Config{ .num_experts = 2, .moe_latent_size = 256, .moe_intermediate_size = 512 };
+    var layer = try loadLayer(&w.source(), &cfg, &owned, "language_model.model", "layers.5", 0);
+    defer layer.deinit();
+    try testing.expectEqual(@as(usize, 2), layer.spans.len);
+    for (t.list.items) |entry| {
+        if (std.mem.eql(u8, entry.name, control)) continue;
+        const a = w.get(entry.name).?;
+        try testing.expect(!load.narrowsLoadedF32Norm(entry.name, 1, mlx.mlx_array_dtype(a)));
+        try testing.expect(@import("../../sdk/weights/shard.zig").Shard.axis(entry.name) == null);
+        try testing.expect(!@import("../../sdk/weights/streamed.zig").expertTensor(entry.name));
+        try mlx.check(mlx.mlx_array_eval(a));
+        try testing.expectEqual(entry.bytes.len, mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a));
+        try testing.expectEqualSlices(u8, entry.bytes, mlx.mlx_array_data_uint8(a).?[0..entry.bytes.len]);
+    }
+}
+
+test "nemochonk bg4_v3: ragged decode rejects an unfused W1 before the unmasked RHT" {
+    var owned: std.ArrayList(Array) = .empty;
+    defer freeOwned(&owned);
+    var flat = try RaggedFixture.load(&owned, true);
+    defer flat.deinit();
+    try testing.expect(try useFusedW1(&flat));
+    flat.rot_w2 = 128;
+    try testing.expectError(error.Bg4RaggedRequiresFusedW1, useFusedW1(&flat));
+    var dense = try RaggedFixture.load(&owned, false);
+    defer dense.deinit();
+    dense.rot_w2 = 128;
+    try testing.expect(!try useFusedW1(&dense));
+}
+
+test "nemochonk bg4_v3: compact loader and CPU forward equal a dense zero-padded control" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var owned: std.ArrayList(Array) = .empty;
+    defer freeOwned(&owned);
+    var dense = try RaggedFixture.load(&owned, false);
+    defer dense.deinit();
+    var flat = try RaggedFixture.load(&owned, true);
+    defer flat.deinit();
+    try testing.expect(dense.table.ctx == null and dense.inter_dim == 1024);
+    try testing.expect(flat.table.ctx != null and flat.inter_dim == 768);
+    const inputs = RaggedFixture.inputs(4);
+    defer for (inputs) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const ref = try forwardCpu(s, &dense, inputs[0], inputs[1], inputs[2], 16);
+    defer _ = mlx.mlx_array_free(ref);
+    const got = try forwardCpu(s, &flat, inputs[0], inputs[1], inputs[2], 16);
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_array_eval(ref));
+    try mlx.check(mlx.mlx_array_eval(got));
+    try testing.expectEqualSlices(u32, @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(ref).?))[0..1024], @as([*]const u32, @ptrCast(mlx.mlx_array_data_float32(got).?))[0..1024]);
+
+    var w = RaggedFixture.Weights.init(testing.allocator);
+    defer w.deinit();
+    try RaggedFixture.fill(&w, true);
+    const key = RaggedFixture.prefix ++ "expert_u";
+    try RaggedFixture.put(&w, key, &RaggedFixture.widths, &.{ 2, 2 }, .uint32);
+    try testing.expectError(error.Bg4BadTensor, loadLayer(&w.source(), &RaggedFixture.cfg, &owned, "", "layers.5", 0));
+    try RaggedFixture.put(&w, key, &RaggedFixture.widths, &.{4}, .int32);
+    try testing.expectError(error.Bg4BadTensor, loadLayer(&w.source(), &RaggedFixture.cfg, &owned, "", "layers.5", 0));
+    try RaggedFixture.put(&w, key, &[_]u32{ 256, 256, 512, 256 }, &.{4}, .uint32);
+    try testing.expectError(error.Bg4BadTensor, loadLayer(&w.source(), &RaggedFixture.cfg, &owned, "", "layers.5", 0));
+    w.remove(key);
+    try testing.expectError(error.Bg4BadTensor, loadLayer(&w.source(), &RaggedFixture.cfg, &owned, "", "layers.5", 0));
+}
+
+test "nemochonk bg4_v3: GPU ragged decode and mixed prefill match padded CPU" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var owned: std.ArrayList(Array) = .empty;
+    defer freeOwned(&owned);
+    var dense = try RaggedFixture.load(&owned, false);
+    defer dense.deinit();
+    var flat = try RaggedFixture.load(&owned, true);
+    defer flat.deinit();
+    for ([_]usize{ 1, 2, 4, 17, 80 }) |rows| {
+        const args = RaggedFixture.inputs(rows);
+        defer for (args) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const ref = try forwardCpu(s, &dense, args[0], args[1], args[2], 16);
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_eval(ref));
+        for ([_]?PrefillMode{ null, .qmv_only, .simd_qmm, .nax_qmm }) |mode| {
+            if (mode != null and rows < 17) continue;
+            if (mode == .nax_qmm and !canUseNax(&flat)) continue;
+            const y = if (mode) |m|
+                try forwardPrefillGpu(s, &flat, args[0], args[1], args[2], 16, m, 4, 64)
+            else
+                try forward(s, &flat, args[0], args[1], args[2], 16);
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_array_eval(y));
+            var err: f64 = 0;
+            var norm: f64 = 0;
+            for (0..rows * 256) |i| {
+                const want: f64 = mlx.mlx_array_data_float32(ref).?[i];
+                const d = mlx.mlx_array_data_float32(y).?[i] - want;
+                err += d * d;
+                norm += want * want;
+            }
+            const quant = mode == .nax_qmm or (mode == null and rows >= 64 and canUseNax(&flat));
+            try testing.expect(norm > 0 and @sqrt(err / norm) < (if (quant) @as(f64, 0.05) else 0.003));
+        }
+    }
+}
+
+// Keep one compact bank resident. Even at 25/35 both streams total 10.69 MiB.
+// The widest slot follows a short one, so both projections need a nonzero prefix.
+const FlashRagged = struct {
+    const l = 1536;
+    const u = 7168;
+    const widths = [_]u32{ 256, u, 512, 1792 };
+    const map = [_]i32{ 1, 3, 0, 2 };
+    const cfg = config.Config{ .num_experts = 4, .moe_latent_size = l, .moe_intermediate_size = u };
+
+    fn load(owned: *std.ArrayList(Array), comptime hi: bool) !Layer {
+        const prefix = RaggedFixture.prefix;
+        const put = RaggedFixture.put;
+        var w = RaggedFixture.Weights.init(testing.allocator);
+        defer w.deinit();
+        const n: i32 = if (hi) 4 else 0;
+        const meta = [_]i32{ 3001, 0, 0, n, 4 - n, 25, 35, 15, 15, 256, 256, 1 };
+        try put(&w, prefix ++ "meta", &meta, &.{12}, .int32);
+        try put(&w, prefix ++ "map", &map, &.{4}, .int32);
+        try put(&w, prefix ++ "expert_u", &widths, &.{4}, .uint32);
+        var prng = std.Random.DefaultPrng.init(15153525);
+        const rng = prng.random();
+        var signs: [u]f32 = undefined;
+        for (&signs) |*v| v.* = if (rng.boolean()) 1 else -1;
+        try put(&w, prefix ++ "sign_w1", &signs, &.{l}, .float32);
+        try put(&w, prefix ++ "sign_w2", &signs, &.{u}, .float32);
+
+        var total: usize = 0;
+        for (widths) |width| total += width;
+        inline for (.{ "w1.", "w2." }, 0..) |proj, j| {
+            const rate: u8 = @intCast(meta[if (hi) 5 + j else 7 + j]);
+            const st = try testing.allocator.alloc(u32, total * rowWords(l, rate));
+            defer testing.allocator.free(st);
+            rng.bytes(std.mem.sliceAsBytes(st));
+            const sc = try testing.allocator.alloc(f16, if (j == 0) total else widths.len * l);
+            defer testing.allocator.free(sc);
+            for (sc) |*v| v.* = @floatCast(0.01 + 0.02 * rng.float(f32));
+            const key = prefix ++ (if (hi) "hi." else "lo.") ++ proj;
+            try put(&w, key ++ "stream", st.ptr, &.{@intCast(st.len)}, .uint32);
+            try put(&w, key ++ "scale", sc.ptr, &.{@intCast(sc.len)}, .float16);
+        }
+        return loadLayer(&w.source(), &cfg, owned, "", "layers.5", 0);
+    }
+
+    // Only four distinct CPU dots per output column. At 17 rows the split is
+    // 14/1/1/1 (tiles plus QMV tails). At 80 it is 65/5/5/5 (both tile sizes
+    // get a full tile and a one-row remainder for the widest expert).
+    fn expert(r: usize) u32 {
+        const i = r % 16;
+        return if (i < 4) @intCast(i) else 0;
+    }
+
+    fn inputs(rows: usize) ![3]Array {
+        const x = try testing.allocator.alloc(f32, rows * l);
+        defer testing.allocator.free(x);
+        var ids: [80]u32 = undefined;
+        const weights: [80]f32 = @splat(1);
+        var prng = std.Random.DefaultPrng.init(7168);
+        for (0..rows) |r| {
+            ids[r] = expert(r);
+            const dst = x[r * l ..][0..l];
+            if (r < 4) {
+                for (dst) |*v| v.* = prng.random().float(f32) - 0.5;
+            } else @memcpy(dst, x[ids[r] * l ..][0..l]);
+        }
+        const m: c_int = @intCast(rows);
+        return .{
+            mlx.mlx_array_new_data(x.ptr, &.{ m, l }, 2, .float32),
+            mlx.mlx_array_new_data(&ids, &.{ m, 1 }, 2, .uint32),
+            mlx.mlx_array_new_data(&weights, &.{ m, 1 }, 2, .float32),
+        };
+    }
+
+    fn reference(s: Stream, layer: *const Layer) !Array {
+        const args = try inputs(4);
+        defer for (args) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const ref = try forwardCpu(s, layer, args[0], args[1], args[2], 16);
+        errdefer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_eval(ref));
+        return ref;
+    }
+
+    fn compare(y: Array, ref: Array, rows: usize, tol: f64) !void {
+        try testing.expectEqualSlices(c_int, &.{ @intCast(rows), l }, mlx.getShape(y));
+        try mlx.check(mlx.mlx_array_eval(y));
+        const actual = mlx.mlx_array_data_float32(y) orelse return error.Bg4BadTensor;
+        const want = mlx.mlx_array_data_float32(ref) orelse return error.Bg4BadTensor;
+        for (0..rows) |r| {
+            var err: f64 = 0;
+            var norm: f64 = 0;
+            for (actual[r * l ..][0..l], want[expert(r) * l ..][0..l]) |v, target| {
+                const d = @as(f64, v) - target;
+                err += d * d;
+                norm += @as(f64, target) * target;
+            }
+            try testing.expect(norm > 0 and @sqrt(err / norm) < tol);
+        }
+    }
+};
+
+test "nemochonk bg4_v3: ragged Flash single-bank loader, CPU reference and tile sizes" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    inline for (.{ false, true }) |hi| {
+        var owned: std.ArrayList(Array) = .empty;
+        defer freeOwned(&owned);
+        var layer = try FlashRagged.load(&owned, hi);
+        defer layer.deinit();
+        try testing.expect(layer.inter_dim == 7168 and layer.spans.len == 4);
+        try testing.expectEqual(env.flagOverride(.MLX_SERVE_BG4_KSC6_FAST) orelse true, layer.fast6);
+        try testing.expectEqual(if (hi) 4 else 0, layer.n_hi);
+        try testing.expectEqual(if (hi) 0 else 4, layer.n_lo);
+        for ([_]TierPair{ layer.w1, layer.w2 }, 0..) |pair, j| {
+            try testing.expect(pair.hi.stream.ctx == pair.lo.stream.ctx and pair.hi.scale.ctx == pair.lo.scale.ctx);
+            const active = if (hi) pair.hi else pair.lo;
+            try testing.expect(active.slot_base == 0 and active.table.ctx != null);
+            try testing.expectEqual(if (hi) @as(u8, if (j == 0) 25 else 35) else 15, active.rate);
+        }
+        try testing.expect(!bg4_decode.canUseGroupedDecode(&layer, 2, 1));
+        try testing.expect(bg4_decode.canUseGroupedDecode(&layer, 4, 1));
+        const ref = try FlashRagged.reference(s, &layer);
+        defer _ = mlx.mlx_array_free(ref);
+        const values = mlx.mlx_array_data_float32(ref).?;
+        for (0..4) |r| {
+            var energy: f64 = 0;
+            for (values[r * FlashRagged.l ..][0..FlashRagged.l]) |v| energy += @as(f64, v) * v;
+            try testing.expect(std.math.isFinite(energy) and energy > 0);
+        }
+        var ids: [80]u32 = undefined;
+        for (&ids, 0..) |*id, r| id.* = FlashRagged.expert(r);
+        for ([_]usize{ 32, 64 }) |tile| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const plan = try PrefillPlan.build(arena.allocator(), layer.map_host, layer.n_hi, &ids, 1, 4, tile);
+            try testing.expectEqual(tile, if (hi) plan.max_hi_tile else plan.max_lo_tile);
+        }
+    }
+}
+
+test "nemochonk bg4_v3: GPU ragged Flash single-bank decode, QMV and 32/64-row QMM" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const started = std.Io.Clock.awake.now(testing.io);
+    var active: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&active));
+    try mlx.check(mlx.mlx_reset_peak_memory());
+    inline for (.{ false, true }) |hi| {
+        var owned: std.ArrayList(Array) = .empty;
+        defer freeOwned(&owned);
+        var layer = try FlashRagged.load(&owned, hi);
+        defer layer.deinit();
+        const ref = try FlashRagged.reference(s, &layer);
+        defer _ = mlx.mlx_array_free(ref);
+        for ([_]usize{ 2, 4, 17, 80 }) |rows| {
+            const args = try FlashRagged.inputs(rows);
+            defer for (args) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            if (rows <= 4) {
+                const y = try forward(s, &layer, args[0], args[1], args[2], 16);
+                defer _ = mlx.mlx_array_free(y);
+                try FlashRagged.compare(y, ref, rows, 0.003);
+                continue;
+            }
+            for ([_]PrefillMode{ .qmv_only, .simd_qmm, .nax_qmm }) |mode| {
+                if (mode == .nax_qmm and !canUseNax(&layer)) continue;
+                for ([_]usize{ 32, 64 }) |tile| {
+                    if (tile == 64 and (rows == 17 or mode == .qmv_only)) continue;
+                    const y = try forwardPrefillGpu(s, &layer, args[0], args[1], args[2], 16, mode, 4, tile);
+                    defer _ = mlx.mlx_array_free(y);
+                    try FlashRagged.compare(y, ref, rows, if (mode == .nax_qmm) 0.05 else 0.003);
+                }
+            }
+        }
+        std.debug.print("BG4 Flash ragged hi={d} fast6={d} nax={d} passed\n", .{
+            layer.n_hi, @intFromBool(layer.fast6), @intFromBool(canUseNax(&layer)),
+        });
+    }
+    var peak: usize = 0;
+    try mlx.check(mlx.mlx_get_peak_memory(&peak));
+    const elapsed = std.Io.Clock.awake.now(testing.io).nanoseconds - started.nanoseconds;
+    std.debug.print("BG4 Flash ragged elapsed_ms={d} peak_extra_bytes={d}\n", .{ @divTrunc(elapsed, 1000000), peak -| active });
 }

@@ -46,6 +46,10 @@ parts (base64 data URLs) on models with the `vision` capability.
 `POST /v1/messages` (Anthropic SDK) and `POST /v1/responses` (OpenAI Responses)
 serve the same models. Ollama clients work against `/api/*`.
 
+`POST /v1/messages/count_tokens` takes the same prompt fields as Messages, including
+`model`, `messages`, `system`, tools and images. Omit `max_tokens`. The response
+`{"input_tokens":123}` counts the full prompt, including cached input.
+
 ## Embeddings: `POST /v1/embeddings`
 
 For a model with the `embeddings` capability. OpenAI shape:

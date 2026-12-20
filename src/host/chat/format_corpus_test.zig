@@ -3339,3 +3339,46 @@ test "format corpus: Inkling thinking-off without tools commits the text message
     defer a.free(small_on);
     try testing.expect(std.mem.endsWith(u8, small_on, turn ++ "<|message_model|>"));
 }
+
+test "format corpus: Cascade-3 generation prompt honors each thinking override" {
+    const request = @import("reasoning/request.zig");
+    const a = testing.allocator;
+    const config: chat.ChatConfig = .{
+        .chat_template = "<|im_start|>assistant\n<think>{% if not enable_thinking %}</think>{% endif %}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    const ask = [_]chat.Message{.{ .role = "user", .content = "What is 2+2?" }};
+    for ([_]struct { body: []const u8, on: bool }{
+        .{ .body = "{}", .on = true },
+        .{ .body = "{\"enable_thinking\":true}", .on = true },
+        .{ .body = "{\"enable_thinking\":false}", .on = false },
+        .{ .body = "{\"reasoning_effort\":\"none\"}", .on = false },
+        .{ .body = "{\"reasoning_effort\":\"off\"}", .on = false },
+        .{ .body = "{\"chat_template_kwargs\":{\"enable_thinking\":false}}", .on = false },
+    }) |case| {
+        const body = try std.json.parseFromSlice(std.json.Value, a, case.body, .{});
+        defer body.deinit();
+        const thinking = request.resolveChatThinking(body.value.object, .{}, true, -1);
+        const prompt = try chat.renderChatTemplate(a, &ask, &config, null, null, thinking.enable, if (thinking.effort) |e| e.effort else null, false);
+        defer a.free(prompt);
+        try testing.expectEqualStrings(if (case.on) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>", prompt);
+    }
+}
+
+test "format corpus: a closed empty Tekken thought leaves the answer channel open" {
+    const m5 = @import("mistral5.zig");
+    var pool = std.heap.ArenaAllocator.init(testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    for ([_]bool{ false, true }) |tools| {
+        var reply: m5.Reply = .{ .strict_controls = true };
+        _ = try reply.feed(a, 34, "[THINK]", tools);
+        _ = try reply.feed(a, 35, "[/THINK]", tools);
+        try testing.expect(try reply.feed(a, 1200, "OK", tools) == .content);
+        try testing.expectEqualStrings("OK", reply.content.items);
+        try testing.expectEqual(0, reply.reasoning.items.len);
+    }
+}

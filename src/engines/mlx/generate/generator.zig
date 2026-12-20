@@ -640,6 +640,7 @@ pub const Generator = struct {
     }
 
     pub fn deinit(self: *Generator, allocator: std.mem.Allocator) void {
+        if (self.sampling.suppress_tokens.len != 0) _ = mlx.mlx_array_free(self.sampling.suppress_mask.?);
         // A GPU-arm PLE settle still owed dies with the slot's history (the finish settled it first when the cache kept it).
         self.xfm.discardDeferredPle(&self.ctx);
         plugin_settle.release(self.xfm, &self.ctx);

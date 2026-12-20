@@ -69,7 +69,8 @@ def parse_stream(raw):
             blocks.append(current)
             current = None
     assert blocks and current is None
-    return {"content": blocks, "stop_reason": events[-2]["delta"]["stop_reason"]}
+    return {"content": blocks, "stop_reason": events[-2]["delta"]["stop_reason"],
+            "usage": events[-2]["usage"]}
 
 
 def red_image():
@@ -93,13 +94,29 @@ def main():
     model = args.model or exchange(args.port, "/v1/models")["data"][0]["id"]
     seen = set()
 
+    count_path = "/v1/messages/count_tokens?beta=true"
+    error = exchange(args.port, count_path, {"model": model}, 400)
+    assert error["type"] == "error" and error["error"]["type"] == "invalid_request_error", error
+
     def ask(messages, stream, reason, max_tokens=2048, **options):
         body = dict(model=model, messages=messages, stream=stream, temperature=0,
                     max_tokens=max_tokens, **options)
+        count = exchange(args.port, count_path, dict(model=model, messages=messages, **options))
+        assert set(count) == {"input_tokens"} and type(count["input_tokens"]) is int and count["input_tokens"] > 0, count
         reply = exchange(args.port, "/v1/messages", body)
+        usage = reply["usage"]
+        total = usage["input_tokens"] + usage["cache_read_input_tokens"] + usage["cache_creation_input_tokens"]
+        assert total == count["input_tokens"], (count, usage)
+        if options.get("thinking", {}).get("type") == "disabled":
+            assert all(b["type"] not in ("thinking", "redacted_thinking") for b in reply["content"]), reply
+            assert usage["output_tokens_details"]["thinking_tokens"] == 0, usage
         assert reply["stop_reason"] == reason, reply
         assert not CONTROL.search(json.dumps(reply["content"])), reply
         return reply["content"]
+
+    def direct_answer(blocks, expected):
+        assert [b["type"] for b in blocks] == ["text"], blocks
+        assert blocks[0]["text"].strip() == expected, blocks
 
     system = [{"type": "text", "text": "Be concise."}]
     tool = {"name": "lookup", "description": "Return a code for a fruit.",
@@ -109,6 +126,9 @@ def main():
     for stream in (False, True):
         short = ask([{"role": "user", "content": "Reply OK"}], stream, "end_turn", max_tokens=256)
         assert any(b["type"] == "text" and b["text"].strip() for b in short), short
+        direct = ask([{"role": "user", "content": "Reply OK"}], stream, "end_turn", max_tokens=256,
+                     thinking={"type": "disabled"})
+        direct_answer(direct, "OK")
         blocks = ask(history, stream, "tool_use", system=system, tools=[tool], thinking={"type": "disabled"},
                      tool_choice={"type": "tool", "name": "lookup", "disable_parallel_tool_use": True})
         call, = [b for b in blocks if b["type"] == "tool_use"]
@@ -123,12 +143,12 @@ def main():
         if args.vision:
             content = [red_image(), {"type": "text", "text": "Name the color in this image in one English word."}]
             reply = ask([{"role": "user", "content": content}], stream, "end_turn", system=system, thinking={"type": "disabled"})
-            assert re.search(r"\bred\b", "".join(b.get("text", "") for b in reply), re.I), reply
+            direct_answer(reply, "Red")
 
     refused = exchange(args.port, "/v1/responses", {"model": model, "input": "Hello"}, 400)
     message = refused["error"]["message"]
     assert "/v1/messages" in message and "/v1/chat/completions" in message, refused
-    print("PASS Mistral 5 Messages, JSON and SSE, tool replay, Responses refusal, vision =", args.vision)
+    print("PASS Mistral 5 Messages, count_tokens, disabled thinking, JSON and SSE, tool replay, Responses refusal, vision =", args.vision)
 
 
 if __name__ == "__main__":

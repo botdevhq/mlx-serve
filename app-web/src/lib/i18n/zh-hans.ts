@@ -1360,6 +1360,7 @@ const ZH: Record<string, string> = {
   "Earlier": "更早",
   "Seek": "跳转",
   "Progress": "进度",
+  "Count input tokens for a Messages request": "\u8ba1\u7b97 Messages \u8bf7\u6c42\u7684\u8f93\u5165\u8bcd\u5143\u6570",
 };
 
 export { ZH };

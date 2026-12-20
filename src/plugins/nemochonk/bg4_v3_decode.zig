@@ -16,8 +16,8 @@ pub const BG4_W2_GROUPED_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_w2
 pub const BG4_DECODE_REDUCE_SOURCE = kernelSource("plugins/nemochonk/kernels/bg4_decode_reduce.metal");
 
 var decode_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var w1_grouped_rht256_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var w2_grouped_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var w1_grouped_rht256_kernel: bg4_v3.Ksc6Kernels = .{};
+var w2_grouped_kernel: bg4_v3.Ksc6Kernels = .{};
 var decode_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn makeKernel(
@@ -120,20 +120,12 @@ pub fn launchW1GroupedRht256(
     bm: c_int,
     clamp_scale: f32,
 ) !Array {
-    if (w1_grouped_rht256_kernel == null) {
-        const ins = [_][*:0]const u8{
-            "x_rot",  "hi_s", "hi_sc",  "lo_s",     "lo_sc",
-            "bg4_map", "inds", "groups", "signs_w2", "params",
-        };
-        const outs = [_][*:0]const u8{"act_rot"};
-        w1_grouped_rht256_kernel = try makeKernel(
-            "mlxserve_nemochonk_bg4_w1_grouped_rht256",
-            &ins,
-            &outs,
-            BG4_W1_GROUPED_RHT256_SOURCE,
-            bg4_v3.ksc6Header(bg4_v3.BG4_HEADER_SOURCE),
-        );
-    }
+    const ins = [_][*:0]const u8{
+        "x_rot",   "hi_s", "hi_sc",  "lo_s",     "lo_sc",
+        "bg4_map", "inds", "groups", "signs_w2", "params",
+    };
+    const outs = [_][*:0]const u8{"act_rot"};
+    const kernel = try w1_grouped_rht256_kernel.get(layer.fast6, layer.table, "mlxserve_nemochonk_bg4_w1_grouped_rht256", &ins, &outs, BG4_W1_GROUPED_RHT256_SOURCE, bg4_v3.BG4_HEADER_SOURCE);
     const dt = mlx.mlx_array_dtype(x_rot);
     const n: c_int = @intCast(layer.inter_dim);
     const k: c_int = @intCast(layer.latent_dim);
@@ -163,7 +155,7 @@ pub fn launchW1GroupedRht256(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USE_GROUPS", @intFromBool(use_groups)));
 
     var out: [1]Array = undefined;
-    try runKernel(w1_grouped_rht256_kernel.?, cfg, &.{
+    try bg4_v3.runWithTable(kernel, cfg, layer.table, [_]Array{
         x_rot,              layer.w1.hi.stream, layer.w1.hi.scale,
         layer.w1.lo.stream, layer.w1.lo.scale,  layer.map,
         inds_u32,           grp_arg,            layer.sign_w2,
@@ -180,11 +172,9 @@ pub fn launchW2Grouped(
     pairs: c_int,
     bm: c_int,
 ) !Array {
-    if (w2_grouped_kernel == null) {
-        const ins = [_][*:0]const u8{ "act_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "groups" };
-        const outs = [_][*:0]const u8{"y"};
-        w2_grouped_kernel = try makeKernel("mlxserve_nemochonk_bg4_w2_grouped", &ins, &outs, BG4_W2_GROUPED_SOURCE, bg4_v3.ksc6Header(bg4_v3.BG4_HEADER_SOURCE));
-    }
+    const ins = [_][*:0]const u8{ "act_rot", "hi_s", "hi_sc", "lo_s", "lo_sc", "groups" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try w2_grouped_kernel.get(layer.fast6, layer.table, "mlxserve_nemochonk_bg4_w2_grouped", &ins, &outs, BG4_W2_GROUPED_SOURCE, bg4_v3.BG4_HEADER_SOURCE);
     const dt = mlx.mlx_array_dtype(act_rot);
     const n: c_int = @intCast(layer.latent_dim);
     const k: c_int = @intCast(layer.inter_dim);
@@ -203,7 +193,7 @@ pub fn launchW2Grouped(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_LO", @intCast(layer.n_lo)));
 
     var out: [1]Array = undefined;
-    try runKernel(w2_grouped_kernel.?, cfg, &.{
+    try bg4_v3.runWithTable(kernel, cfg, layer.table, [_]Array{
         act_rot,            layer.w2.hi.stream, layer.w2.hi.scale,
         layer.w2.lo.stream, layer.w2.lo.scale,  groups,
     }, s, &out);

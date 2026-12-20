@@ -242,11 +242,21 @@ pub fn messagesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
     return if (v != .array) "'messages' must be an array" else null;
 }
 
+pub fn countTokensRejectReason(root: std.json.ObjectMap) ?[]const u8 {
+    if (messagesRejectReason(root)) |reason| return reason;
+    if (root.get("messages").?.array.items.len == 0) return "'messages' must not be empty";
+    const model = root.get("model") orelse return "'model' is required";
+    return if (model != .string or model.string.len == 0) "'model' must be a non-empty string" else null;
+}
+
+const MessagesAction = enum { generate, count_tokens };
+
 pub fn handleAnthropicMessages(
     allocator: std.mem.Allocator,
     stream: *Conn,
     body: []const u8,
     lm: *LoadedModel,
+    comptime action: MessagesAction,
 ) !void {
     // No `lm.transformer.?` — engine-backed (GGUF) models have a null
     // transformer; the only gate below uses `config.has_hybrid_layers`.
@@ -266,7 +276,7 @@ pub fn handleAnthropicMessages(
         try sendAnthropicError(allocator, stream, "invalid_request_error", r.msg, r.code);
         return;
     }
-    return serveMessages(allocator, stream, lm, root);
+    return serveMessages(allocator, stream, lm, root, action);
 }
 
 fn parseParts(arena: std.mem.Allocator, msg: *chat_mod.Message, blocks: []const std.json.Value, media: *RequestMedia, vp: chat_mod.VisionPreproc, ordered: bool) !void {
@@ -428,7 +438,39 @@ fn parseMessages(allocator: std.mem.Allocator, root: std.json.ObjectMap, media: 
     return messages;
 }
 
-fn thinkingOptions(root: std.json.ObjectMap, v15: bool) struct { enabled: ?bool, budget: ?i32 } {
+const ResolvedThinking = struct {
+    enable: bool,
+    effort: ?[]const u8 = null,
+    disabled: bool = false,
+
+    fn suppressTokens(self: ResolvedThinking, v15: bool, has_tools: bool) []const u32 {
+        if (!v15 or !self.disabled) return &.{};
+        // Keep tool openers reachable only when the request offers tools.
+        return if (has_tools) &.{34} else &.{ 34, 9, 32, 33 };
+    }
+};
+
+const ThinkingOptions = struct {
+    enabled: ?bool,
+    budget: ?i32,
+    disabled: bool = false,
+
+    fn resolve(self: ThinkingOptions, gen: @import("generation_settings.zig").Profile, output_effort: ?[]const u8, arch_default: bool, default_budget: i32) ResolvedThinking {
+        const word: ?[]const u8 = if (self.disabled) "none" else output_effort;
+        const request = if (word) |w| reasoningEffortFromWord(w, default_budget) else null;
+        const resolved = resolveThinking(gen, self.enabled, request, arch_default, default_budget);
+        // Both omitted and disabled use v15's minimum effort. Only an explicit opt-out
+        // rules out sampling [THINK], whose ID is checked by mistral5.active.
+        const off = !resolved.enable and request != null and !request.?.enable;
+        return .{
+            .enable = resolved.enable,
+            .effort = if (off) "none" else if (resolved.effort) |cfg| cfg.effort else null,
+            .disabled = off,
+        };
+    }
+};
+
+fn thinkingOptions(root: std.json.ObjectMap, v15: bool) ThinkingOptions {
     // Short Messages requests use v15's minimum effort unless the client opts in.
     var thinking_on: ?bool = if (v15) false else null;
     var budget_tokens: ?i32 = null;
@@ -436,6 +478,7 @@ fn thinkingOptions(root: std.json.ObjectMap, v15: bool) struct { enabled: ?bool,
         thinking_on = false;
         if (think_val == .object) {
             const think_type = if (think_val.object.get("type")) |t| (if (t == .string) t.string else "") else "";
+            if (std.mem.eql(u8, think_type, "disabled")) return .{ .enabled = false, .budget = null, .disabled = true };
             thinking_on = std.mem.eql(u8, think_type, "enabled") or std.mem.eql(u8, think_type, "adaptive");
             if (think_val.object.get("budget_tokens")) |bt| {
                 if (bt == .integer) budget_tokens = clampJsonI32(bt.integer);
@@ -445,7 +488,7 @@ fn thinkingOptions(root: std.json.ObjectMap, v15: bool) struct { enabled: ?bool,
     return .{ .enabled = thinking_on, .budget = budget_tokens };
 }
 
-fn renderTekken(allocator: std.mem.Allocator, tok: *const Tokenizer, messages: []const chat_mod.Message, tools_json: ?[]const u8, word: ?[]const u8, off: bool, schema: ?std.json.Value, continuing: bool) ![]u32 {
+fn renderTekken(allocator: std.mem.Allocator, tok: *const Tokenizer, messages: []const chat_mod.Message, tools_json: ?[]const u8, thinking: ResolvedThinking, schema: ?std.json.Value, continuing: bool) ![]u32 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -457,7 +500,13 @@ fn renderTekken(allocator: std.mem.Allocator, tok: *const Tokenizer, messages: [
         try format.put(a, "type", .{ .string = "json_schema" });
         try format.put(a, "json_schema", .{ .object = nested });
     }
-    return mistral5.render(allocator, tok, messages, tools, mistral5.effort(word, off), if (schema != null) .{ .object = format } else null, continuing);
+    const ids = try mistral5.render(allocator, tok, messages, tools, mistral5.effort(thinking.effort, !thinking.enable), if (schema != null) .{ .object = format } else null, continuing);
+    if (!thinking.disabled or continuing) return ids;
+    // Start the answer after a closed, empty thought. Both Messages routes use this prefix.
+    errdefer allocator.free(ids);
+    const prompt = try allocator.realloc(ids, ids.len + 2);
+    @memcpy(prompt[ids.len..], &[_]u32{ 34, 35 });
+    return prompt;
 }
 
 // v15 opens reasoning in the generation. A tool call may close it implicitly.
@@ -485,7 +534,7 @@ fn tekkenToolForce(a: std.mem.Allocator, tok: *const Tokenizer, choice: chat_mod
     return .{ .forced = try ids.toOwnedSlice(a), .opener_at = 0, .in_think = false, .closer_id = null };
 }
 
-fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, root: std.json.ObjectMap) !void {
+fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, root: std.json.ObjectMap, comptime action: MessagesAction) !void {
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
     const config = lm.config.?;
@@ -500,16 +549,16 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
     // value is an omission and the `--max-tokens` launch default reaches this surface too.
     const gen = requestProfile(stream.io, lm);
     const max_tokens: u32 = generationMaxTokens(gen, root.get("max_tokens"), launchMaxTokensDefault());
-    // For the request log line only. This surface 400s on a missing budget, so
-    // the origin here is never `.auto`.
+    // Only generation logs an output budget. Token counting needs none.
     const max_tokens_origin = maxTokensOrigin(root.get("max_tokens"), launchMaxTokensDefault());
-    if (max_tokens == 0) {
+    if (action == .generate and max_tokens == 0) {
         try sendAnthropicError(allocator, stream, "invalid_request_error", "'max_tokens' is required and must be > 0", 400);
         return;
     }
 
     // Parse messages array (required)
-    if (messagesRejectReason(root)) |reason| {
+    const reject = if (action == .count_tokens) countTokensRejectReason else messagesRejectReason;
+    if (reject(root)) |reason| {
         try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
         return;
     }
@@ -606,7 +655,7 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
     // `output_config` (Claude Code's spelling; see parseAnthropicOutputConfig).
     // The effort word is an explicit thinking signal, so it displaces the arch
     // default and OR's with a present `thinking` object — the OpenAI surface's
-    // resolveThinking rule. An explicit `budget_tokens` outranks the
+    // resolveThinking rule, unless explicitly disabled. An explicit `budget_tokens` outranks the
     // budget derived from the word; the word itself rides through to templates
     // that read it (qwen3.8's preamble, dsv4's).
     const output_cfg = parseAnthropicOutputConfig(root);
@@ -618,33 +667,12 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
         try sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
         return;
     };
-    const request_effort = if (output_cfg.effort) |word| reasoningEffortFromWord(word, default_budget) else null;
-    const thinking = resolveThinking(gen, opts.enabled, request_effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
+    const thinking = opts.resolve(gen, output_cfg.effort, config.defaultEnableThinking(chat_mod.declaresTools(root.get("tools"))), default_budget);
     var enable_thinking = thinking.enable;
-    const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
+    const effort_word = thinking.effort;
     const reasoning_budget = forcedReasoningBudget(gen, opts.budget orelse default_budget);
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
     const model_name = echoModelName(root, config.model_type);
-
-    // Wave 1.A: per-request KV-quant override (Anthropic mirror).
-    const kv_quant_override = parseKvQuantOverride(root);
-    const kv_attn_explicit = parseKvAttnExplicit(root);
-
-    // Per-request PLD override (mirror chat-completions behavior: tools and
-    // hybrid SSM do not disable PLD; the adaptive ngram gate below and the
-    // runtime acceptance gate handle the rest).
-    const pld_explicit_in_json: bool = root.get("enable_pld") != null;
-    var enable_pld: bool = requestPld(root, lm);
-
-    // Drafter: same disable rules as chat-completions parse site.
-    const drafter_explicit_in_json: bool = root.get("enable_drafter") != null;
-    var enable_drafter = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.dflash != null, config.isMoe(), config.has_hybrid_layers);
-    const allow_batch_mtp = if (root.get("enable_batch_mtp")) |v| v != .bool or v.bool else true;
-    var enable_mtp: bool = if (root.get("enable_mtp")) |v|
-        (v == .bool and v.bool)
-    else
-        defaultEnableMtp(lm.mtp != null, dsv4DraftStages(lm));
-    if (enable_mtp and lm.mtp == null and !dsv4DraftStages(lm)) enable_mtp = false;
 
     // `output_config.format` json_schema — the same two-layer enforcement as
     // chat-completions' `response_format`: a schema instruction in the system
@@ -716,7 +744,7 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
     // `output_config.effort` does — templates that read the word (dsv4,
     // qwen3.8) get it; requests without one still render their default.
     var prompt_ids_raw = if (v15)
-        renderTekken(allocator, tok, messages.items, effective_tools_json, effort_word, !enable_thinking, output_cfg.schema, continue_final) catch |err| {
+        renderTekken(allocator, tok, messages.items, effective_tools_json, thinking, output_cfg.schema, continue_final) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try sendAnthropicError(allocator, stream, "invalid_request_error", "Mistral 5 needs a user message and valid tool definitions", 400);
             return;
@@ -741,7 +769,7 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
             enable_thinking = false;
             allocator.free(prompt_ids_raw);
             prompt_ids_raw = if (v15)
-                try renderTekken(allocator, tok, messages.items, effective_tools_json, null, true, output_cfg.schema, continue_final)
+                try renderTekken(allocator, tok, messages.items, effective_tools_json, .{ .enable = false }, output_cfg.schema, continue_final)
             else
                 try cachedFormatChat(allocator, stream.io, lm, tok, chat_config, messages.items, effective_tools_json, tool_choice_instruction, false, effort_word, continue_final);
             log.info("[grammar] {s}; rerendered with thinking off\n", .{if (reasoning_budget >= 0) "finite reasoning budget" else "reasoning protocol unsupported for this model/prompt"});
@@ -753,6 +781,19 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
             schema_proto = rp_mod.Protocol.jsonOnly();
         }
         schema_proto_active = true;
+    }
+    if (action == .count_tokens) {
+        defer allocator.free(prompt_ids_raw);
+        const n = if (lm.vision_encoder != null)
+            @import("../media/encode.zig").countImagePromptTokens(allocator, lm, messages.items, prompt_ids_raw) catch |err| {
+                const f = multimodalFailure(err);
+                return sendAnthropicError(allocator, stream, f.kind, f.message, f.code);
+            }
+        else
+            prompt_ids_raw.len;
+        var buf: [48]u8 = undefined;
+        const json = try std.fmt.bufPrint(&buf, "{{\"input_tokens\":{d}}}", .{n});
+        return sendResponse(stream, "200 OK", "application/json", json);
     }
     const tokenize_ns = tokenize_sw.read();
 
@@ -780,6 +821,26 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
     }
     const prompt_ids = prompt_ids_raw;
     defer allocator.free(prompt_ids);
+    // Wave 1.A: per-request KV-quant override (Anthropic mirror).
+    const kv_quant_override = parseKvQuantOverride(root);
+    const kv_attn_explicit = parseKvAttnExplicit(root);
+
+    // Per-request PLD override (mirror chat-completions behavior: tools and
+    // hybrid SSM do not disable PLD; the adaptive ngram gate below and the
+    // runtime acceptance gate handle the rest).
+    const pld_explicit_in_json: bool = root.get("enable_pld") != null;
+    var enable_pld: bool = requestPld(root, lm);
+
+    // Drafter: same disable rules as chat-completions parse site.
+    const drafter_explicit_in_json: bool = root.get("enable_drafter") != null;
+    var enable_drafter = requestEnableDrafter(root.get("enable_drafter"), lm.drafter != null, lm.dflash != null, config.isMoe(), config.has_hybrid_layers);
+    const allow_batch_mtp = if (root.get("enable_batch_mtp")) |v| v != .bool or v.bool else true;
+    var enable_mtp: bool = if (root.get("enable_mtp")) |v|
+        (v == .bool and v.bool)
+    else
+        defaultEnableMtp(lm.mtp != null, dsv4DraftStages(lm));
+    if (enable_mtp and lm.mtp == null and !dsv4DraftStages(lm)) enable_mtp = false;
+
     enable_mtp = admitMtpForCtx(enable_mtp, prompt_ids.len);
 
     // Adaptive spec-decode gate (Anthropic path; mirrors chat-completions).
@@ -842,6 +903,7 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
         .frequency_penalty = sampled.frequency_penalty,
         .seed = seed,
         .suppress_cjk = suppress_cjk,
+        .suppress_tokens = thinking.suppressTokens(v15, has_tools),
     };
 
     // Grammar-constrained sampling for `output_config.format` json_schema —
@@ -879,7 +941,7 @@ fn serveMessages(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, 
     else
         armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget);
     defer if (think_bound) |tb| allocator.free(tb.forced);
-    const surface_budget: i32 = if (!v15 and think_bound != null) -1 else reasoning_budget;
+    const surface_budget: i32 = if (thinking.disabled) 0 else if (!v15 and think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
     if (sampled.thinking_temperature) |tt| if (think_bound != null) log.info("  thinking_temp={d:.2} (answer={d:.2})\n", .{ tt, temperature });
 
@@ -1130,7 +1192,7 @@ fn formatAnthropicResult(
     // real call unparseable. The visible text block is cut at emission instead
     // (`chat_mod.trimLeakedToolMarkup`), which is where the leak matters.
     // Reasoning the model generated is always delivered as a thinking block —
-    // the request's thinking flag shaped the prompt, never the delivery.
+    // except when the request opted out or the delivery budget is zero.
     var routed: ?rp_mod.Delivery = null;
     defer if (routed) |*d| d.deinit(allocator);
     var thinking_tokens: u32 = typed.thinking_tokens;
@@ -1139,11 +1201,12 @@ fn formatAnthropicResult(
         // Reasoning is never fed back to the parser, so it is cut here.
         const split_reasoning: ?[]const u8 = if (think_split.reasoning_content) |r| blk: {
             const t = if (has_tools and !native) chat_mod.trimLeakedToolMarkup(r) else r;
-            break :blk if (t.len > 0) t else null;
+            if (t.len == 0) break :blk null;
+            // Usage includes generated reasoning even when delivery is capped.
+            if (!native) thinking_tokens = countTextTokens(allocator, lm, tok, t);
+            break :blk if (reasoning_budget == 0) null else t;
         } else null;
         if (split_reasoning) |reasoning| {
-            // The whole thought: output_tokens bills it even when the budget cuts the block below.
-            if (!native) thinking_tokens = countTextTokens(allocator, lm, tok, reasoning);
             // Apply budget truncation
             var truncated_reasoning = reasoning;
             var trunc_allocated = false;
@@ -1327,19 +1390,27 @@ test "Mistral5 Anthropic effort defaults to low unless thinking or effort is req
     var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer pool.deinit();
     const a = pool.allocator();
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "{}", "low" },
-        .{ "{\"thinking\":{\"type\":\"enabled\"}}", "high" },
-        .{ "{\"output_config\":{\"effort\":\"max\"}}", "max" },
-        .{ "{\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"low\"}}", "low" },
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "{}", "low", false },
+        .{ "{\"thinking\":{\"type\":\"enabled\"}}", "high", false },
+        .{ "{\"thinking\":{\"type\":\"adaptive\"}}", "high", false },
+        .{ "{\"thinking\":{\"type\":\"disabled\"}}", "low", true },
+        .{ "{\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"max\"}}", "low", true },
+        .{ "{\"output_config\":{\"effort\":\"off\"}}", "low", true },
+        .{ "{\"output_config\":{\"effort\":\"max\"}}", "max", false },
+        .{ "{\"thinking\":{\"type\":\"enabled\"},\"output_config\":{\"effort\":\"low\"}}", "low", false },
     }) |case| {
         const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{})).object;
-        const opts = thinkingOptions(root, true);
         const word = parseAnthropicOutputConfig(root).effort;
-        const request = if (word) |w| reasoningEffortFromWord(w, -1) else null;
-        const resolved = resolveThinking(.{}, opts.enabled, request, true, -1);
-        const effort_word = if (resolved.effort) |cfg| cfg.effort else null;
-        try std.testing.expectEqualStrings(case[1], mistral5.effort(effort_word, !resolved.enable));
+        const v15 = thinkingOptions(root, true).resolve(.{}, word, true, -1);
+        try std.testing.expectEqualStrings(case[1], mistral5.effort(v15.effort, !v15.enable));
+        try std.testing.expectEqualSlices(u32, if (case[2]) &.{ 34, 9, 32, 33 } else &.{}, v15.suppressTokens(true, false));
+        try std.testing.expectEqualSlices(u32, if (case[2]) &.{34} else &.{}, v15.suppressTokens(true, true));
+        const generic = thinkingOptions(root, false).resolve(.{}, word, true, -1);
+        try std.testing.expectEqual(!case[2], generic.enable);
+        try std.testing.expectEqual(case[2], generic.disabled);
+        try std.testing.expectEqual(0, generic.suppressTokens(false, false).len);
+        if (case[2]) try std.testing.expectEqualStrings("none", generic.effort.?);
     }
 }
 
@@ -1367,7 +1438,7 @@ test "Mistral5 Anthropic turns keep system, history, function schema, thinking a
     const opts = thinkingOptions(root, true);
     try t.expectEqual(true, opts.enabled.?);
     try t.expectEqual(1024, opts.budget.?);
-    const ids = try renderTekken(a, &tok, msgs.items, tools, cfg.effort, opts.enabled == false, cfg.schema, false);
+    const ids = try renderTekken(a, &tok, msgs.items, tools, opts.resolve(.{}, cfg.effort, false, -1), cfg.schema, false);
     const decoded = try tok.decode(a, ids, false);
     try t.expectEqualStrings(
         \\<s>[SYSTEM_PROMPT]one
@@ -1377,9 +1448,16 @@ test "Mistral5 Anthropic turns keep system, history, function schema, thinking a
         \\{"thinking":{"type":"disabled"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}
     , .{})).object;
     const schema = parseAnthropicOutputConfig(disabled).schema;
-    const low = try renderTekken(a, &tok, msgs.items[0..2], null, null, thinkingOptions(disabled, true).enabled == false, schema, false);
+    const off = thinkingOptions(disabled, true).resolve(.{}, null, false, -1);
+    const low = try renderTekken(a, &tok, msgs.items[0..2], null, off, schema, false);
+    const omitted = try renderTekken(a, &tok, msgs.items[0..2], null, .{ .enable = false }, schema, false);
+    try t.expectEqualSlices(u32, omitted, low[0 .. low.len - 2]);
+    const partial = try renderTekken(a, &tok, msgs.items[0..3], null, off, null, true);
+    const original = try mistral5.render(a, &tok, msgs.items[0..3], null, "low", null, true);
+    try t.expectEqualSlices(u32, original, partial);
+    try t.expectEqualSlices(u32, &.{ 34, 35 }, low[low.len - 2 ..]);
     try t.expect(std.mem.indexOf(u8, try tok.decode(a, low, false), "{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"low\"}") != null);
-    try t.expectError(error.MissingUser, renderTekken(a, &tok, msgs.items[0..1], null, null, false, null, false));
+    try t.expectError(error.MissingUser, renderTekken(a, &tok, msgs.items[0..1], null, .{ .enable = true }, null, false));
 }
 
 test "Mistral5 Anthropic base64 images in user and tool blocks keep ordered Pixtral spans" {
@@ -1400,7 +1478,7 @@ test "Mistral5 Anthropic base64 images in user and tool blocks keep ordered Pixt
     var media = RequestMedia.init(t.allocator);
     defer media.deinit();
     const msgs = try parseMessages(a, root, &media, .{ .mode = .plugin_rgb }, true);
-    const ids = try renderTekken(a, &tok, msgs.items, null, null, false, null, false);
+    const ids = try renderTekken(a, &tok, msgs.items, null, .{ .enable = true }, null, false);
     const ph = @import("../media/placeholders.zig");
     const items = try ph.collectMediaItems(a, msgs.items);
     try t.expectEqual(2, items.len);
@@ -1467,6 +1545,10 @@ test "Mistral5 Anthropic nonstream delivers typed content, stop reasons and dist
         try t.expectEqual(2 + c.calls, blocks.len);
         try t.expectEqualStrings("plan", blocks[0].object.get("thinking").?.string);
         try t.expectEqualStrings(c.text, blocks[1].object.get("text").?.string);
+        const off = try formatAnthropicResult(a, t.io, &lm, &tok, result, .{}, false, &.{"STOP"}, "m", true, null, c.parallel, 0, 10, 0, 0);
+        const visible = (try std.json.parseFromSliceLeaky(std.json.Value, a, off, .{})).object.get("content").?.array.items;
+        try t.expectEqual(1 + c.calls, visible.len);
+        try t.expectEqualStrings(c.text, visible[0].object.get("text").?.string);
         if (c.calls > 0) {
             try t.expectEqualStrings("tool_use", blocks[2].object.get("type").?.string);
             try t.expectEqualStrings("read", blocks[2].object.get("name").?.string);
@@ -1565,4 +1647,73 @@ test "Anthropic constrained JSON and generic templates keep their own delivery" 
     try t.expectEqual(2, parts.len);
     try t.expectEqualStrings("plan", parts[0].object.get("thinking").?.string);
     try t.expectEqualStrings("answer", parts[1].object.get("text").?.string);
+
+    const off = try formatAnthropicResult(a, t.io, &lm, &tok, result, .{}, false, &.{}, "m", false, null, true, 0, 1, 0, 0);
+    const visible = (try std.json.parseFromSliceLeaky(std.json.Value, a, off, .{})).object.get("content").?.array.items;
+    try t.expectEqual(1, visible.len);
+    try t.expectEqualStrings("answer", visible[0].object.get("text").?.string);
+}
+
+test "Anthropic count_tokens uses the Messages prompt without a generation slot" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tok = try mistral5.makeTestTekkenTokenizer(a);
+    defer tok.deinit();
+    var cfg: @import("../../sdk/config/model.zig").ModelConfig = .{};
+    var chat: chat_mod.ChatConfig = .{
+        .allocator = a,
+        .chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}{% if tools %}{{ tools[0].function.name }}{% endif %}{% if enable_thinking %}on{% else %}off{% endif %}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+    };
+    var lm: LoadedModel = undefined;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat;
+    lm.config = &cfg;
+    lm.path = "";
+    lm.real_path = "";
+    lm.engine = null;
+    lm.transformer = null;
+    lm.vision_encoder = null;
+    lm.tokenize_cache = null;
+    const prompt =
+        \\{"model":"m","system":[{"type":"text","text":"sys"}],"messages":[{"role":"user","content":"hi"}],
+        \\"tools":[{"name":"read","input_schema":{"type":"object"}}],"thinking":{"type":"disabled"}}
+    ;
+    const expected = try tok.encode(a,
+        \\<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{"type": "function", "function": {"name": "read", "description": "", "parameters": {"type": "object"}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hi[/INST][THINK][/THINK]
+    );
+    defer a.free(expected);
+    for ([_]struct { body: []const u8, tokens: ?usize }{
+        .{ .body = prompt, .tokens = expected.len },
+        .{ .body = prompt, .tokens = "syshireadoff".len },
+        .{ .body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"adaptive\"}}", .tokens = "hion".len },
+        .{ .body = "{", .tokens = null },
+        .{ .body = "{\"model\":\"m\"}", .tokens = null },
+        .{ .body = "{\"model\":\"m\",\"messages\":[]}", .tokens = null },
+        .{ .body = "{\"messages\":[{}]}", .tokens = null },
+    }, 0..) |case, i| {
+        if (i == 1) tok.pretok_style = .gpt2;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[0]);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        try handleAnthropicMessages(a, &conn, case.body, &lm, .count_tokens);
+        var buf: [2048]u8 = undefined;
+        const n = std.c.recv(sv[1], &buf, buf.len, 0);
+        try t.expect(n > 0);
+        const reply = buf[0..@intCast(n)];
+        if (case.tokens) |count| {
+            try t.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 200"));
+            var want: [48]u8 = undefined;
+            const start = (std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.BadResponse) + 4;
+            try t.expectEqualStrings(try std.fmt.bufPrint(&want, "{{\"input_tokens\":{d}}}", .{count}), reply[start..]);
+        } else {
+            try t.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 400"));
+            try t.expect(std.mem.indexOf(u8, reply, "\"type\":\"invalid_request_error\"") != null);
+        }
+    }
 }

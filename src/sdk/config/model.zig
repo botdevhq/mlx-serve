@@ -8712,6 +8712,27 @@ test "narrowsLoadedF16 catches per-channel tables, not matmul operands" {
     try testing.expect(!narrowsLoadedF16("model.layers.0.mlp.down_proj.scales", 2, .bfloat16));
 }
 
+test "narrowsLoadedF16 preserves BG4 row scales and still narrows neighboring tables" {
+    inline for (.{ "layers.5", "model.layers.16", "language_model.model.layers.33", "mtp.layers.0" }) |base| {
+        inline for (.{ "hi", "lo" }) |bank| {
+            inline for (.{ "w1", "w2" }) |proj| {
+                const key = base ++ ".experts.bg4_" ++ bank ++ "." ++ proj;
+                try testing.expect(!narrowsLoadedF16(key ++ ".scale", 1, .float16));
+                try testing.expect(!narrowsLoadedF16(key ++ ".scale", 2, .float16));
+                try testing.expect(narrowsLoadedF16(key ++ ".scales", 1, .float16));
+                try testing.expect(narrowsLoadedF16(key ++ ".biases", 2, .float16));
+            }
+        }
+    }
+    for ([_][]const u8{
+        "layers.5.experts.other.scale",
+        "layers.5.experts.bg4_hi.gate.scale",
+        "layers.5.experts.bg4_hi.w1.bias",
+        "layers.5.shared_experts.bg4_lo.w2.scale",
+        "layers.5.bg4_hi.w1.scale",
+    }) |key| try testing.expect(narrowsLoadedF16(key, 1, .float16));
+}
+
 test "narrowsLoadedF32Norm takes f32 layer norms, not f32 state tables or other-dtype norms" {
     try testing.expect(narrowsLoadedF32Norm("model.language_model.layers.3.post_attention_layernorm.weight", 1, .float32));
     try testing.expect(narrowsLoadedF32Norm("model.language_model.layers.3.input_layernorm.weight", 1, .float32));

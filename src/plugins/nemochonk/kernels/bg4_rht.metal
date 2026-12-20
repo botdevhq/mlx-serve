@@ -9,6 +9,9 @@ const uint blk = threadgroup_position_in_grid.x;
 const uint tid = thread_position_in_threadgroup.x;
 const uint lane = thread_index_in_simdgroup;
 const uint col = blk * uint(ROT);
+#ifdef NC_BG4_RAGGED
+if (col >= widths[row]) return;
+#endif
 const size_t base = size_t(row) * uint(K) + col;
 const float clamp_scale = params[0];
 const float inv_clamp = params[1];

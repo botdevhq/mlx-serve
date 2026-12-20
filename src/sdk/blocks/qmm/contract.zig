@@ -162,6 +162,11 @@ fn simDots(a: std.mem.Allocator, x: []const f64, wr: []const f64, m: usize, n: u
 
 // ── rowqmv: one simdgroup per input row ──
 
+const logits_qmm = @import("logits.zig");
+const simd_logits = metal.Launch{ .name = "msv_logits_simd", .inputs = &logits_qmm.inputs, .outputs = &logits_qmm.outputs, .source = logits_qmm.simd, .header = "", .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+const q8_logits = metal.Launch{ .name = "msv_logits_q8", .inputs = &logits_qmm.inputs, .outputs = &logits_qmm.outputs, .source = logits_qmm.q8, .header = "", .tg_bytes = 4096, .m1 = 1024, .m2 = 1024 };
+const nax_logits = metal.Launch{ .name = "msv_logits_nax", .inputs = &logits_qmm.nax_inputs, .outputs = &logits_qmm.outputs, .source = logits_qmm.nax, .header = logits_qmm.header, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .min_gen = 17, .offline = false };
+
 const rq_inputs: []const [*:0]const u8 = &.{ "x", "w", "scales", "biases" };
 const rq_launch = metal.Launch{ .name = "msv_rowqmv", .inputs = rq_inputs, .outputs = &.{"y"}, .source = rowqmv.QMV_SOURCE, .header = rowqmv.HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
 const rq_up_launch = metal.Launch{ .name = "msv_rowqmv_expert_up", .inputs = &.{ "x", "ids", "w", "scales", "biases" }, .outputs = &.{"y"}, .source = rowqmv.EXPERT_UP_SOURCE, .header = rowqmv.HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
@@ -169,8 +174,8 @@ const rq_down_launch = metal.Launch{ .name = "msv_rowqmv_expert_down", .inputs =
 /// `part[MAX_ROWS][SG]` floats.
 const rq_router_launch = metal.Launch{ .name = "msv_rowqmv_router", .inputs = &.{ "x", "w", "rows" }, .outputs = &.{"y"}, .source = rowqmv.ROUTER_SOURCE, .header = rowqmv.HEADER, .tg_bytes = rowqmv.MAX_ROWS * 8 * 4, .m1 = 1024, .m2 = 1024 };
 
-const RqKind = enum { plain, relu2, up, down };
-const RqCfg = struct { kind: RqKind, bits: u32, gs: usize, narrow: bool = false };
+const RqKind = enum { plain, logits, relu2, up, down };
+const RqCfg = struct { kind: RqKind, bits: u32, gs: usize, narrow: bool = false, tiled: ?logits_qmm.Path = null };
 const TOPK = 6;
 const EXPERTS = 8;
 
@@ -211,6 +216,22 @@ const Rq = struct {
 
     pub fn geometry(self: *const Rq, shape: Shape) ?metal.Geometry {
         const c = self.cfg;
+        if (c.tiled) |path| {
+            const t = logits_qmm.tile(path, cInt(shape.rows));
+            const n = cInt(shape.n);
+            const rows = cInt(shape.rows);
+            if (rows == 0 or @rem(n, t.n) != 0 or shape.k % c.gs != 0) return null;
+            const threads = t.groups * 32;
+            var geom = metal.Geometry{ .grid = .{ @divExact(n, t.n) * threads, @divTrunc(rows - 1, t.m) + 1, 1 }, .tg = .{ threads, 1, 1 } };
+            geom.out(&.{ cInt(shape.rows), cInt(shape.n) }, .float32);
+            geom.int("K", shape.k);
+            geom.int("N", shape.n);
+            geom.int("GS", c.gs);
+            geom.int("BITS", c.bits);
+            geom.int("BM", t.m);
+            if (path != .simd) geom.int("SG", t.groups);
+            return geom;
+        }
         if (shape.rows < 1 or shape.rows > rowqmv.MAX_ROWS or shape.k % 64 != 0 or shape.k % c.gs != 0 or shape.n % 8 != 0) return null;
         // Gate 1 stacks independent rows to plant both finite and non-finite inputs.
         if (c.narrow and shape.k % 512 != 0) return null;
@@ -224,7 +245,7 @@ const Rq = struct {
         } else {
             const r = cInt(shape.rows);
             g = .{ .grid = .{ 32 * r, @divExact(n, cInt(rps)), 1 }, .tg = .{ 32 * r, if (shape.rows <= 8) 2 else 1, 1 } };
-            g.out(&.{ r, n }, .bfloat16);
+            g.out(&.{ r, n }, if (c.kind == .logits) .float32 else .bfloat16);
         }
         g.int("K", shape.k);
         g.int("N", shape.n);
@@ -233,7 +254,10 @@ const Rq = struct {
         if (self.routed()) g.int("SG", 2);
         g.int("BITS", c.bits);
         switch (c.kind) {
-            .plain, .relu2 => g.flag("RELU2", c.kind == .relu2),
+            .plain, .relu2, .logits => {
+                g.flag("RELU2", c.kind == .relu2);
+                g.dtype("Y", if (c.kind == .logits) .float32 else .bfloat16);
+            },
             .up => g.int("TOPK", TOPK),
             .down => {},
         }
@@ -278,6 +302,12 @@ const Rq = struct {
                 try self.rig.input(.bfloat16, &.{ n, kg }, f.q.biases),
             };
             self.n_args = 4;
+            if (c.tiled == .nax) {
+                const sums = try logits_qmm.groupSums(self.args[0], xr, cInt(shape.k), cInt(c.gs), self.rig.stream());
+                defer _ = mlx.mlx_array_free(sums);
+                self.args[4] = try self.rig.inputRaw(.float32, &.{ xr, kg }, try self.rig.bytesOf(&.{sums}));
+                self.n_args = 5;
+            }
         }
         return true;
     }
@@ -301,6 +331,8 @@ const Rq = struct {
             for (terms, x, self.w.q.w[wrow * sh.k ..][0..sh.k]) |*t, xv, wv| t.* = xv * wv;
             return .{ .v = spec.sumIn(ac, order, terms) };
         }
+        if (c.tiled == .simd or c.tiled == .q8) return decoded(x, self.w.q.w[wrow * sh.k ..][0..sh.k], null);
+        if (c.tiled == .nax) return factored(x, self.w, wrow, sh.k, c.gs, c.gs, null);
         return factored(x, self.w, wrow, sh.k, c.gs, if (c.bits == 4) 16 else 8, null);
     }
 
@@ -360,9 +392,12 @@ const Rq = struct {
     fn wrapper(self: *Rq) ![]const u8 {
         const s = self.rig.stream();
         const c = self.cfg;
-        const got = if (c.narrow)
+        const got = if (c.tiled) |path|
+            try logits_qmm.launch(path, self.args[0], self.args[1], self.args[2], self.args[3], cInt(c.bits), cInt(c.gs), cInt(self.shape.rows), cInt(self.shape.k), cInt(self.shape.n), s)
+        else if (c.narrow)
             (try rowqmv.solo(self.args[0], self.args[1], self.args[2], self.args[3], c.bits, @intCast(c.gs), s)) orelse return error.Declined
         else switch (c.kind) {
+            .logits => (try rowqmv.qmvF32(self.args[0], self.args[1], self.args[2], self.args[3], c.bits, @intCast(c.gs), s)) orelse return error.Declined,
             .plain, .relu2 => (try rowqmv.qmvAct(self.args[0], self.args[1], self.args[2], self.args[3], c.bits, @intCast(c.gs), c.kind == .relu2, s)) orelse return error.Declined,
             .up, .down => try rowqmv.expertLaunch(c.kind == .up, self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], cInt(self.shape.rows * TOPK), TOPK, .{ c.bits, @intCast(c.gs) }, s),
         };
@@ -2079,6 +2114,15 @@ const one_row_qmm = "MLX quantized_matmul, one call per input row";
 /// 2688 and 1856 take the tail pass, which is not stock's bits (seen at 4, 6 and 8 bits), so those are held to
 /// float64.
 const rq_registrations = .{
+    .{ "msv_logits_simd (2-bit, group 32)", RqCfg{ .kind = .logits, .bits = 2, .gs = 32, .tiled = .simd }, &[_]Shape{ shp(7, 24, 512), shp(17, 32, 256) }, false },
+    .{ "msv_logits_simd (3-bit, group 64)", RqCfg{ .kind = .logits, .bits = 3, .gs = 64, .tiled = .simd }, &[_]Shape{ shp(7, 24, 512), shp(17, 32, 256) }, false },
+    .{ "msv_logits_simd (4-bit, group 128)", RqCfg{ .kind = .logits, .bits = 4, .gs = 128, .tiled = .simd }, &[_]Shape{ shp(7, 24, 512), shp(17, 32, 256) }, false },
+    .{ "msv_logits_simd (5-bit, group 64)", RqCfg{ .kind = .logits, .bits = 5, .gs = 64, .tiled = .simd }, &[_]Shape{ shp(7, 24, 512), shp(17, 32, 256) }, false },
+    .{ "msv_logits_simd (6-bit, group 64)", RqCfg{ .kind = .logits, .bits = 6, .gs = 64, .tiled = .simd }, &[_]Shape{ shp(7, 24, 512), shp(17, 32, 256) }, false },
+    .{ "msv_logits_simd (8-bit, group 64)", RqCfg{ .kind = .logits, .bits = 8, .gs = 64, .tiled = .simd }, &[_]Shape{ shp(4, 64, 3072), shp(16, 96, 5632), shp(17, 64, 256), shp(65, 32, 256) }, false },
+    .{ "msv_logits_q8 (8-bit, group 64)", RqCfg{ .kind = .logits, .bits = 8, .gs = 64, .tiled = .q8 }, &[_]Shape{ shp(4, 64, 3072), shp(8, 32, 576), shp(9, 48, 256), shp(16, 96, 5632), shp(17, 64, 256), shp(65, 32, 256) }, false },
+    .{ "msv_logits_nax (8-bit, group 64)", RqCfg{ .kind = .logits, .bits = 8, .gs = 64, .tiled = .nax }, &[_]Shape{ shp(12, 64, 3072), shp(16, 96, 5632), shp(17, 64, 256), shp(33, 64, 256), shp(64, 96, 5632), shp(65, 32, 256) }, false },
+    .{ "msv_rowqmv f32 logits (8-bit, group 64)", RqCfg{ .kind = .logits, .bits = 8, .gs = 64 }, &[_]Shape{ shp(1, 512, 3072), shp(3, 264, 5632) }, false },
     .{ "msv_rowqmv solo (4-bit, group 128)", RqCfg{ .kind = .plain, .bits = 4, .gs = 128, .narrow = true }, &[_]Shape{shp(1, 512, 2048)}, true },
     .{ "msv_rowqmv solo (6-bit, group 64)", RqCfg{ .kind = .plain, .bits = 6, .gs = 64, .narrow = true }, &[_]Shape{shp(1, 512, 2048)}, true },
     .{ "msv_rowqmv solo (8-bit, group 64)", RqCfg{ .kind = .plain, .bits = 8, .gs = 64, .narrow = true }, &[_]Shape{ shp(1, 512, 512), shp(1, 512, 4096) }, true },
@@ -2237,7 +2281,18 @@ pub fn register(set: *kc.Set) !void {
         var tiles = rqTiles(r[1].bits, r[1].gs);
         if (r[3]) tiles[2] = .{};
         if (r[1].narrow) tiles[0] = .{};
-        try set.add(Rq, .init(a, &rq_launch, r[1]), affineSpec(r[0], .bf16, r[2], tiles, if (r[3]) one_row_qmm else null), null);
+        const path = r[1].tiled;
+        if (path == .q8) tiles[1] = .{ .size = 16, .step = 16, .min = 16 };
+        if (path == .nax) tiles[1] = .{ .size = 32, .step = 32, .min = 32 };
+        if (path != null) tiles[0] = .{ .size = 16, .step = 1, .min = 1 };
+        const launch = if (path) |p| switch (p) {
+            .simd => &simd_logits,
+            .q8 => &q8_logits,
+            .nax => &nax_logits,
+        } else &rq_launch;
+        var sp = affineSpec(r[0], if (r[1].kind == .logits) .f32 else .bf16, r[2], tiles, if (r[3]) one_row_qmm else null);
+        sp.nax = path == .nax;
+        try set.add(Rq, .init(a, launch, r[1]), sp, null);
     }
     inline for (rq_expert_registrations) |r| try set.add(Rq, .init(a, r[2], r[1]), affineSpec(r[0], .bf16, r[3], .{ .{}, .{}, .{} }, null), null);
     inline for (q2_registrations) |r| try set.add(Q2, .init(a, r[1]), affineSpec(r[0], host.elemOf(r[1].dt), r[2], q2Tiles(r[1].kind), null), null);
@@ -2297,6 +2352,7 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // simd_qmm's prep rides the frag chain; the tensor-unit kernels need NAX.
             if (fam[0] == Sq and t.kind == .prep) continue;
+            if (fam[0] == Rq and t.cfg.tiled == .nax and !device.naxAvailable()) continue;
             if ((fam[0] == Lane or fam[0] == Nax2 or fam[0] == Int8 or fam[0] == LaneInt8 or fam[0] == LaneQuant) and !device.naxAvailable()) continue;
             for (k.spec.served) |shape| {
                 try std.testing.expect(try t.prepare(shape, .random, 7));

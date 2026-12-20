@@ -622,3 +622,13 @@ test "K2-Horizon: assistant history always carries a thinking field, and the eff
     defer testing.allocator.free(extra);
     try testing.expect(std.mem.indexOf(u8, extra, "\"reasoning_effort\":\"high\"") != null);
 }
+
+test "reasoning effort off maps to low for word-only families and off for Qwen4" {
+    const off = @import("reasoning/request.zig").reasoningEffortFromWord("off", -1);
+    try testing.expect(!off.enable);
+    try testing.expectEqualStrings("low", glm5EffortFor(off.effort));
+    try testing.expectEqualStrings("low", dsv41EffortFor(off.effort));
+    try testing.expectEqualStrings("low", k2EffortFor(off.effort));
+    try testing.expectEqualStrings("low", dsv4EffortFor(off.effort));
+    try testing.expectEqualStrings("off", qwen4EffortFor(off.effort, off.enable));
+}

@@ -105,6 +105,20 @@ pub fn initWithOptions(
         xfm.suppress_mask_cjk orelse return error.SuppressCjkUnavailable
     else
         xfm.suppress_mask;
+    if (sampling.suppress_tokens.len != 0) {
+        const vocab = if (xfm.config.unpadded_vocab_size > 0) xfm.config.unpadded_vocab_size else xfm.config.vocab_size;
+        const extra = try @import("../sampling/params.zig").buildSuppressMask(sampling.suppress_tokens, 0, vocab, xfm.s);
+        if (sampling.suppress_mask) |base| {
+            defer _ = mlx.mlx_array_free(extra);
+            var merged = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(merged);
+            try mlx.check(mlx.mlx_logical_or(&merged, base, extra, xfm.s));
+            sampling.suppress_mask = merged;
+        } else sampling.suppress_mask = extra;
+    }
+    errdefer if (sampling.suppress_tokens.len != 0) {
+        _ = mlx.mlx_array_free(sampling.suppress_mask.?);
+    };
     // MLX_SERVE_KEYED_SAMPLING: every clean sampled request keyed, not only a row-exact trunk's; DSpark's stochastic
     // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`).
     sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
@@ -1376,8 +1390,27 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     const mask_buf = try a.alloc(bool, cfg.vocab_size);
     defer a.free(mask_buf);
     @memset(mask_buf, false);
+    mask_buf[2] = true;
     xfm.suppress_mask_cjk = mlx.mlx_array_new_data(mask_buf.ptr, &[_]c_int{@intCast(cfg.vocab_size)}, 1, .bool_);
     var gen = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     try testing.expectEqual(xfm.suppress_mask_cjk.?.ctx, gen.sampling.suppress_mask.?.ctx);
+    var opt_out = cjk;
+    opt_out.suppress_tokens = &.{ 3, 4, 5, 6 };
+    var other = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, opt_out, &.{}, .{ .skip_lazy_preforward = true });
+    defer other.deinit(a);
+    const mask = other.sampling.suppress_mask.?;
+    try mlx.check(mlx.mlx_array_eval(mask));
+    const values = mlx.mlx_array_data_bool(mask).?;
+    const base = mlx.mlx_array_data_bool(gen.sampling.suppress_mask.?).?;
+    try testing.expect(values[2] and !values[1] and base[2]);
+    for (opt_out.suppress_tokens) |id| try testing.expect(values[id] and !base[id]);
+
+    const solo: SamplingParams = .{ .temperature = 0, .suppress_tokens = &.{3} };
+    var single = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, solo, &.{}, .{ .skip_lazy_preforward = true });
+    defer single.deinit(a);
+    const direct = single.sampling.suppress_mask.?;
+    try mlx.check(mlx.mlx_array_eval(direct));
+    const one = mlx.mlx_array_data_bool(direct).?;
+    try testing.expect(one[3] and !one[2] and !one[4]);
 }

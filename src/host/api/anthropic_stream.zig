@@ -218,7 +218,7 @@ pub fn handleAnthropicStreaming(
     var skipped_think_open = false;
     // Reasoning tokens so far: the budget counts them, and message_delta reports them as thinking_tokens.
     var think_tokens: i32 = 0;
-    var budget_exhausted = false;
+    var budget_exhausted = reasoning_budget == 0;
 
     var text_buf = std.ArrayList(u8).empty;
     var stop_stream: StopStream = .{};
@@ -320,6 +320,7 @@ pub fn handleAnthropicStreaming(
         if (delivery) |*d| {
             try d.feed(allocator, token_text);
             if (d.reasoning.items.len > 0) think_tokens += 1;
+            if (budget_exhausted) d.reasoning.clearRetainingCapacity();
             try emitConstrainedAnthropic(allocator, stream, &block_index, &thinking_block_open, &text_block_open, d);
             try beatStreamKeepalive(stream, .anthropic_ping);
             continue;
@@ -430,10 +431,6 @@ pub fn handleAnthropicStreaming(
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
                     consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
-                    if (!thinking_block_open) {
-                        try openAnthropicThinkingBlock(allocator, stream, block_index);
-                        thinking_block_open = true;
-                    }
                 } else if (std.mem.startsWith(u8, think_buf.items, "<|content_thinking|>")) {
                     // Inkling thinking message — closes at <|end_message|>.
                     think_close_tag = "<|end_message|>";
@@ -441,20 +438,12 @@ pub fn handleAnthropicStreaming(
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
                     consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
-                    if (!thinking_block_open) {
-                        try openAnthropicThinkingBlock(allocator, stream, block_index);
-                        thinking_block_open = true;
-                    }
                 } else if (think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
                     think_close_tag = "<channel|>";
                     var skip: usize = 17;
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
                     consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
-                    if (!thinking_block_open) {
-                        try openAnthropicThinkingBlock(allocator, stream, block_index);
-                        thinking_block_open = true;
-                    }
                 } else if (chat_mod.harmonyThinkOpenerAt(think_buf.items) == .analysis) {
                     // gpt_oss: `[<|start|>assistant]<|channel|>analysis<|message|>`
                     // opens a reasoning segment that closes at <|end|>. Consume
@@ -469,10 +458,6 @@ pub fn handleAnthropicStreaming(
                     while (skip2 < think_buf.items.len and think_buf.items[skip2] == '\n') skip2 += 1;
                     consumePrefix(&think_buf, skip2);
                     skipped_think_open = true;
-                    if (!thinking_block_open) {
-                        try openAnthropicThinkingBlock(allocator, stream, block_index);
-                        thinking_block_open = true;
-                    }
                 } else if (chat_mod.harmonyThinkOpenerAt(think_buf.items) == .growing) {
                     // Harmony header still arriving — wait, or `<|channel|>anal`
                     // leaks as reasoning.
@@ -489,10 +474,6 @@ pub fn handleAnthropicStreaming(
                     while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
                     consumePrefix(&think_buf, skip);
                     skipped_think_open = true;
-                    if (!thinking_block_open) {
-                        try openAnthropicThinkingBlock(allocator, stream, block_index);
-                        thinking_block_open = true;
-                    }
                 } else if (chat_mod.museThinkOpenerAt(think_buf.items) == .growing) {
                     // Muse header still arriving token by token — wait.
                 } else if (think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
@@ -503,10 +484,10 @@ pub fn handleAnthropicStreaming(
                     // No opener in the model's output — template injected one.
                     // Stay in the think block; close tag is detected dynamically.
                     skipped_think_open = true;
-                    if (!thinking_block_open) {
-                        try openAnthropicThinkingBlock(allocator, stream, block_index);
-                        thinking_block_open = true;
-                    }
+                }
+                if (skipped_think_open and !thinking_block_open and !budget_exhausted) {
+                    try openAnthropicThinkingBlock(allocator, stream, block_index);
+                    thinking_block_open = true;
                 }
             }
 
@@ -638,7 +619,7 @@ pub fn handleAnthropicStreaming(
                     in_think_block = true;
                     skipped_think_open = true;
                     think_close_tag = "<|eom|>";
-                    if (!thinking_block_open) {
+                    if (!thinking_block_open and !budget_exhausted) {
                         try openAnthropicThinkingBlock(allocator, stream, block_index);
                         thinking_block_open = true;
                     }
@@ -684,6 +665,7 @@ pub fn handleAnthropicStreaming(
         if (delivery) |*d| {
             d.clearOutput();
             try d.finish(allocator);
+            if (budget_exhausted) d.reasoning.clearRetainingCapacity();
             try emitConstrainedAnthropic(allocator, stream, &block_index, &thinking_block_open, &text_block_open, d);
         }
     }
@@ -1230,6 +1212,10 @@ test "Mistral5 Anthropic SSE has ordered typed blocks, split UTF-8 and no contro
         .{ 33, "[CALL_ID]" }, .{ 1104, "foreign" }, .{ 32, "[ARGS]" },      .{ 1105, "{\"n\":" },
         .{ 1106, "1}" },
     };
+    // With a zero budget even an unexpected thought must leave the wire untouched.
+    var off = TekkenStream{ .reply = .{ .arena = pool, .has_tools = false, .stops = &.{}, .budget = 0 } };
+    for (pieces[0..3]) |p| try off.feed(a, &conn, p[0], p[1]);
+    try testing.expect(!off.thinking and !off.text and off.index == 0);
     for (pieces) |p| try state.feed(a, &conn, p[0], p[1]);
     const reason = try state.finish(a, &conn, "stop", null, null, true);
     try sendAnthropicEvent(&conn, "message_delta", try formatAnthropicMessageDelta(pool, anthropicStopReason(reason, null), "null", 5, pieces.len, 0, state.reply.thinking_tokens, ""));

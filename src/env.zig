@@ -93,6 +93,15 @@ pub fn present(comptime name: @EnumLiteral()) bool {
     return get(name) != null;
 }
 
+/// An explicit boolean override. Unset, "auto" and unknown values keep the caller's default.
+pub fn flagOverride(comptime name: @EnumLiteral()) ?bool {
+    comptime expectType(name, .flag);
+    const raw = span(name) orelse return null;
+    inline for (.{ "1", "yes", "true", "on" }) |v| if (std.ascii.eqlIgnoreCase(raw, v)) return true;
+    inline for (.{ "0", "no", "false", "off" }) |v| if (std.ascii.eqlIgnoreCase(raw, v)) return false;
+    return null;
+}
+
 /// Exactly `1`.
 pub fn one(comptime name: @EnumLiteral()) bool {
     comptime expectType(name, .flag);
@@ -313,7 +322,6 @@ pub const vars = struct {
     pub const MLX_SERVE_ANE_CACHE_CAP_GB: Var = .{ .kind = .public, .type = .int, .default = "40", .owner = "engines/ane", .since = "26.10.3", .doc = "ANE compile cache cap, GB (read by lib/ane)" };
     pub const MLX_SERVE_ANE_CACHE_DIR: Var = .{ .kind = .public, .type = .text, .default = "~/.mlx-serve/ane-cache", .owner = "engines/ane", .since = "26.10.3", .doc = "ANE compile cache root (read by lib/ane)" };
     pub const MLX_SERVE_API_KEY: Var = .{ .kind = .public, .type = .text, .default = "unset (keyless)", .owner = "host/launch", .since = "26.11.5", .doc = "the server's --api-key for `launch`: sent on its model list and written into the agent's config" };
-    pub const MLX_SERVE_BG4_KSC6_FAST: Var = .{ .kind = .kill, .type = .flag, .default = "0", .owner = "plugins/nemochonk", .since = "unreleased", .doc = "Opt in to BG4v3 constant-phase decode at rates 15, 25 and 35" };
     pub const MLX_SERVE_CACHE_LIMIT: Var = .{ .kind = .public, .type = .text, .default = "by RAM", .owner = "mlx", .since = "26.7.12", .doc = "MLX allocator cache cap" };
     pub const MLX_SERVE_DIAG: Var = .{ .kind = .public, .type = .text, .default = "unset", .owner = ".", .since = "-", .doc = "comma list of diag tokens (`step-trace`, `decode-graph-dump=/path`): arms each diag variable by name" };
     pub const MLX_SERVE_DSV4_DSPARK: Var = .{ .kind = .public, .type = .flag, .default = "on (drafting; --dspark sets 1 to load the stages)", .owner = "engines/mlx/spec", .since = "26.7.12", .doc = "DeepSeek-V4 DSpark drafting (=0 off)" };
@@ -343,6 +351,7 @@ pub const vars = struct {
     pub const MLX_SERVE_MING_SYSTEM: Var = .{ .kind = .public, .type = .text, .default = "你是一个友好的AI助手。", .owner = "plugins/ming_image", .since = "unreleased", .doc = "Ming-Image's system-turn content in its chat template (unset: the release's line); empty drops the system turn, so the caption conditioning is steered by the prompt alone" };
     pub const MLX_SERVE_INKLING2_FUSED: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/inkling2", .since = "26.11.4", .doc = "Inkling 2 one-row step kernels (=0: the op chain)" };
     pub const MLX_SERVE_INKLING2_TREE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/inkling2", .since = "26.11.4", .doc = "Inkling 2 DFlash2 GPU draft tree and fused accept (=0: chain verify)" };
+    pub const MLX_SERVE_BG4_KSC6_FAST: Var = .{ .kind = .kill, .type = .flag, .default = "auto", .owner = "plugins/nemochonk", .since = "unreleased", .doc = "BG4v3 rates 15/25/35: fast for ragged layers or dense L <= 1024 and U <= 4096 (1/yes/true/on forces on, 0/no/false/off forces off)" };
     pub const MLX_SERVE_NEMOCHONK_MXFP8_QMV: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/nemochonk", .since = "unreleased", .doc = "Trial MXFP8 QMV for 3 or 4 rows at K=5632,7168,22528 on NAX" };
     pub const MLX_SERVE_CUDA_QMV_TC: Var = .{ .kind = .kill, .type = .flag, .default = "on where measured (sm_120)", .owner = "sdk/blocks/qmm", .since = "26.10.3", .doc = "CUDA tensor-core 4-bit GEMV for 2..8 rows" };
     pub const MLX_SERVE_DSV41_ATTN_F16: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.10.3", .doc = "DeepSeek-V4.1 f16 attention (=0: f32)" };

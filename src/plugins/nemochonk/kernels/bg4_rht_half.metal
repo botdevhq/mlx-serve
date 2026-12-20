@@ -27,12 +27,21 @@ if (ROT == 256) {
     constexpr uint NB = uint(K) >> 8u;
     constexpr uint NT = (NB + uint(NSG) - 1u) / uint(NSG);
     float buf[NT][8];
+#ifdef NC_BG4_RAGGED
+    // Inactive M lanes of the preceding tile can fetch this row at a larger K.
+    const uint live_blocks = widths[p] >> 8u;
+    for (uint b = live_blocks + sg; b < NB; b += uint(NSG)) {
+        *(device uint4*)(xh + size_t(p) * uint(K) + b * 256u + lane * 8u) = uint4(0u);
+    }
+#else
+    constexpr uint live_blocks = NB;
+#endif
     float lmax = 0.0f;
 
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < NT; ++t) {
         const uint b = sg + t * uint(NSG);
-        if (b < NB) {
+        if (b < live_blocks) {
             const uint k0 = (b << 8u) + (lane << 3u);
             const float4 x0 = float4(float(x[row_off + k0]), float(x[row_off + k0 + 1u]), float(x[row_off + k0 + 2u]), float(x[row_off + k0 + 3u]));
             const float4 x1 = float4(float(x[row_off + k0 + 4u]), float(x[row_off + k0 + 5u]), float(x[row_off + k0 + 6u]), float(x[row_off + k0 + 7u]));
@@ -97,7 +106,7 @@ if (ROT == 256) {
     #pragma clang loop unroll(full)
     for (uint t = 0u; t < NT; ++t) {
         const uint b = sg + t * uint(NSG);
-        if (b < NB) {
+        if (b < live_blocks) {
             const uint k0 = (b << 8u) + (lane << 3u);
             const half4 h0 = half4(
                 half(float(T(buf[t][0] * (1.0f / 16.0f))) * inv_s),

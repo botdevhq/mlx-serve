@@ -316,6 +316,8 @@ pub const VisionEncodeRequest = struct {
     /// Plugin towers only, parallel to `items` and allocated by the caller: each item's placeholder run, filled
     /// with `allocator`; the caller frees each run.
     item_runs: [][]u32 = &.{},
+    /// Only prepare the plugin placeholder runs. No embeddings or tower admission.
+    plan_only: bool = false,
     /// Done flag (under done_mu). Caller's wait-loop drains the cond when
     /// this flips true.
     done: bool = false,

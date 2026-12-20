@@ -21,7 +21,7 @@ pub const HEADER = kernelSource("kernels/qmm/rowqmv_header.metal");
 pub const QMV_SOURCE = kernelSource("kernels/qmm/rowqmv_qmv.metal");
 
 var qmv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool };
+const CfgKey = struct { rows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, relu2: bool, narrow: bool, out: mlx.mlx_dtype };
 var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 pub fn newKernel(name: [*:0]const u8, inputs: []const [*:0]const u8, outputs: []const [*:0]const u8, source: [:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -39,7 +39,7 @@ fn qmvConfig(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
     const config = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
     const out_shape = [_]c_int{ key.rows, key.n };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 2, key.out));
     const rps: c_int = if (key.narrow) 1 else RPS;
     const blocks: c_int = if (key.rows <= 8) 2 else 1;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * key.rows, @divExact(key.n, rps), 1));
@@ -50,6 +50,7 @@ fn qmvConfig(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RPS", rps));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(config, "RELU2", key.relu2));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "Y", key.out));
     try cfg_cache.put(std.heap.c_allocator, key, config);
     return config;
 }
@@ -80,16 +81,21 @@ pub fn qmv(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_ar
 
 /// `qmv` with mlx-lm's relu2 on the bf16 output (`relu2`): bf16(max(bf16(acc), 0)^2).
 pub fn qmvAct(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return launch(x, w, sc, bi, bits, group_size, relu2, false, s);
+    return launch(x, w, sc, bi, bits, group_size, relu2, false, .bfloat16, s);
+}
+
+/// Keep the affine dot in f32 through the store, with the inputs in their packed and bf16 formats.
+pub fn qmvF32(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return launch(x, w, sc, bi, bits, group_size, false, false, .float32, s);
 }
 
 /// Spread the output over four times as many simdgroups without changing the dot order.
 /// Only whole passes match the stock one-row reduction.
 pub fn solo(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return launch(x, w, sc, bi, bits, group_size, false, true, s);
+    return launch(x, w, sc, bi, bits, group_size, false, true, .bfloat16, s);
 }
 
-fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, narrow: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, relu2: bool, narrow: bool, out: mlx.mlx_dtype, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !fits(w, sc, bi, bits, group_size) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const ws = mlx.getShape(w);
     if (ws.len != 2) return null;
@@ -109,7 +115,7 @@ fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_arr
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = narrow }), s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, qmv_kernel.?, in_vec, try qmvConfig(.{ .rows = rows, .n = n, .k = k, .bits = bits, .gs = group_size, .relu2 = relu2, .narrow = narrow, .out = out }), s));
     var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
@@ -117,6 +123,7 @@ fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_arr
     @memcpy(out_shape[0..xs.len], xs);
     out_shape[xs.len - 1] = n;
     var r = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(r);
     try mlx.check(mlx.mlx_reshape(&r, y, &out_shape, xs.len, s));
     return r;
 }

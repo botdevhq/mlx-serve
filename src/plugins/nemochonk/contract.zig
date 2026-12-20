@@ -780,6 +780,14 @@ const dense_linear_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+fn ragged(comptime base: metal.Launch) metal.Launch {
+    var launch = base;
+    launch.name = base.name ++ "_ragged";
+    launch.inputs = base.inputs ++ .{"widths"};
+    launch.header = bg4_v3.RAGGED_HEADER ++ base.header;
+    return launch;
+}
+
 const bg4_rht_launch: metal.Launch = .{
     .name = "mlxserve_nemochonk_bg4_rht",
     .inputs = &.{ "x", "signs", "params" },
@@ -1247,19 +1255,29 @@ test "kernel contract nemochonk: declared launches match shipped wrappers and fi
         .{ .l = lm_head_launch, .thr = 128 },
         .{ .l = dense_linear_launch, .thr = 128 },
         .{ .l = bg4_rht_launch, .thr = 128 },
+        .{ .l = ragged(bg4_rht_launch), .thr = 128 },
         .{ .l = bg4_rht_half_launch, .thr = 256 },
+        .{ .l = ragged(bg4_rht_half_launch), .thr = 256 },
         .{ .l = bg4_w1_simd_launch, .thr = 128 },
+        .{ .l = ragged(bg4_w1_simd_launch), .thr = 128 },
         .{ .l = bg4_w2_simd_launch, .thr = 160 },
+        .{ .l = ragged(bg4_w2_simd_launch), .thr = 160 },
         .{ .l = bg4_qmv_batch_launch, .thr = 128 },
+        .{ .l = ragged(bg4_qmv_batch_launch), .thr = 128 },
         .{ .l = bg4_simd_qmm_launch, .thr = 128 },
+        .{ .l = ragged(bg4_simd_qmm_launch), .thr = 128 },
         .{ .l = bg4_prefill_reduce_launch, .thr = 128 },
         .{ .l = bg4_decode_prep_launch, .thr = 128 },
         .{ .l = bg4_w1_grouped_rht256_launch, .thr = 256 },
+        .{ .l = ragged(bg4_w1_grouped_rht256_launch), .thr = 256 },
         .{ .l = bg4_w2_grouped_launch, .thr = 128 },
+        .{ .l = ragged(bg4_w2_grouped_launch), .thr = 128 },
         .{ .l = bg4_decode_reduce_launch, .thr = 128 },
         .{ .l = moe_router_topk_launch, .thr = 128 },
         .{ .l = bg4_rht_quant_launch, .thr = 256 },
+        .{ .l = ragged(bg4_rht_quant_launch), .thr = 256 },
         .{ .l = bg4_nax_qmm_launch, .thr = 128 },
+        .{ .l = ragged(bg4_nax_qmm_launch), .thr = 128 },
     };
     for (all_launches) |item| {
         const rec = item.l.record(item.l.name, .{ .rows = 1, .n = 1, .k = 1 }, item.thr);

@@ -121,7 +121,7 @@ fn freeKeepMasks(allocator: std.mem.Allocator, keeps: []?[]bool) void {
 /// Encode `mp` on the inference thread (the sole mlx caller) and return every
 /// item's soft tokens concatenated in prompt order; `item_tokens[k]` receives
 /// item k's row count. RADIO video rows are already the EVS keep.
-fn encodeMediaItems(allocator: std.mem.Allocator, lm: *LoadedModel, items: []const MediaItem, mp: MediaPieces, item_tokens: []usize, plugin: bool) !EncodedMedia {
+fn encodeMediaItems(allocator: std.mem.Allocator, lm: *LoadedModel, items: []const MediaItem, mp: MediaPieces, item_tokens: []usize, plugin: bool, plan_only: bool) !EncodedMedia {
     const sch = http_server.launch().global_scheduler orelse return error.NoScheduler;
     const piece_tokens = try allocator.alloc(usize, mp.pieces.len);
     defer allocator.free(piece_tokens);
@@ -134,6 +134,7 @@ fn encodeMediaItems(allocator: std.mem.Allocator, lm: *LoadedModel, items: []con
         .item_keys = mp.piece_keys,
         .item_tokens = piece_tokens,
         .item_runs = runs,
+        .plan_only = plan_only,
         .allocator = allocator,
     };
     clearLastFailureDetail();
@@ -191,6 +192,27 @@ pub const MultimodalPrompt = struct {
     }
 };
 
+/// Messages has only still images. Replace each rendered atom with its exact run, without a tower forward.
+pub fn countImagePromptTokens(a: std.mem.Allocator, lm: *LoadedModel, messages: []const chat_mod.Message, ids: []const u32) !usize {
+    const items = try collectMediaItems(a, messages);
+    defer a.free(items);
+    if (items.len == 0) return ids.len;
+    const cfg = lm.config.?;
+    if (!placeholdersMatchOf(ids, items, radioMediaTokens(lm, cfg))) return error.MediaPlaceholderMismatch;
+    var total = ids.len - items.len;
+    if (!cfg.plugin_media) return total + try @import("placeholders.zig").imageRunTokens(a, items, cfg);
+
+    var mp = try MediaPieces.init(a, items);
+    defer mp.deinit(a);
+    if (mp.pieces.len != items.len) return error.MediaPlaceholderMismatch;
+    const rows = try a.alloc(usize, items.len);
+    defer a.free(rows);
+    const plan = try encodeMediaItems(a, lm, items, mp, rows, true, true);
+    defer freeRuns(a, plan.runs);
+    for (plan.runs) |run| total += run.len;
+    return total;
+}
+
 /// Encode every media item in `messages` and expand the placeholders the
 /// template rendered for them; `prompt_ids` is replaced by the expanded prompt.
 pub fn prepareMultimodalPrompt(allocator: std.mem.Allocator, lm: *LoadedModel, config: *const model_mod.ModelConfig, messages: []const chat_mod.Message, prompt_ids: *[]u32) !MultimodalPrompt {
@@ -226,7 +248,7 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
     errdefer out.deinit(allocator);
     // A plugin's item is one encoder piece: its run is the piece's.
     if (config.plugin_media and mp.pieces.len != items.len) return error.MediaPlaceholderMismatch;
-    const encoded = try encodeMediaItems(allocator, lm, items, mp, item_tokens, config.plugin_media);
+    const encoded = try encodeMediaItems(allocator, lm, items, mp, item_tokens, config.plugin_media, false);
     defer freeKeepMasks(allocator, encoded.item_keep);
     defer freeRuns(allocator, encoded.runs);
     out.embeddings = encoded.rows;

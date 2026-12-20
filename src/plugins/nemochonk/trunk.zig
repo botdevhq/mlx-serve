@@ -12,6 +12,7 @@ const device = @import("../../mlx/device.zig");
 const array = @import("../../mlx/array.zig");
 const log = @import("../../sdk/util/log.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
+const logits_qmm = @import("../../sdk/blocks/qmm/logits.zig");
 const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const Layout = @import("../../sdk/quant/layout.zig").Layout;
 const config = @import("config.zig");
@@ -22,6 +23,10 @@ const media = @import("media.zig");
 const Array = mlx.mlx_array;
 const Stream = mlx.mlx_stream;
 const gpa = std.heap.c_allocator;
+
+fn useF32Head(mode: QuantMode, metal: bool) bool {
+    return metal and mode == .affine;
+}
 
 pub const Linear = struct {
     /// Dense: pre-transposed `[in, out]` (except `embed` / `head`, kept `[V, D]`).
@@ -299,13 +304,37 @@ pub const Model = struct {
     pub fn lmHead(m: *const Model, x: Array) !Array {
         const s = m.s;
         if (m.head.s.ctx != null) {
-            const raw = try qmatmulBits(x, m.head.w, m.head.s, m.head.b, m.head.bits, m.head.group_size, m.head.mode, s);
-            if (!m.c.unemb_logits_in_fp32) return raw;
-            defer _ = mlx.mlx_array_free(raw);
-            var f = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(f);
-            try mlx.check(mlx.mlx_astype(&f, raw, .float32, s));
-            return f;
+            const h = m.head;
+            // Keep CUDA and non-affine dispatch (including MXFP8) in qmatmulBits.
+            if (!m.c.unemb_logits_in_fp32 or h.b.ctx == null or !useF32Head(h.mode, mlx.streamIsGpu(s))) {
+                const raw = try qmatmulBits(x, h.w, h.s, h.b, h.bits, h.group_size, h.mode, s);
+                if (!m.c.unemb_logits_in_fp32) return raw;
+                defer _ = mlx.mlx_array_free(raw);
+                var f = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(f);
+                try mlx.check(mlx.mlx_astype(&f, raw, .float32, s));
+                return f;
+            }
+            // Store the accumulator directly. Promoting x in MLX also widens both affine tables.
+            if (try logits_qmm.project(x, h.w, h.s, h.b, h.bits, h.group_size, s)) |out| return out;
+            var xf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xf);
+            try mlx.check(mlx.mlx_astype(&xf, x, .float32, s));
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_quantized_matmul(
+                &out,
+                xf,
+                h.w,
+                h.s,
+                h.b,
+                true,
+                mlx.mlx_optional_int.some(@intCast(h.group_size)),
+                mlx.mlx_optional_int.some(@intCast(h.bits)),
+                h.mode.cstr(),
+                s,
+            ));
+            return out;
         }
         if (m.c.unemb_logits_in_fp32) {
             return kernels.lmHeadF32(s, x, m.head.w);
@@ -390,6 +419,7 @@ fn resolveQuantGeometry(c: *const config.Config, w: Array, s: Array, b: Array, i
 }
 
 const Loader = struct {
+    bg4_layouts: [2]bool = .{ false, false },
     src: *const quant_abi.Source,
     c: *const config.Config,
     s: Stream,
@@ -789,9 +819,11 @@ const Loader = struct {
             .latent_norm = try l.tensor(try std.fmt.bufPrint(&buf, "{s}.routed_expert_norm.weight", .{base})),
             .up_proj = try l.linear(try std.fmt.bufPrint(&buf, "{s}.routed_expert_up_proj", .{base}), c.moe_latent_size, true),
         };
+        errdefer if (out.bg4) |*bg| bg.deinit();
         if (moe_ordinal) |ord| {
             if (c.bg4_enabled) {
                 out.bg4 = try bg4_v3.loadLayer(l.src, c, l.owned, l.prefix, base, ord);
+                l.bg4_layouts[@intFromBool(out.bg4.?.table.ctx != null)] = true;
             }
         }
         if (out.bg4 == null) {
@@ -938,6 +970,14 @@ pub fn load(ctx: *const abi.LoadCtx) !*Model {
         .mtp_ready = mtp != null,
         .trial_qmv = env.one(.MLX_SERVE_NEMOCHONK_MXFP8_QMV),
     };
+    for (l.bg4_layouts, 0..) |present, i| {
+        if (!present) continue;
+        const is_ragged = i != 0;
+        const ksc6 = bg4_v3.ksc6Mode(c.moe_latent_size, c.moe_intermediate_size, is_ragged);
+        log.info("[nemochonk] BG4 KSC6 mode={s} ({s}) L={d} U={d} ragged={}\n", .{
+            if (ksc6.fast) "fast" else "legacy", @tagName(ksc6.source), c.moe_latent_size, c.moe_intermediate_size, is_ragged,
+        });
+    }
     return m;
 }
 
@@ -954,5 +994,56 @@ test "nemochonk mxfp8 dispatch only trials wide M=3,4 on NAX" {
                 try std.testing.expectEqual(portable, mxfp8Path(rows, k, false, trial));
             }
         }
+    }
+}
+
+test "nemochonk quantized head preserves a sub-bf16 logit gap for decode, verify and wide rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    // 256 and 257 tie when the dot is rounded to bf16 before its final cast.
+    var packed_w: [32 * 64]u32 = @splat(0x01010101);
+    packed_w[64] += 1;
+    const w = mlx.mlx_array_new_data(&packed_w, &.{ 32, 64 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(w);
+    const ones: [32 * 4]u16 = @splat(0x3f80);
+    const zeros: [32 * 4]u16 = @splat(0);
+    const scales = mlx.mlx_array_new_data(&ones, &.{ 32, 4 }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(scales);
+    const biases = mlx.mlx_array_new_data(&zeros, &.{ 32, 4 }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(biases);
+    var cfg: config.Config = .{};
+    var m: Model = undefined;
+    m.c = &cfg;
+    m.s = s;
+    m.head = .{ .w = w, .s = scales, .b = biases, .bits = 8, .group_size = 64 };
+    const input: [65 * 256]u16 = @splat(0x3f80);
+    for ([_]c_int{ 1, 2, 3, 8, 9, 16, 17, 32, 33, 64, 65 }) |rows| {
+        const x = mlx.mlx_array_new_data(&input, &.{ 1, rows, 256 }, 3, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        for ([_]bool{ false, true }) |wide| {
+            cfg.unemb_logits_in_fp32 = wide;
+            const out = try m.lmHead(x);
+            defer _ = mlx.mlx_array_free(out);
+            try std.testing.expectEqualSlices(c_int, &.{ 1, rows, 32 }, mlx.getShape(out));
+            try std.testing.expectEqual(if (wide) mlx.mlx_dtype.float32 else .bfloat16, mlx.mlx_array_dtype(out));
+            try mlx.check(mlx.mlx_array_eval(out));
+            if (wide) {
+                const vals = mlx.mlx_array_data_float32(out).?;
+                for (0..@intCast(rows)) |r| {
+                    try std.testing.expectEqual(@as(f32, 256), vals[32 * r]);
+                    try std.testing.expectEqual(@as(f32, 257), vals[32 * r + 1]);
+                }
+            }
+        }
+    }
+}
+
+test "nemochonk FP32 head dispatch requires Metal and affine weights" {
+    try std.testing.expect(useF32Head(.affine, true));
+    try std.testing.expect(!useF32Head(.affine, false));
+    for ([_]QuantMode{ .mxfp8, .mxfp4, .nvfp4 }) |mode| {
+        try std.testing.expect(!useF32Head(mode, true));
+        try std.testing.expect(!useF32Head(mode, false));
     }
 }

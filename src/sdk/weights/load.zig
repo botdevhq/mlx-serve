@@ -339,7 +339,13 @@ pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool
     if (dtype != .float16) return false;
     if (std.mem.endsWith(u8, key, ".suh") or std.mem.endsWith(u8, key, ".svh")) return false;
     if (std.mem.endsWith(u8, key, ".scales") or std.mem.endsWith(u8, key, ".biases")) return true;
-    return ndim == 1;
+    if (ndim != 1) return false;
+
+    // Ragged BG4v3 kernels read the flattened expert row scales as f16.
+    inline for (.{ ".experts.bg4_hi.", ".experts.bg4_lo." }) |bank| {
+        if (std.mem.endsWith(u8, key, bank ++ "w1.scale") or std.mem.endsWith(u8, key, bank ++ "w2.scale")) return false;
+    }
+    return true;
 }
 
 /// An f32 layer-norm weight beside bf16 activations (NVIDIA's ModelOpt GLM pack stores

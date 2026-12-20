@@ -1,59 +1,17 @@
-// c++ -std=c++20 -O2 -fno-strict-aliasing -pthread tests/bg4_ksc6.cpp -o bg4-check
+// Run with bash tests/test_bg4_ksc6.sh
 // Run the embedded Metal arithmetic and QMV body with synchronized CPU lanes.
-#include <algorithm>
-#include <barrier>
-#include <bit>
-#include <cassert>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <random>
-#include <thread>
-#include <utility>
-#include <vector>
-
-using uint = uint32_t;
-using std::isnan;
-namespace metal::precise { using std::tanh; }
-template<class T, int D> struct alignas(D * sizeof(T)) vec {
-    T x, y, z, w;
-    vec() = default;
-    explicit vec(T a) : x(a), y(a), z(a), w(a) {}
-    vec(T a, T b, T c, T d) : x(a), y(b), z(c), w(d) {}
-    template<class U> explicit vec(const vec<U, D>& v) : vec(v.x, v.y, v.z, v.w) {}
-    template<class U> vec(const volatile vec<U, D>& v) : vec(v.x, v.y, v.z, v.w) {}
-    T operator[](uint i) const {
-        assert(i < 4);
-        return i == 0 ? x : i == 1 ? y : i == 2 ? z : w;
-    }
-};
-using char4 = vec<int8_t, 4>;
-using uint4 = vec<uint, 4>;
-using float4 = vec<float, 4>;
-using half4 = float4;
-struct alignas(8) uint2 {
-    uint x, y;
-    uint2(const volatile uint2& v) : x(v.x), y(v.y) {}
-};
-struct float2 {
-    float2() = default;
-    float x, y;
-    explicit float2(float a) : x(a), y(a) {}
-    float2(float a, float b) : x(a), y(b) {}
-    float2 operator*(float2 b) const { return {x*b.x, y*b.y}; }
-    float2 operator*(float b) const { return {x*b, y*b}; }
-};
-float dot(float4 a, float4 b) { return a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w; }
-template<typename T> T as_type(uint x) { return std::bit_cast<T>(x); }
+#include "bg4_cpu.h"
 
 static thread_local uint tid;
 static std::barrier sync_lanes(32);
+static thread_local std::barrier<>* shuffle_sync = &sync_lanes;
+static thread_local uint width = 32;
 template<class T> T simd_shuffle(T x, uint src) {
     static T slots[32];
     slots[tid] = x;
-    sync_lanes.arrive_and_wait();
-    const T v = slots[src % 32];
-    sync_lanes.arrive_and_wait();
+    shuffle_sync->arrive_and_wait();
+    const T v = slots[tid / width * width + src % width];
+    shuffle_sync->arrive_and_wait();
     return v;
 }
 template<class T> T simd_shuffle_up(T x, uint d) { return simd_shuffle(x, tid - d); }
@@ -65,21 +23,54 @@ float simd_sum(float x) {
 #define device
 #define constant volatile
 #define thread
+#ifndef NC_BG4_FAST6
 #define NC_BG4_FAST6 1
+#endif
 #include "../src/plugins/nemochonk/kernels/bg4_v3_header.metal"
+#include "../src/plugins/nemochonk/kernels/bg4_v3_nax_header.metal"
 
 template<int RATE, int K, int N, int ROWS_PER_TG, int USE_SRC>
 void qmv(const uint *stream, const float *srow, const float *x, const uint *groups,
-         const uint *src_rows, float *y, uint sg_id) {
+         const uint *src_rows, float *y, uint sg_id, uint tile) {
     using T = float;
     constexpr int BM = 8, NBANK = 1;
     const uint thread_index_in_simdgroup = tid, simdgroup_index_in_threadgroup = sg_id;
-    struct { uint x, y; } threadgroup_position_in_grid = {0, 0};
+    struct { uint x, y; } threadgroup_position_in_grid = {tile, 0};
     #include "../src/plugins/nemochonk/kernels/bg4_qmv_batch.metal"
+}
+
+template<int RATE_HI, int K, int N, int BM, class Groups>
+void grouped(const uint* hi_s, const float* hi_sc, const float* act_rot,
+             Groups groups, float* y, uint gy) {
+    using T = float;
+    constexpr int N_HI = 1, N_LO = 0, RATE_LO = RATE_HI;
+    const auto lo_s = hi_s;
+    const auto lo_sc = hi_sc;
+    const uint thread_index_in_simdgroup = tid, simdgroup_index_in_threadgroup = 0;
+    struct { uint x, y; } threadgroup_position_in_grid = {0, gy};
+    #include "../src/plugins/nemochonk/kernels/bg4_w2_grouped.metal"
 }
 #undef device
 #undef constant
 #undef thread
+
+template<int Rate, uint K>
+size_t check_nax(std::mt19937& rng) {
+    constexpr uint sw = nc_bg4_sw_words<Rate>(K);
+    alignas(16) uint row[nc_bg4_rw_words<Rate>(K)];
+    for (uint trial = 0; trial < 32; ++trial) {
+        for (auto& word : row) word = rng();
+        uint prev[4] = {};
+        for (uint g = 0; g < K/128; ++g) {
+            uint tile[32] = {};
+            for (uint q = 0; q < 4; ++q)
+                nc_bg4_decode_block_g<Rate,K>(row, prev[q], g, q, NC_BG4_C0[q], NC_BG4_C1[q], tile + q);
+            for (uint j = 0; j < 32; ++j)
+                assert(tile[j] == nc_bg4_decode_at<Rate>(row, sw, 32*g+j));
+        }
+    }
+    return 32 * K / 4;
+}
 
 template<int Rate, uint K>
 size_t check_blocks(std::mt19937& rng) {
@@ -134,6 +125,11 @@ void check_dots(std::mt19937& rng) {
             expected[m*N+n] = sum * (scales[n] * nc_bg4_unit<Rate>());
         }
     }
+    // Exercise a real final tile, including exits partway through a SIMD group.
+    constexpr uint last = (N-1)/Rows;
+    constexpr uint lanes_per_dot = Rows == 4 ? 32 : 256 / Rows;
+    std::array<std::optional<std::barrier<>>, 32 / lanes_per_dot> subgroups;
+    for (auto& b : subgroups) b.emplace(lanes_per_dot);
     std::vector<std::thread> lanes;
     for (uint l = 0; l < 32; ++l) lanes.emplace_back([&, l] {
         tid = l;
@@ -143,18 +139,40 @@ void check_dots(std::mt19937& rng) {
                 std::fill(y.begin(), y.end(), -1.0f);
             }
             sync_lanes.arrive_and_wait();
+            width = lanes_per_dot;
+            shuffle_sync = &*subgroups[l / width];
             for (uint sg = 0; sg < 4; ++sg) {
                 qmv<Rate, K, N, Rows, UseSrc>(stream.data(), scales.data(), x.data(),
-                    groups, src, y.data(), sg);
+                    groups, src, y.data(), sg, last);
             }
+            width = 32;
+            shuffle_sync = &sync_lanes;
             sync_lanes.arrive_and_wait();
             if (l == 0) {
                 for (uint j = 0; j < 8; ++j) for (uint n = 0; n < N; ++n) {
                     const uint i = groups[2+j]*N+n;
-                    assert(y[i] == (j < live ? expected[i] : -1.0f));
+                    assert(y[i] == (j < live && n >= last * Rows ? expected[i] : -1.0f));
                 }
             }
             sync_lanes.arrive_and_wait();
+        }
+        if constexpr (!UseSrc && K % 256 == 0 && nc_bg4_ksc<Rate>() == 6u) {
+            // One row, top-k 1 or 2. Volatile catches an alias that drops the address qualifier.
+            const volatile uint one[] = {0, 1, 0, 0, 0, 0};
+            const volatile uint two[] = {0, 1, 1, 0, 1, 0};
+            const uint pair[] = {0, 2, 1, 0, 0, 0};
+            for (uint pass = 0; pass < 3; ++pass) {
+                if (!l) std::fill(y.begin(), y.end(), -1.0f);
+                sync_lanes.arrive_and_wait();
+                if (pass == 0) grouped<Rate,K,N,4>(stream.data(), scales.data(), x.data(), one, y.data(), 0);
+                if (pass == 1) for (uint gy : {0u, 1u})
+                    grouped<Rate,K,N,1>(stream.data(), scales.data(), x.data(), two, y.data(), gy);
+                if (pass == 2) grouped<Rate,K,N,4>(stream.data(), scales.data(), x.data(), pair, y.data(), 0);
+                sync_lanes.arrive_and_wait();
+                if (!l) for (uint i : {0u, 1u, N, N+1})
+                    assert(y[i] == (i < N || pass ? expected[i] : -1.0f));
+                sync_lanes.arrive_and_wait();
+            }
         }
         // The barrier model requires converged shuffles in the full-group dot.
         if (K % 256 == 0 && (nc_bg4_ksc<Rate>() == 6u || K % 1024 == 0)) {
@@ -198,8 +216,12 @@ template<int Rate> size_t check(std::mt19937& rng) {
     [&]<size_t... I>(std::index_sequence<I...>) {
         (edges<Rate, I>(), ...);
     }(std::make_index_sequence<16>{});
-    check_dots<Rate, 768, 64, 64, 1>(rng);
-    check_dots<Rate, 4096, 32, 32, 0>(rng);
+    check_dots<Rate, 768, 64, 4096, 1>(rng);
+    check_dots<Rate, 4096, 32, 768, 0>(rng);
+    check_dots<Rate, 1536, 32, 7168, 1>(rng);
+    check_dots<Rate, 7168, 32, 1536, 0>(rng);
+    check_dots<Rate, 768, 64, 70, 1>(rng);
+    check_dots<Rate, 4096, 32, 34, 0>(rng);
     check_dots<Rate, 384, 4, 3, 1>(rng);
     check_dots<Rate, 192, 4, 4, 0>(rng);
     size_t weights = 0;
@@ -211,6 +233,13 @@ template<int Rate> size_t check(std::mt19937& rng) {
 
 int main() {
     std::mt19937 rng(0x6c15);
+    size_t groups = 0;
+    [&]<uint... K>(std::integer_sequence<uint, K...>) {
+        ((groups += check_nax<15,K>(rng) + check_nax<20,K>(rng) + check_nax<25,K>(rng)
+                  + check_nax<30,K>(rng) + check_nax<35,K>(rng)), ...);
+    }(std::integer_sequence<uint, 128, 384, 768, 1536, 4096, 7168>{});
+    std::printf("NAX FAST6=%d: %zu groups, zero mismatches.\n", NC_BG4_FAST6, groups);
+    if (!NC_BG4_FAST6) return 0;
     size_t n = 0;
     n += check<15>(rng);
     n += check<25>(rng);
@@ -219,6 +248,6 @@ int main() {
     check_dots<20, 2048, 32, 32, 0>(rng);
     check_dots<30, 4096, 32, 32, 0>(rng);
     check_dots<35, 5632, 32, 32, 0>(rng);
-    std::printf("%zu random/pattern weights and 786432 planted edges, zero mismatches. QMV, paired and single dots passed.\n", n);
+    std::printf("%zu random/pattern weights and 786432 planted edges, zero mismatches. QMV tails, grouped W2, paired and single dots passed.\n", n);
     return 0;
 }

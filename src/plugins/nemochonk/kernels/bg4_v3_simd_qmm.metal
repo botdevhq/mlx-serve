@@ -32,12 +32,17 @@ threadgroup float* tg_buf = (threadgroup float*)tg_buf_v4;
 threadgroup half* tg_w0 = (threadgroup half*)tg_buf_v4; // [64][72] (9216 B = 576 float4)
 threadgroup half* tg_s1 = (threadgroup half*)(tg_buf_v4 + ((USE_SRC == 0 && BM == 32) ? 0 : 576));
 
-constexpr uint K_SUBS = uint(K) >> 6u;
-constexpr uint RW = nc_bg4_rw_words<RATE>(uint(K));
+const auto le = NC_BG4_EXPERT(expert, uint(SLOT_BASE) + expert, UP != 0);
+#ifdef NC_BG4_RAGGED
+if (le.up && uint(ns_tg) >= le.width) return;
+#endif
+const nc_bg4_matrix mat = nc_bg4_matrix_for<RATE, uint(K), uint(N)>(le);
+const uint RW = nc_bg4_rw_words<RATE>(mat.k);
+const uint K_SUBS = mat.k >> 6u;
 constexpr bool USE_FAST32 = NC_BG4_FAST6 || nc_bg4_ksc<RATE>() == 4u;
 
-const size_t first = size_t(expert) * uint(N);
-const device uint* base_s = stream + first * RW;
+const size_t first = mat.scales;
+const device uint* base_s = stream + mat.words;
 
 // Constant-phase decode: 2 threads/row (1 row/thread, 32 contiguous weights, compile-time phase).
 const uint fd_row = tid >> 1u;
@@ -67,10 +72,10 @@ if (USE_SRC == 0) {
 
     if (BM == 64) {
         if (USE_FAST32) {
-            nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, 0u, fd_hi, fd_wdst_a);
+            nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, 0u, fd_hi, fd_wdst_a, mat.k);
         } else {
-            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, 0u, kq_u, c0_u, c1_u, wdst0_a);
-            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, 0u, kq_u, c0_u, c1_u, wdst1_a);
+            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, 0u, kq_u, c0_u, c1_u, wdst0_a, mat.k);
+            nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, 0u, kq_u, c0_u, c1_u, wdst1_a, mat.k);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -89,12 +94,12 @@ if (USE_SRC == 0) {
             threadgroup half* cur_w = (cur == 0u) ? tg_w0 : tg_s1;
             if (s + 1u < K_SUBS) {
                 if (USE_FAST32) {
-                    nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s + 1u, fd_hi, (cur == 0u) ? fd_wdst_b : fd_wdst_a);
+                    nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s + 1u, fd_hi, (cur == 0u) ? fd_wdst_b : fd_wdst_a, mat.k);
                 } else {
                     threadgroup half4* nw0 = (cur == 0u) ? wdst0_b : wdst0_a;
                     threadgroup half4* nw1 = (cur == 0u) ? wdst1_b : wdst1_a;
-                    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s + 1u, kq_u, c0_u, c1_u, nw0);
-                    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s + 1u, kq_u, c0_u, c1_u, nw1);
+                    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s + 1u, kq_u, c0_u, c1_u, nw0, mat.k);
+                    nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s + 1u, kq_u, c0_u, c1_u, nw1, mat.k);
                 }
             }
             if (sg_act) {
@@ -154,10 +159,10 @@ if (USE_SRC == 0) {
 
         for (uint s = 0u; s < K_SUBS; ++s) {
             if (USE_FAST32) {
-                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a);
+                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a, mat.k);
             } else {
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0_a);
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1_a);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0_a, mat.k);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1_a, mat.k);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg_act) {
@@ -214,10 +219,10 @@ if (USE_SRC == 0) {
 
         for (uint s = 0u; s < K_SUBS; ++s) {
             if (USE_FAST32) {
-                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a);
+                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a, mat.k);
             } else {
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0);
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0, mat.k);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1, mat.k);
             }
             if (ra_valid) {
                 const device uint4* xsrc = (const device uint4*)(x_row_base + s * 64u);
@@ -282,10 +287,10 @@ if (USE_SRC == 0) {
 
         for (uint s = 0u; s < K_SUBS; ++s) {
             if (USE_FAST32) {
-                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a);
+                nc_bg4_decode_half32_sub<RATE, uint(K)>(fd_rp, fd_prev, s, fd_hi, fd_wdst_a, mat.k);
             } else {
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0);
-                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp0, prev0, s, kq_u, c0_u, c1_u, wdst0, mat.k);
+                nc_bg4_decode_half64_sub<RATE, uint(K)>(rp1, prev1, s, kq_u, c0_u, c1_u, wdst1, mat.k);
             }
             if (ra_valid) {
                 const device uint4* xsrc = (const device uint4*)(x_row_base + s * 64u);

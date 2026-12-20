@@ -4,10 +4,20 @@ const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint grp = threadgroup_position_in_grid.y;
 const uint gbase = grp * (uint(BM) + 2u);
-const uint expert = groups[gbase];
+const uint local_slot = groups[gbase];
 const uint live = groups[gbase + 1u];
 if (live == 0u) return;
 const auto pair = groups + gbase + 2u;
+
+// Let the normal invalid-slot branches zero every live pair without reading widths.
+#ifdef NC_BG4_RAGGED
+const auto expert = local_slot < uint(NBANK)
+    ? NC_BG4_EXPERT(local_slot, uint(SLOT_BASE) + local_slot, UP != 0)
+    : nc_bg4_expert{};
+if (expert.up && threadgroup_position_in_grid.x * uint(ROWS_PER_TG) >= expert.width) return;
+#else
+const auto expert = local_slot;
+#endif
 
 if (ROWS_PER_TG != 4) {
     constexpr uint Lanes = nc_bg4_sub_lanes<RATE, uint(K)>();
@@ -16,7 +26,7 @@ if (ROWS_PER_TG != 4) {
     const uint lane_base = sub * Lanes;
     const uint n0 = threadgroup_position_in_grid.x * uint(ROWS_PER_TG) + sg * (64u / Lanes) + sub * 2u;
     if (n0 >= uint(N)) return;
-    if (expert >= uint(NBANK)) {
+    if (local_slot >= uint(NBANK)) {
         if (thrN == 0u) {
             for (uint j = 0u; j < live; ++j) {
                 y[size_t(pair[j]) * uint(N) + n0] = T(0);
@@ -59,7 +69,7 @@ if (ROWS_PER_TG != 4) {
 
 const uint n = threadgroup_position_in_grid.x * 4u + sg;
 if (n >= uint(N)) return;
-if (expert >= uint(NBANK)) {
+if (local_slot >= uint(NBANK)) {
     if (lane == 0u) {
         for (uint j = 0u; j < live; ++j) y[size_t(pair[j]) * uint(N) + n] = T(0);
     }
@@ -68,11 +78,12 @@ if (expert >= uint(NBANK)) {
 constexpr uint KSC = nc_bg4_ksc<RATE>();
 constexpr uint FB  = nc_bg4_fbits<RATE>();
 constexpr uint W   = 8u + KSC;
-constexpr uint SW  = nc_bg4_sw_words<RATE>(uint(K));
-constexpr uint RW  = nc_bg4_rw_words<RATE>(uint(K));
+const nc_bg4_matrix mat = nc_bg4_matrix_for<RATE, uint(K), uint(N)>(expert);
+const uint SW = nc_bg4_sw_words<RATE>(mat.k);
+const uint RW = nc_bg4_rw_words<RATE>(mat.k);
 
-const size_t row = size_t(expert) * uint(N) + n;
-const device uint* r0 = stream + row * RW;
+const size_t row = mat.scales + n;
+const device uint* r0 = stream + mat.words + size_t(n) * RW;
 const device uint* f0 = r0 + SW;
 const device vec<T, 4>* xr = (const device vec<T, 4>*)x;
 
@@ -106,7 +117,7 @@ if ((uint(K) & 127u) == 0u || Shuffle6) {
         const bool hi_lanes = (wi_l != 0u);
         uint prev_carry = 0u;
         #pragma clang loop unroll_count(2)
-        for (uint g = 0u; g < uint(K) / 128u; ++g) {
+        for (uint g = 0u; g < mat.k / 128u; ++g) {
             const uint cw = r0[g * KSC + wi_l];
             const uint sh_prev = simd_shuffle(cw, prev_lane);
             const uint p0 = hi_lanes ? sh_prev : prev_carry;
@@ -123,7 +134,7 @@ if ((uint(K) & 127u) == 0u || Shuffle6) {
             }
         }
         if (Shuffle6 && (uint(K) & 127u) != 0u && lane < 16u) {
-            const uint off = (uint(K) / 128u) * 32u;
+            const uint off = (mat.k / 128u) * 32u;
             const float4 z = float4(as_type<char4>(nc_bg4_decode_at<RATE>(r0, SW, off + lane)));
             #pragma clang loop unroll(full)
             for (uint j = 0u; j < uint(BM); ++j) {
@@ -144,7 +155,7 @@ if ((uint(K) & 127u) == 0u || Shuffle6) {
             }
         }
         #pragma clang loop unroll_count(2)
-        for (uint g = 1u; g < uint(K) / 128u; ++g) {
+        for (uint g = 1u; g < mat.k / 128u; ++g) {
             const uint cidx = g * KSC + wi_l;
             const uint p0 = need_prev ? r0[cidx - 1u] : 0u;
             const uint fw = (FB == 0u) ? 0u : f0[g * (4u * FB) + fword_l];

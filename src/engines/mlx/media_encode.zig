@@ -88,6 +88,7 @@ pub fn liveVisionHeadroom(sch: *Scheduler, cfg: ?*const model_mod.ModelConfig) u
 /// Whether `req` requires loading a currently-cold lazy media tower (at least one cache miss and
 /// tower resident bytes == 0). Cache hits and warm towers return false so they run immediately.
 pub fn needsColdTowerLoad(req: *const VisionEncodeRequest) bool {
+    if (req.plan_only) return false;
     const vision_enc = req.model.vision_encoder orelse return false;
     const pm = vision_enc.plugin_media orelse return false;
     const xfm = req.model.transformer orelse return false;
@@ -385,6 +386,14 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
         return;
     }
 
+    if (req.plan_only) {
+        const pm = if (vision_enc.plugin_media) |*p| p else return finishVisionRequest(sch, req, "MediaUnsupported");
+        planImageRuns(req, pm) catch |err| {
+            return finishVisionRequest(sch, req, @errorName(err));
+        };
+        return completeVisionRequest(sch, req, .{ .ctx = null });
+    }
+
     var emb_parts = std.ArrayList(mlx.mlx_array).empty;
     defer emb_parts.deinit(req.allocator);
     var cached: usize = 0;
@@ -488,6 +497,22 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
         return;
     };
 
+    completeVisionRequest(sch, req, combined);
+}
+
+// Media hooks are confined to the inference thread, even when only the layout is needed.
+fn planImageRuns(req: *VisionEncodeRequest, pm: *plugin_media.PluginMedia) !void {
+    const budget = mediaPixelBudget(req.model.transformer, pm.parsed);
+    for (req.items, req.item_tokens, req.item_runs) |item, *rows, *run| {
+        var prep = try pm.prepare(pluginInput(item), budget, null);
+        defer prep.deinit();
+        rows.* = prep.item.rows;
+        if (rows.* == 0) return error.MediaUnsupported;
+        run.* = try plugin_media.runOf(req.allocator, pm.hooks, pm.parsed, &prep.item, prep.item.rows, req.model.tokenizer);
+    }
+}
+
+fn completeVisionRequest(sch: *Scheduler, req: *VisionEncodeRequest, combined: mlx.mlx_array) void {
     req.done_mu.lockUncancelable(sch.io);
     defer req.done_mu.unlock(sch.io);
     req.result = combined;
@@ -1504,4 +1529,34 @@ test "liveVisionHeadroom clears stale promise_ledger when no decoding slots are 
     try testing.expectEqual(@as(u64, (36 * 1024 - 32_076) * MiB), room);
     const req_5292 = requiredVisionHeadroomBytes(5_292, true, 3_339_169_792);
     try testing.expect(room >= req_5292);
+}
+
+test "Anthropic count_tokens plans Mistral5 image rows including breaks without the tower" {
+    const t = std.testing;
+    const media = @import("../../plugins/nemochonk/media.zig");
+    var c: @import("../../plugins/nemochonk/config.zig").Config = .{ .vision = .{ .present = true } };
+    var parsed: abi.Parsed = .{ .private = &c };
+    parsed.placeholder_ids.image = 10;
+    const hooks: abi.MediaHooks = .{ .prepare = &media.prepareHook, .placeholder_rows = &media.placeholderRowsHook, .tower = undefined };
+    var pm: plugin_media.PluginMedia = .{ .hooks = &hooks, .parsed = &parsed, .model = undefined, .a = t.allocator };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.transformer = null;
+    lm.tokenizer = null;
+    const pixels: [56 * 56 * 3]u8 = @splat(128);
+    var rows: [1]usize = undefined;
+    var runs = [_][]u32{&.{}};
+    var req: VisionEncodeRequest = .{
+        .model = &lm,
+        .allocator = t.allocator,
+        .items = &.{.{ .image = .{ .width = 56, .height = 56, .pixels = &pixels } }},
+        .item_keys = &.{1},
+        .item_tokens = &rows,
+        .item_runs = &runs,
+        .plan_only = true,
+    };
+    try t.expect(!needsColdTowerLoad(&req));
+    try planImageRuns(&req, &pm);
+    defer t.allocator.free(runs[0]);
+    try t.expectEqual(4, rows[0]);
+    try t.expectEqualSlices(u32, &.{ 10, 10, 12, 10, 10, 13 }, runs[0]);
 }

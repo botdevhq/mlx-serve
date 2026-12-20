@@ -48,7 +48,11 @@ if (!is_hi && !is_lo) {
     return;
 }
 
-const uint le = is_hi ? uint(slot) : (uint(slot) - uint(N_HI));
+const uint local_slot = is_hi ? uint(slot) : (uint(slot) - uint(N_HI));
+const auto le = NC_BG4_EXPERT(local_slot, uint(slot), true);
+#ifdef NC_BG4_RAGGED
+if (n_blk >= le.width) return;
+#endif
 const device T* xb0 = x_rot + size_t(p0 / uint(TOPK)) * uint(K);
 const device T* xb1 = x_rot + size_t(p1 / uint(TOPK)) * uint(K);
 const device T* xb2 = x_rot + size_t(p2 / uint(TOPK)) * uint(K);

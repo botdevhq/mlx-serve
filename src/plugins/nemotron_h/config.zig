@@ -89,6 +89,51 @@ fn hasRadioVision(root: json.Object) bool {
     return std.mem.eql(u8, mt, "radio");
 }
 
+const cascade_name = "Nemotron-Labs-Cascade-3-30B-A3B";
+const chatTemplateFromValue = @import("../../sdk/config/chat_template.zig").chatTemplateFromValue;
+
+fn cascadeSource(dir: *const abi.PackDir, arena: std.mem.Allocator) bool {
+    var buf: [64 * 1024]u8 = undefined;
+    var why: abi.Verdict = .{};
+    const bytes = dir.readFile("_provenance.json", &buf, &why) orelse return false;
+    const meta = json.parseRoot(arena, bytes) catch return false;
+    const source = json.string(json.field(meta, "source_repo")) orelse return false;
+    const name = std.fs.path.basename(source);
+    return std.ascii.eqlIgnoreCase(name, cascade_name) or std.ascii.startsWithIgnoreCase(name, "Cascade-3-30B-A3B");
+}
+
+fn templateFile(dir: *const abi.PackDir, arena: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    const len = dir.fileBytes(name);
+    if (len == 0 or len > 1024 * 1024) return null;
+    const buf = arena.alloc(u8, @intCast(len)) catch return null;
+    var why: abi.Verdict = .{};
+    return dir.readFile(name, buf, &why);
+}
+
+fn packTemplate(dir: *const abi.PackDir, arena: std.mem.Allocator) ?[]const u8 {
+    if (templateFile(dir, arena, "tokenizer_config.json")) |bytes| {
+        if (json.parseRoot(arena, bytes)) |tok| {
+            if (chatTemplateFromValue(tok.get("chat_template"))) |tpl| return tpl;
+        } else |_| {}
+    }
+    return templateFile(dir, arena, "chat_template.jinja");
+}
+
+// Nano and Super also default enable_thinking to true. Require both Cascade-3 markers.
+fn cascade3(dir: *const abi.PackDir, root: json.Object, stub: bool, arena: std.mem.Allocator) bool {
+    if (!std.mem.eql(u8, json.string(json.field(root, "model_type")) orelse "", "nemotron_h")) return false;
+    inline for (.{ "_name_or_path", "name_or_path", "model_id" }) |key| {
+        if (json.string(json.field(root, key))) |id| {
+            if (std.ascii.eqlIgnoreCase(std.fs.path.basename(id), cascade_name)) return true;
+        }
+    }
+    if (!stub and cascadeSource(dir, arena)) return true;
+    const tpl = chatTemplateFromValue(root.get("chat_template")) orelse
+        (if (stub) null else packTemplate(dir, arena)) orelse return false;
+    return std.mem.indexOf(u8, tpl, "render_tool_as_user") != null and
+        std.mem.indexOf(u8, tpl, "truncate_history_thinking") != null;
+}
+
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
     _ = settings_json;
     if (span != null) return unsupported("a layer span (the cluster split)");
@@ -114,6 +159,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     // The RADIO tower is the engine's; its image and video rows splice at `<image>`, a tokenizer id the engine reads.
     const radio = hasRadioVision(root);
     var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode, .moe = c.moe.experts > 0, .exact_resumed = true, .dflash_capture = true, .exact_drafted = true, .images = radio, .video = radio } };
+    if (cascade3(dir, root, stub, arena.allocator())) p.chat.thinking_default = .on;
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,
@@ -348,9 +394,103 @@ test "nemotron_h config: the Nano fixture (compressed-tensors, linear_attention 
 test "nemotron_h config: the omni wrapper's RADIO tower declares images and video for the engine's tower; a bad dt bound fails" {
     var omni: abi.Parsed = .{};
     try testing.expect(parseJson(@embedFile("../../fixtures/model-configs/nemotron_h_super_omni.json"), &omni).isOk());
+    try testing.expectEqual(abi.ThinkingDefault.unset, omni.chat.thinking_default);
     try testing.expect(omni.caps.images and omni.caps.video and omni.placeholder_ids.image == 0);
     freeParsed(&omni);
     var p: abi.Parsed = .{};
     try testing.expectEqual(abi.Verdict.Code.failed, parseJson("{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0.5,0.25]}", &p).code);
     try testing.expect(p.private == null);
+}
+
+test "nemotron_h config: Cascade-3 IDs distinguish packs with shared Nano geometry and generic thinking tags" {
+    const Case = struct { id: []const u8, want: abi.ThinkingDefault = .unset };
+    for ([_]Case{
+        .{ .id = "nvidia/Nemotron-Labs-Cascade-3-30B-A3B", .want = .on },
+        .{ .id = "Nemotron-Labs-Cascade-3-30B-A3B", .want = .on },
+        .{ .id = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B" },
+        .{ .id = "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B" },
+        .{ .id = "other/Nemotron-Labs-Cascade-3-30B-A3B-base" },
+        .{ .id = "" },
+    }) |case| {
+        const js = try std.fmt.allocPrint(testing.allocator,
+            \\{{"model_type":"nemotron_h","_name_or_path":"{s}","hidden_size":2688,"num_hidden_layers":52,
+            \\ "num_attention_heads":32,"num_key_value_heads":2,"n_routed_experts":128,"num_experts_per_tok":6,
+            \\ "chat_template":"{{% if enable_thinking %}}<think>{{% endif %}}"}}
+        , .{case.id});
+        defer testing.allocator.free(js);
+        var p: abi.Parsed = .{};
+        try testing.expect(parseJson(js, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(case.want, p.chat.thinking_default);
+    }
+}
+
+test "nemotron_h config: converted Cascade-3 packs identify the source in provenance" {
+    const Case = struct { source: []const u8, want: abi.ThinkingDefault = .unset };
+    for ([_]Case{
+        .{ .source = "{\"source_repo\":\"nvidia/Nemotron-Labs-Cascade-3-30B-A3B\"}", .want = .on },
+        .{ .source = "{\"source_repo\":\"other/nemotron-labs-CASCADE-3-30b-a3b\"}", .want = .on },
+        .{ .source = "{\"source_repo\":\"botdevhq/Cascade-3-30B-A3B-MLX-24GB\"}", .want = .on },
+        .{ .source = "{\"source_repo\":\"community/cascade-3-30b-a3b\"}", .want = .on },
+        .{ .source = "{\"source_repo\":\"Cascade-3-30B-A3B/unrelated\"}" },
+        .{ .source = "{\"source_repo\":\"other/Nemotron-Labs-Cascade-3-30B-A3B-base\"}" },
+        .{ .source = "{\"source_repo\":\"nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B\"}" },
+        .{ .source = "{\"source_repo\":null}" },
+        .{ .source = "invalid" },
+    }) |case| {
+        const mem: fixture.MemDir = .{ .files = &.{.{ .name = "_provenance.json", .bytes = case.source }} };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, .of("{\"model_type\":\"nemotron_h\"}"), .{}, null, false, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(case.want, p.chat.thinking_default);
+    }
+}
+
+test "nemotron_h config: anonymous Cascade-3 needs both template markers and the exact model type" {
+    const markers = "render_tool_as_user truncate_history_thinking";
+    const Case = struct {
+        cfg: []const u8 = "{\"model_type\":\"nemotron_h\"}",
+        tpl: []const u8 = "",
+        tokenizer: []const u8 = "{}",
+        want: abi.ThinkingDefault = .unset,
+    };
+    for ([_]Case{
+        .{ .tpl = markers, .want = .on },
+        .{ .tpl = "render_tool_as_user" },
+        .{ .tpl = "enable_thinking truncate_history_thinking" },
+        .{ .tpl = markers, .cfg = "{\"model_type\":\"nemotron_h_puzzle\"}" },
+        .{ .tpl = markers, .cfg = "{\"model_type\":\"nemotron_h_omni\",\"llm_config\":{\"model_type\":\"nemotron_h\"}}" },
+        .{ .cfg = "{\"model_type\":\"nemotron_h\",\"chat_template\":\"" ++ markers ++ "\"}", .want = .on },
+        .{ .tokenizer = "{\"chat_template\":\"" ++ markers ++ "\"}", .want = .on },
+        .{ .tokenizer = "{\"chat_template\":[{\"template\":\"" ++ markers ++ "\"},{\"name\":\"default\",\"template\":\"other\"}]}", .tpl = markers },
+        .{ .tokenizer = "{\"chat_template\":\"{% include 'chat_template.jinja' %}\"}", .tpl = markers, .want = .on },
+    }) |case| {
+        const mem: fixture.MemDir = .{ .files = &.{
+            .{ .name = "_provenance.json", .bytes = "invalid" },
+            .{ .name = "tokenizer_config.json", .bytes = case.tokenizer },
+            .{ .name = "chat_template.jinja", .bytes = case.tpl },
+        } };
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&mem.packDir(), .of(case.cfg), .{}, null, false, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(case.want, p.chat.thinking_default);
+    }
+}
+
+test "nemotron_h config: checkpoint thinking stays independent of the plugin default" {
+    for ([_]bool{ true, false }) |on| {
+        const mem: fixture.MemDir = .{ .files = &.{
+            .{ .name = "generation_config.json", .bytes = if (on)
+                "{\"default_chat_template_kwargs\":{\"enable_thinking\":true}}"
+            else
+                "{\"default_chat_template_kwargs\":{\"enable_thinking\":false}}" },
+            .{ .name = "chat_template.jinja", .bytes = if (on) "" else "render_tool_as_user truncate_history_thinking" },
+        } };
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&mem.packDir(), .of("{\"model_type\":\"nemotron_h\"}"), .{}, null, false, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(if (on) abi.Tri.on else .off, p.shell.gen.enable_thinking);
+        try testing.expectEqual(if (on) abi.ThinkingDefault.unset else .on, p.chat.thinking_default);
+    }
 }

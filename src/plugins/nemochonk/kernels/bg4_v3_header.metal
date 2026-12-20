@@ -38,6 +38,34 @@ template <int Rate> constexpr uint nc_bg4_rw_words(uint K) {
     return nc_bg4_sw_words<Rate>(K) + nc_bg4_pw_words<Rate>(K);
 }
 
+// K and N remain activation strides. A ragged slot has a separate
+// reduction length, stream word offset and scale element offset.
+struct nc_bg4_matrix {
+    uint k;
+    size_t words, scales;
+};
+
+#ifdef NC_BG4_RAGGED
+struct nc_bg4_expert {
+    uint width, prefix, local_slot;
+    bool up;
+};
+#define NC_BG4_EXPERT(LE, SLOT, UPWARD) nc_bg4_expert{widths[2u * (SLOT)], widths[2u * (SLOT) + 1u], LE, UPWARD}
+#else
+typedef uint nc_bg4_expert;
+#define NC_BG4_EXPERT(LE, SLOT, UPWARD) (LE)
+#endif
+
+template <int Rate, uint K, uint N>
+inline nc_bg4_matrix nc_bg4_matrix_for(nc_bg4_expert e) {
+#ifdef NC_BG4_RAGGED
+    const size_t words = size_t(e.prefix) * nc_bg4_rw_words<Rate>(e.up ? K : N);
+    return {e.up ? K : e.width, words, e.up ? size_t(e.prefix) : size_t(e.local_slot) * N};
+#else
+    return {K, size_t(e) * N * nc_bg4_rw_words<Rate>(K), size_t(e) * N};
+#endif
+}
+
 template <int Rate>
 inline uint nc_bg4_decode_edge_u32(uint edge, uint fine_bits, uint c0, uint c1) {
     constexpr uint FB    = nc_bg4_fbits<Rate>();
@@ -56,10 +84,10 @@ inline uint nc_bg4_decode_edge_u32(uint edge, uint fine_bits, uint c0, uint c1) 
 // Carries prev_w across sub-blocks s = 0..(K/64 - 1); bit-exact with nc_bg4_decode_at for all 5 rates.
 template <int Rate, uint K, typename RowPtr, typename Half4DstPtr>
 inline void nc_bg4_decode_half64_sub(RowPtr rp, thread uint& prev_w, uint s, uint kq, uint c0, uint c1,
-                                     Half4DstPtr dst) {
+                                     Half4DstPtr dst, uint k = K) {
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
-    constexpr uint SW  = nc_bg4_sw_words<Rate>(K);
+    const uint SW = nc_bg4_sw_words<Rate>(k);
     uint4 fw = uint4(0u);
     if (FB == 1u) {
         const uint2 f2 = nc_bg4_ld_u2(rp + SW, s);
@@ -225,10 +253,10 @@ inline uint nc_bg4_dec6(nc_bg4_block6 b) {
 }
 
 template <int Rate, uint K, uint Lanes, typename RowPtr>
-inline nc_bg4_block6 nc_bg4_load6(RowPtr row, uint s, uint thr, uint base, thread uint& carry) {
+inline nc_bg4_block6 nc_bg4_load6(RowPtr row, uint s, uint thr, uint base, thread uint& carry, uint k = K) {
     constexpr uint FB = nc_bg4_fbits<Rate>();
-    constexpr uint SW = nc_bg4_sw_words<Rate>(K);
-    const bool active = (K % (64u * Lanes) == 0u) || s < K / 64u;
+    const uint SW = nc_bg4_sw_words<Rate>(k);
+    const bool active = (k % (64u * Lanes) == 0u) || s < k / 64u;
     // Odd blocks start four bytes off an eight-byte boundary.
     const uint w2 = active ? row[3u * s + 2u] : 0u;
     const uint up = simd_shuffle_up(w2, 1u);
@@ -250,9 +278,9 @@ inline nc_bg4_block6 nc_bg4_load6(RowPtr row, uint s, uint thr, uint base, threa
 // Each QMM thread writes eight groups. Rebase the upper 48 bits and their
 // preceding byte so both halves share the same eight compile-time shifts.
 template <int Rate, uint K, typename RowPtr>
-inline nc_bg4_block6 nc_bg4_half6(RowPtr row, uint prev, uint s, uint hi) {
+inline nc_bg4_block6 nc_bg4_half6(RowPtr row, uint prev, uint s, uint hi, uint k = K) {
     constexpr uint FB = nc_bg4_fbits<Rate>();
-    constexpr uint SW = nc_bg4_sw_words<Rate>(K);
+    const uint SW = nc_bg4_sw_words<Rate>(k);
     const uint w0 = row[3u * s], w1 = row[3u * s + 1u], w2 = row[3u * s + 2u];
     nc_bg4_block6 b;
     b.coarse = hi ? uint4(w1 >> 16u, (w1 << 16u) | (w2 >> 16u), w2 << 16u, 0u)
@@ -286,20 +314,22 @@ inline float2 nc_bg4_finish6(float2 v, float2 scale) {
 
 template <int Rate, uint K, uint N, uint M, uint Lanes, bool Pair,
           typename StreamPtr, typename ScalePtr, typename XPtr>
-inline nc_bg4_acc6 nc_bg4_dot6(StreamPtr stream, ScalePtr srow, uint expert, uint n,
+inline nc_bg4_acc6 nc_bg4_dot6(StreamPtr stream, ScalePtr srow, nc_bg4_expert expert, uint n,
                                uint thr, uint base, XPtr x0, XPtr x1, XPtr x2, XPtr x3) {
-    constexpr uint RW = nc_bg4_rw_words<Rate>(K);
-    const size_t row = size_t(expert) * N + n;
-    const auto r0 = stream + row * RW;
+    const nc_bg4_matrix mat = nc_bg4_matrix_for<Rate, K, N>(expert);
+    const uint k = mat.k;
+    const uint RW = nc_bg4_rw_words<Rate>(k);
+    const size_t row = mat.scales + n;
+    const auto r0 = stream + mat.words + size_t(n) * RW;
     uint carry0 = 0u, carry1 = 0u;
     nc_bg4_acc6 out = { float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f) };
     #pragma clang loop unroll(disable)
-    for (uint step = 0u; step < K / 64u; step += Lanes) {
+    for (uint step = 0u; step < k / 64u; step += Lanes) {
         const uint s = step + thr;
-        const nc_bg4_block6 a = nc_bg4_load6<Rate, K, Lanes>(r0, s, thr, base, carry0);
+        const nc_bg4_block6 a = nc_bg4_load6<Rate, K, Lanes>(r0, s, thr, base, carry0, k);
         nc_bg4_block6 b = a;
-        if (Pair) b = nc_bg4_load6<Rate, K, Lanes>(r0 + RW, s, thr, base, carry1);
-        if (K % (64u * Lanes) != 0u && s >= K / 64u) continue;
+        if (Pair) b = nc_bg4_load6<Rate, K, Lanes>(r0 + RW, s, thr, base, carry1, k);
+        if (k % (64u * Lanes) != 0u && s >= k / 64u) continue;
         // Consume each decoded pair immediately, sharing it across up to four tokens.
         #define NC_BG4_MAC6(X, A) { \
             const float4 v = nc_bg4_ld4(X + off); \
@@ -333,9 +363,9 @@ inline nc_bg4_acc6 nc_bg4_dot6(StreamPtr stream, ScalePtr srow, uint expert, uin
 // Decode 32 contiguous weights (1 row per thread, 2 threads per row: hi_half in {0, 1}) for KSC=4
 // sub-block s into 8 contiguous half4 slots using compile-time phase constants.
 template <int Rate, uint K, typename RowPtr, typename Half4DstPtr>
-inline void nc_bg4_decode_half32_sub(RowPtr rp, thread uint& prev_w, uint s, uint hi_half, Half4DstPtr dst) {
+inline void nc_bg4_decode_half32_sub(RowPtr rp, thread uint& prev_w, uint s, uint hi_half, Half4DstPtr dst, uint k = K) {
     if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u) {
-        const nc_bg4_block6 b = nc_bg4_half6<Rate, K>(rp, prev_w, s, hi_half);
+        const nc_bg4_block6 b = nc_bg4_half6<Rate, K>(rp, prev_w, s, hi_half, k);
         prev_w = rp[3u * s + 2u];
         #define NC_BG4_HALF6(G) dst[G] = half4(as_type<char4>(nc_bg4_dec6<Rate, G>(b)));
         NC_BG4_HALF6(0u) NC_BG4_HALF6(1u) NC_BG4_HALF6(2u) NC_BG4_HALF6(3u)
@@ -344,7 +374,7 @@ inline void nc_bg4_decode_half32_sub(RowPtr rp, thread uint& prev_w, uint s, uin
         return;
     }
     constexpr uint FB = nc_bg4_fbits<Rate>();
-    constexpr uint SW = nc_bg4_sw_words<Rate>(K);
+    const uint SW = nc_bg4_sw_words<Rate>(k);
     const uint2 cw = nc_bg4_ld_u2(rp, s);
     const uint cur_w = hi_half ? cw.y : cw.x;
     const uint prv_w = hi_half ? cw.x : prev_w;
@@ -419,17 +449,19 @@ inline void nc_bg4_wpl_word8_m(uint cw0, uint prev0, uint fw0a, uint fw0b,
 
 // Subgroup width is nc_bg4_sub_lanes<Rate, K>() for both single and shared experts.
 template <int Rate, uint K, uint N, typename T, typename StreamPtr, typename ScalePtr, typename XPtr>
-inline float2 nc_bg4_dot2_wpl_sub(StreamPtr stream, ScalePtr srow, uint expert, uint n,
+inline float2 nc_bg4_dot2_wpl_sub(StreamPtr stream, ScalePtr srow, nc_bg4_expert expert, uint n,
                                   uint thrN, uint lane_base, XPtr x_row) {
     if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
         return nc_bg4_dot6<Rate, K, N, 1u, nc_bg4_sub_lanes<Rate, K>(), true>(
             stream, srow, expert, n, thrN, lane_base, x_row, x_row, x_row, x_row).a;
     }
     constexpr uint FB = nc_bg4_fbits<Rate>();
-    constexpr uint SW = nc_bg4_sw_words<Rate>(K);
-    constexpr uint RW = nc_bg4_rw_words<Rate>(K);
-    const size_t row0 = size_t(expert) * N + n;
-    const auto r0 = stream + row0 * RW;
+    const nc_bg4_matrix mat = nc_bg4_matrix_for<Rate, K, N>(expert);
+    const uint k = mat.k;
+    const uint SW = nc_bg4_sw_words<Rate>(k);
+    const uint RW = nc_bg4_rw_words<Rate>(k);
+    const size_t row0 = mat.scales + n;
+    const auto r0 = stream + mat.words + size_t(n) * RW;
     const auto f0 = r0 + SW;
     const auto r1 = r0 + RW;
     const auto f1 = r1 + SW;
@@ -465,7 +497,7 @@ inline float2 nc_bg4_dot2_wpl_sub(StreamPtr stream, ScalePtr srow, uint expert, 
 }
 
 template <int Rate, uint K, uint N, uint M, typename T, typename StreamPtr, typename ScalePtr, typename XPtr>
-inline void nc_bg4_dot2_m_wpl_sub(StreamPtr stream, ScalePtr srow, uint expert, uint n0,
+inline void nc_bg4_dot2_m_wpl_sub(StreamPtr stream, ScalePtr srow, nc_bg4_expert expert, uint n0,
                                   uint thrN, uint lane_base,
                                   XPtr x_base0, XPtr x_base1,
                                   XPtr x_base2, XPtr x_base3,
@@ -481,10 +513,12 @@ inline void nc_bg4_dot2_m_wpl_sub(StreamPtr stream, ScalePtr srow, uint expert, 
         return;
     }
     constexpr uint FB = nc_bg4_fbits<Rate>();
-    constexpr uint SW = nc_bg4_sw_words<Rate>(K);
-    constexpr uint RW = nc_bg4_rw_words<Rate>(K);
-    const size_t row0 = size_t(expert) * N + n0;
-    const auto r0 = stream + row0 * RW;
+    const nc_bg4_matrix mat = nc_bg4_matrix_for<Rate, K, N>(expert);
+    const uint k = mat.k;
+    const uint SW = nc_bg4_sw_words<Rate>(k);
+    const uint RW = nc_bg4_rw_words<Rate>(k);
+    const size_t row0 = mat.scales + n0;
+    const auto r0 = stream + mat.words + size_t(n0) * RW;
     const auto f0 = r0 + SW;
     const auto r1 = r0 + RW;
     const auto f1 = r1 + SW;
@@ -526,7 +560,7 @@ inline void nc_bg4_dot2_m_wpl_sub(StreamPtr stream, ScalePtr srow, uint expert, 
 
 template <int Rate, uint K, uint N, typename T, typename StreamPtr, typename ScalePtr>
 inline float nc_bg4_dot1(StreamPtr stream, ScalePtr srow,
-                         uint expert, uint n, uint lane, const device T* x_row) {
+                         nc_bg4_expert expert, uint n, uint lane, const device T* x_row) {
     if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
         return nc_bg4_dot6<Rate, K, N, 1u, 32u, false>(
             stream, srow, expert, n, lane, 0u, x_row, x_row, x_row, x_row).a.x;
@@ -534,10 +568,12 @@ inline float nc_bg4_dot1(StreamPtr stream, ScalePtr srow,
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
     constexpr uint W   = 8u + KSC;
-    constexpr uint SW  = nc_bg4_sw_words<Rate>(K);
-    constexpr uint RW  = nc_bg4_rw_words<Rate>(K);
-    const size_t row = size_t(expert) * N + n;
-    const auto r0 = stream + row * RW;
+    const nc_bg4_matrix mat = nc_bg4_matrix_for<Rate, K, N>(expert);
+    const uint k = mat.k;
+    const uint SW = nc_bg4_sw_words<Rate>(k);
+    const uint RW = nc_bg4_rw_words<Rate>(k);
+    const size_t row = mat.scales + n;
+    const auto r0 = stream + mat.words + size_t(n) * RW;
     const auto f0 = r0 + SW;
     const device vec<T, 4>* xv = (const device vec<T, 4>*)x_row + lane;
 
@@ -557,7 +593,7 @@ inline float nc_bg4_dot1(StreamPtr stream, ScalePtr srow,
             const bool hi_lanes = (lane >= 8u);
             uint prev_carry = 0u;
             #pragma clang loop unroll_count(2)
-            for (uint g = 0u; g < K / 128u; ++g) {
+            for (uint g = 0u; g < k / 128u; ++g) {
                 const uint cw = r0[g * 4u + wi_l];
                 const uint sh_prev = simd_shuffle(cw, prev_lane);
                 const uint p0 = hi_lanes ? sh_prev : prev_carry;
@@ -572,7 +608,7 @@ inline float nc_bg4_dot1(StreamPtr stream, ScalePtr srow,
             const bool hi_lanes = (wi_l != 0u);
             uint prev_carry = 0u;
             #pragma clang loop unroll_count(2)
-            for (uint g = 0u; g < K / 128u; ++g) {
+            for (uint g = 0u; g < k / 128u; ++g) {
                 const uint cw = r0[g * 6u + wi_l];
                 const uint sh_prev = simd_shuffle(cw, prev_lane);
                 const uint p0 = hi_lanes ? sh_prev : prev_carry;
@@ -594,7 +630,7 @@ inline float nc_bg4_dot1(StreamPtr stream, ScalePtr srow,
 // Paired 2-row dot product sharing x_row across adjacent output rows n and n + 1.
 template <int Rate, uint K, uint N, typename T, bool UseWpl4 = true, typename StreamPtr, typename ScalePtr>
 inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
-                          uint expert, uint n, uint lane, const device T* x_row) {
+                          nc_bg4_expert expert, uint n, uint lane, const device T* x_row) {
     if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u && (K & 255u) == 0u) {
         return nc_bg4_dot6<Rate, K, N, 1u, 32u, true>(
             stream, srow, expert, n, lane, 0u, x_row, x_row, x_row, x_row).a;
@@ -602,10 +638,12 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
     constexpr uint W   = 8u + KSC;
-    constexpr uint SW  = nc_bg4_sw_words<Rate>(K);
-    constexpr uint RW  = nc_bg4_rw_words<Rate>(K);
-    const size_t row0 = size_t(expert) * N + n;
-    const auto r0 = stream + row0 * RW;
+    const nc_bg4_matrix mat = nc_bg4_matrix_for<Rate, K, N>(expert);
+    const uint k = mat.k;
+    const uint SW = nc_bg4_sw_words<Rate>(k);
+    const uint RW = nc_bg4_rw_words<Rate>(k);
+    const size_t row0 = mat.scales + n;
+    const auto r0 = stream + mat.words + size_t(n) * RW;
     const auto f0 = r0 + SW;
     const auto r1 = r0 + RW;
     const auto f1 = r1 + SW;
@@ -622,7 +660,7 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
         const uint c1_l = NC_BG4_C1[lane & 3u];
         const uint fword_l  = (FB == 1u) ? (lane >> 3u) : (lane >> 2u);
         const uint fshift_l = (FB == 1u) ? (lane & 7u)  : ((lane & 3u) << 1u);
-        if (UseWpl4 && KSC == 4u && (K & 1023u) == 0u) {
+        if (UseWpl4 && KSC == 4u && (k & 1023u) == 0u) {
             uint carry0 = 0u, carry1 = 0u;
             for (uint s = 0u; s < SW; s += 32u) {
                 const uint wi = s + lane;
@@ -651,7 +689,7 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
             const bool hi_lanes = (lane >= 8u);
             uint carry0 = 0u, carry1 = 0u;
             #pragma clang loop unroll_count(2)
-            for (uint g = 0u; g < K / 128u; ++g) {
+            for (uint g = 0u; g < k / 128u; ++g) {
                 const uint cidx = g * 4u + wi_l;
                 const uint fidx = g * (4u * FB) + fword_l;
                 const uint cw0 = r0[cidx];
@@ -659,8 +697,10 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
                 const uint fw0 = (FB == 0u) ? 0u : f0[fidx];
                 const uint fw1 = (FB == 0u) ? 0u : f1[fidx];
                 const float4 x_val = float4(xv[g * 32u]);
-                const uint p0 = hi_lanes ? simd_shuffle(cw0, prev_lane) : carry0;
-                const uint p1 = hi_lanes ? simd_shuffle(cw1, prev_lane) : carry1;
+                const uint sh0 = simd_shuffle(cw0, prev_lane);
+                const uint sh1 = simd_shuffle(cw1, prev_lane);
+                const uint p0 = hi_lanes ? sh0 : carry0;
+                const uint p1 = hi_lanes ? sh1 : carry1;
                 carry0 = simd_shuffle(cw0, 24u);
                 carry1 = simd_shuffle(cw1, 24u);
                 const uint q0 = nc_bg4_decode_hot<Rate>(cw0, p0, rshift_l, lshift_l, need_prev, fw0, fshift_l, c0_l, c1_l);
@@ -673,7 +713,7 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
             const bool hi_lanes = (wi_l != 0u);
             uint carry0 = 0u, carry1 = 0u;
             #pragma clang loop unroll_count(2)
-            for (uint g = 0u; g < K / 128u; ++g) {
+            for (uint g = 0u; g < k / 128u; ++g) {
                 const uint cidx = g * 6u + wi_l;
                 const uint fidx = g * (4u * FB) + fword_l;
                 const uint cw0 = r0[cidx];
@@ -681,8 +721,10 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
                 const uint fw0 = (FB == 0u) ? 0u : f0[fidx];
                 const uint fw1 = (FB == 0u) ? 0u : f1[fidx];
                 const float4 x_val = float4(xv[g * 32u]);
-                const uint p0 = hi_lanes ? simd_shuffle(cw0, prev_lane) : carry0;
-                const uint p1 = hi_lanes ? simd_shuffle(cw1, prev_lane) : carry1;
+                const uint sh0 = simd_shuffle(cw0, prev_lane);
+                const uint sh1 = simd_shuffle(cw1, prev_lane);
+                const uint p0 = hi_lanes ? sh0 : carry0;
+                const uint p1 = hi_lanes ? sh1 : carry1;
                 carry0 = simd_shuffle(cw0, 31u);
                 carry1 = simd_shuffle(cw1, 31u);
                 const uint q0 = nc_bg4_decode_hot<Rate>(cw0, p0, rshift_l, lshift_l, need_prev, fw0, fshift_l, c0_l, c1_l);
@@ -709,7 +751,7 @@ inline float2 nc_bg4_dot2(StreamPtr stream, ScalePtr srow,
 // Uses explicit scalar registers (zero thread-local array spills, zero branches inside K loop).
 template <int Rate, uint K, uint N, uint M, typename T, typename StreamPtr, typename ScalePtr>
 inline void nc_bg4_dot2_m(StreamPtr stream, ScalePtr srow,
-                          uint expert, uint n0, uint lane,
+                          nc_bg4_expert expert, uint n0, uint lane,
                           const device T* x_base0,
                           const device T* x_base1,
                           const device T* x_base2,
@@ -728,10 +770,12 @@ inline void nc_bg4_dot2_m(StreamPtr stream, ScalePtr srow,
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
     constexpr uint W   = 8u + KSC;
-    constexpr uint SW  = nc_bg4_sw_words<Rate>(K);
-    constexpr uint RW  = nc_bg4_rw_words<Rate>(K);
-    const size_t row0 = size_t(expert) * N + n0;
-    const auto r0 = stream + row0 * RW;
+    const nc_bg4_matrix mat = nc_bg4_matrix_for<Rate, K, N>(expert);
+    const uint k = mat.k;
+    const uint SW = nc_bg4_sw_words<Rate>(k);
+    const uint RW = nc_bg4_rw_words<Rate>(k);
+    const size_t row0 = mat.scales + n0;
+    const auto r0 = stream + mat.words + size_t(n0) * RW;
     const auto f0 = r0 + SW;
     const auto r1 = r0 + RW;
     const auto f1 = r1 + SW;
@@ -756,7 +800,7 @@ inline void nc_bg4_dot2_m(StreamPtr stream, ScalePtr srow,
         const uint c1_l = NC_BG4_C1[lane & 3u];
         const uint fword_l  = (FB == 1u) ? (lane >> 3u) : (lane >> 2u);
         const uint fshift_l = (FB == 1u) ? (lane & 7u)  : ((lane & 3u) << 1u);
-        if (KSC == 4u && (K & 1023u) == 0u) {
+        if (KSC == 4u && (k & 1023u) == 0u) {
             uint carry0 = 0u, carry1 = 0u;
             for (uint s = 0u; s < SW; s += 32u) {
                 const uint wi = s + lane;
@@ -786,15 +830,17 @@ inline void nc_bg4_dot2_m(StreamPtr stream, ScalePtr srow,
             const bool hi_lanes = (lane >= 8u);
             uint carry0 = 0u, carry1 = 0u;
             #pragma clang loop unroll_count(2)
-            for (uint g = 0u; g < K / 128u; ++g) {
+            for (uint g = 0u; g < k / 128u; ++g) {
                 const uint cidx = g * 4u + wi_l;
                 const uint fidx = g * (4u * FB) + fword_l;
                 const uint cw0 = r0[cidx];
                 const uint cw1 = r1[cidx];
                 const uint fw0 = (FB == 0u) ? 0u : f0[fidx];
                 const uint fw1 = (FB == 0u) ? 0u : f1[fidx];
-                const uint p0 = hi_lanes ? simd_shuffle(cw0, prev_lane) : carry0;
-                const uint p1 = hi_lanes ? simd_shuffle(cw1, prev_lane) : carry1;
+                const uint sh0 = simd_shuffle(cw0, prev_lane);
+                const uint sh1 = simd_shuffle(cw1, prev_lane);
+                const uint p0 = hi_lanes ? sh0 : carry0;
+                const uint p1 = hi_lanes ? sh1 : carry1;
                 carry0 = simd_shuffle(cw0, 24u);
                 carry1 = simd_shuffle(cw1, 24u);
                 const float4 z0 = float4(as_type<char4>(nc_bg4_decode_hot<Rate>(cw0, p0, rshift_l, lshift_l, need_prev, fw0, fshift_l, c0_l, c1_l)));
@@ -818,15 +864,17 @@ inline void nc_bg4_dot2_m(StreamPtr stream, ScalePtr srow,
             const bool hi_lanes = (wi_l != 0u);
             uint carry0 = 0u, carry1 = 0u;
             #pragma clang loop unroll_count(2)
-            for (uint g = 0u; g < K / 128u; ++g) {
+            for (uint g = 0u; g < k / 128u; ++g) {
                 const uint cidx = g * 6u + wi_l;
                 const uint fidx = g * (4u * FB) + fword_l;
                 const uint cw0 = r0[cidx];
                 const uint cw1 = r1[cidx];
                 const uint fw0 = (FB == 0u) ? 0u : f0[fidx];
                 const uint fw1 = (FB == 0u) ? 0u : f1[fidx];
-                const uint p0 = hi_lanes ? simd_shuffle(cw0, prev_lane) : carry0;
-                const uint p1 = hi_lanes ? simd_shuffle(cw1, prev_lane) : carry1;
+                const uint sh0 = simd_shuffle(cw0, prev_lane);
+                const uint sh1 = simd_shuffle(cw1, prev_lane);
+                const uint p0 = hi_lanes ? sh0 : carry0;
+                const uint p1 = hi_lanes ? sh1 : carry1;
                 carry0 = simd_shuffle(cw0, 31u);
                 carry1 = simd_shuffle(cw1, 31u);
                 const float4 z0 = float4(as_type<char4>(nc_bg4_decode_hot<Rate>(cw0, p0, rshift_l, lshift_l, need_prev, fw0, fshift_l, c0_l, c1_l)));

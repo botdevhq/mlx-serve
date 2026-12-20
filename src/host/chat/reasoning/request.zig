@@ -381,7 +381,8 @@ fn parseReasoningEffort(root: std.json.ObjectMap, default_budget: i32) ?Reasonin
 /// must not drift on what "low" means. A word reaches the template and never caps thinking (other engines cut no
 /// thought for it): only a number someone set, `default_budget`, does.
 pub fn reasoningEffortFromWord(word: []const u8, default_budget: i32) ReasoningEffort {
-    return .{ .enable = !std.mem.eql(u8, word, "none"), .budget = default_budget, .effort = word };
+    const disabled = std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "off");
+    return .{ .enable = !disabled, .budget = default_budget, .effort = if (disabled) "none" else word };
 }
 
 /// Anthropic `output_config` — the 2026 spelling Claude Code sends: `effort`
@@ -605,6 +606,9 @@ test "reasoningEffortFromWord: none disables, words budget exactly like the Open
     const off = reasoningEffortFromWord("none", -1);
     try std.testing.expect(!off.enable);
     try std.testing.expectEqualStrings("none", off.effort.?);
+    const alias = reasoningEffortFromWord("off", -1);
+    try std.testing.expect(!alias.enable);
+    try std.testing.expectEqualStrings("none", alias.effort.?);
     // A word enables thinking and keeps the launch budget: it never caps thinking.
     const low = reasoningEffortFromWord("low", -1);
     try std.testing.expect(low.enable);

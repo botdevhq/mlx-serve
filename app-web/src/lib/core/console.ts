@@ -85,6 +85,11 @@ const apiReference = [
   },
   {
     method: "POST",
+    path: "/v1/messages/count_tokens",
+    description: N("Count input tokens for a Messages request"),
+  },
+  {
+    method: "POST",
     path: "/api/chat",
     description: N(
       "Ollama chat \u00b7 NDJSON stream (default on) \u00b7 tool calls \u00b7 images \u00b7 think",

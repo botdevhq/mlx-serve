@@ -18,11 +18,11 @@ Mistral 5 builds (48 GB, 64 GB, 96 to 128 GB, and 256 GB+) now serve `POST /v1/m
 - **Live verification:** passed `tests/test_mistral5_anthropic.py --vision` (JSON + SSE, thinking, tool replay, omitted-thinking `max_tokens=256` check, and Pixtral vision) on both Apple M4 Pro (Nano 95B 48 GB and 64 GB) and Apple M5 Ultra (Nano 95B 48 GB and Flash 422B), with `0` leaked tokens, `0` HTTP `503`s, `0` swapouts, and `0` Metal errors.
 - **Byte-identical default behavior:** with default settings, `botdev.10` produces byte-identical logprobs across all `1,536` lockbox probe rows on Nano 95B (48 GB and 64 GB) and `7/7` identical serial greedy outputs compared to `botdev.9`, with unchanged throughput.
 
-### Experimental opt-in kernel switches (both OFF by default)
+### Kernel switches
 
-`botdev.10` also includes two opt-in experimental switches kept off by default while hardware qualification continues across M1 to M5 chips:
+Both switches default to off in `botdev.10`. In `botdev.11`, BG4 KSC6 defaults to auto.
 
-- `MLX_SERVE_BG4_KSC6_FAST=1`: enables six-bit-phase `BG4v3` kernels (rates `15`, `25`, `35`). On Nano 95B 48 GB it speeds up M4 Pro (`+5%` to `+17%`) and M5 Ultra (`+4%` to `+6%`), while Flash 422B widths see `-5.3%` at `c=1`; floating-point summation order differs from the stock path. Kept off by default pending shape-based gating.
+- `MLX_SERVE_BG4_KSC6_FAST` controls six-bit-phase `BG4v3` kernels (rates `15`, `25`, `35`). Auto selects fast for ragged layers (Flash 422B R35). Dense layers use fast when `L <= 1024` and `U <= 4096` (Nano 95B). Wider dense layers (Flash 422B v2) use legacy. The load log reports the mode, source, widths and ragged flag. Set `1`, `yes`, `true` or `on` to force fast, or `0`, `no`, `false` or `off` to force legacy. Values ignore case. The paths sum floating-point terms in different orders.
 - `MLX_SERVE_NEMOCHONK_MXFP8_QMV=1`: tries SDK QMV for 3- and 4-row NAX MXFP8 trunk shapes. Can also engage during 3- or 4-token hybrid prefix-cache prefill chunks (not only 3- or 4-stream decode), so single-stream outputs can differ when enabled. Kept off by default.
 
 ## What was new in `v26.12.4-botdev.9` (code commit `1a433c2e`)

@@ -268,6 +268,40 @@ pub fn mediaRunTokens(items: []const MediaItem, config: *const model_mod.ModelCo
     return total;
 }
 
+/// Use the decoded grid and the same wrappers, tile boundaries and image ordinals as generation.
+pub fn imageRunTokens(a: std.mem.Allocator, items: []const MediaItem, cfg: *const model_mod.ModelConfig) !usize {
+    const vp = @import("prepare.zig").visionPreprocFromConfig(cfg);
+    var run: std.ArrayList(u32) = .empty;
+    defer run.deinit(a);
+    var total: usize = 0;
+    for (items, 0..) |item, i| {
+        if (item != .image) return error.MediaUnsupported;
+        var rows: usize = 0;
+        for (item.image) |img| {
+            rows += switch (vp.mode) {
+                .minicpm, .lfm2 => 0, // appendMediaRun lays out each tile itself.
+                .qwen, .muse, .glm => (img.grid_h / vp.merge) * (img.grid_w / vp.merge),
+                .dsv41 => @import("../../plugins/deepseek_v41/vision.zig").spanTokens((img.grid_h + vp.merge - 1) / vp.merge, (img.grid_w + vp.merge - 1) / vp.merge),
+                .radio, .gemma_budget, .gemma => blk: {
+                    const side = if (cfg.is_gemma4_unified)
+                        (if (cfg.vision_model_patch_size > 0) cfg.vision_model_patch_size else 48)
+                    else if (vp.mode == .gemma)
+                        cfg.vision_patch_size * cfg.vision_pooling_kernel
+                    else
+                        vp.patch * vp.merge;
+                    if (side == 0) return error.MediaUnsupported;
+                    break :blk ((img.height + side - 1) / side) * ((img.width + side - 1) / side);
+                },
+                .plugin_rgb => return error.MediaUnsupported,
+            };
+        }
+        run.clearRetainingCapacity();
+        try appendMediaRun(a, &run, item, rows, i, cfg);
+        total += run.items.len;
+    }
+    return total;
+}
+
 /// Qwen's template renders the `<|vision_start|>`/`<|vision_end|>` wrap
 /// itself; every other tower's run carries its own open/close tokens.
 fn appendMediaRun(allocator: std.mem.Allocator, ids: *std.ArrayList(u32), item: MediaItem, n: usize, images_before: usize, config: *const model_mod.ModelConfig) !void {
@@ -564,5 +598,17 @@ test "vectorized placeholder count, match, and expand agree with scalar across 1
         try testing.expectEqual(text_len * 2 + 4, out.ids.len);
         try testing.expectEqual(@as(u32, @intCast(text_len)), out.media[0].start);
         try testing.expectEqualSlices(u32, &.{ 9, 9, 9, 9 }, out.ids[text_len..][0..4]);
+    }
+}
+
+test "Anthropic count_tokens matches native image expansion with and without wrappers" {
+    const images = [_]chat_mod.ImageData{.{ .pixels = "", .width = 96, .height = 144, .grid_h = 4, .grid_w = 6 }};
+    const items = [_]MediaItem{.{ .image = &images }};
+    for ([_]bool{ false, true }) |qwen| {
+        const cfg: model_mod.ModelConfig = .{ .qwen_vision = qwen, .qv_merge = 2, .image_token_id = 9, .boi_token_id = 8, .eoi_token_id = 10 };
+        const out = try expandMediaPlaceholders(testing.allocator, &.{9}, &items, &.{6}, &.{1}, &cfg);
+        defer testing.allocator.free(out.ids);
+        defer testing.allocator.free(out.media);
+        try testing.expectEqual(out.ids.len, try imageRunTokens(testing.allocator, &items, &cfg));
     }
 }

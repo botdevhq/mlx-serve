@@ -10,6 +10,6 @@ if (lane == 0)
       const float h = metal::max(float(bfloat(acc[j])), 0.0f);
       y[size_t(r) * N + row0 + j] = bfloat(h * h);
     } else {
-      y[size_t(r) * N + row0 + j] = bfloat(acc[j]);
+      y[size_t(r) * N + row0 + j] = Y(acc[j]);
     }
   }

@@ -3,8 +3,9 @@
 // Reads each shared expert's w2 weights ONCE across live <= BM tokens routed to that expert.
 // Grid: (((N + 7) / 8) * 128, pairs, 1), Threadgroup: (128, 1, 1) (4 SGs), 0 B TG mem. Universal M1-M5+ safe.
 
-const device uint* group = groups + threadgroup_position_in_grid.y * uint(BM + 2);
-const uint live = group[1];
+// Small group tables are in the constant address space.
+const uint gb = threadgroup_position_in_grid.y * uint(BM + 2);
+const uint live = groups[gb + 1u];
 if (live == 0u) return;
 
 const uint lane = thread_index_in_simdgroup;
@@ -12,7 +13,7 @@ const uint sg = simdgroup_index_in_threadgroup;
 const uint n0 = (threadgroup_position_in_grid.x * 4u + sg) * 2u;
 if (n0 >= uint(N)) return;
 
-const int slot = int(group[0]);
+const int slot = int(groups[gb]);
 const bool is_hi = (slot >= 0 && uint(slot) < uint(N_HI));
 const bool is_lo = (slot >= 0 && !is_hi && uint(slot) < uint(N_HI + N_LO));
 const bool has_n1 = (n0 + 1u < uint(N));
@@ -20,7 +21,7 @@ const bool has_n1 = (n0 + 1u < uint(N));
 if (!is_hi && !is_lo) {
     if (lane == 0u) {
         for (uint j = 0u; j < live; ++j) {
-            const size_t base = size_t(group[2u + j]) * uint(N) + n0;
+            const size_t base = size_t(groups[gb + 2u + j]) * uint(N) + n0;
             y[base] = T(0);
             if (has_n1) y[base + 1u] = T(0);
         }
@@ -28,8 +29,9 @@ if (!is_hi && !is_lo) {
     return;
 }
 
-const uint le = is_hi ? uint(slot) : (uint(slot) - uint(N_HI));
-const uint p0 = group[2];
+const uint local_slot = is_hi ? uint(slot) : (uint(slot) - uint(N_HI));
+const auto le = NC_BG4_EXPERT(local_slot, uint(slot), false);
+const uint p0 = groups[gb + 2u];
 
 if (live == 1u) {
     const device T* xb0 = act_rot + size_t(p0) * uint(K);
@@ -56,9 +58,9 @@ if (live == 1u) {
     return;
 }
 
-const uint p1 = group[3];
-const uint p2 = (live > 2u) ? group[4] : p0;
-const uint p3 = (live > 3u) ? group[5] : p0;
+const uint p1 = groups[gb + 3u];
+const uint p2 = (live > 2u) ? groups[gb + 4u] : p0;
+const uint p3 = (live > 3u) ? groups[gb + 5u] : p0;
 const device T* xb0 = act_rot + size_t(p0) * uint(K);
 const device T* xb1 = act_rot + size_t(p1) * uint(K);
 const device T* xb2 = act_rot + size_t(p2) * uint(K);
@@ -103,7 +105,7 @@ if (has_n1) {
     }
 } else {
     for (uint j = 0u; j < live; ++j) {
-        const uint p = group[2u + j];
+        const uint p = groups[gb + 2u + j];
         const device T* xbj = act_rot + size_t(p) * uint(K);
         float val;
         if (N_LO == 0 || is_hi) {

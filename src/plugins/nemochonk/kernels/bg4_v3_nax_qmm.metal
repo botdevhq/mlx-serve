@@ -25,8 +25,13 @@ if (expert >= nbank[0]) {
     return;
 }
 
-constexpr int Kg = K / 128;
-constexpr uint RW = nc_bg4_rw_words<RATE>(uint(K));
+const auto le = NC_BG4_EXPERT(expert, uint(SLOT_BASE) + expert, UP != 0);
+#ifdef NC_BG4_RAGGED
+if (le.up && uint(ns_tg) >= le.width) return;
+#endif
+const nc_bg4_matrix mat = nc_bg4_matrix_for<RATE, uint(K), uint(N)>(le);
+const uint RW = nc_bg4_rw_words<RATE>(mat.k);
+const int Kg = int(mat.k / 128u);
 constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
     32, 32, 128, false, true, false,
     mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -40,8 +45,8 @@ const int ns_sg = ns_tg + int(sg_n) * 32;
 const int fm = int(((lane >> 4) & 1) * 4 + ((lane >> 1) & 3));
 const uint kq_c = (lane & 1u) + 2u * ((lane >> 3) & 1u);
 const int nb = ns_sg + int(kq_c) * 4;
-const size_t first = size_t(expert) * uint(cols);
-const device uint* base_s = stream + first * RW;
+const size_t first = mat.scales;
+const device uint* base_s = stream + mat.words;
 const uint kq_u = tid & 3u;
 const uint r_base = tid >> 2u;
 const uint c0_u = NC_BG4_C0[kq_u];
@@ -64,15 +69,15 @@ if constexpr (PAIRED == 0) {
     const device uint* rp0 = base_s + rc0 * RW;
     const device uint* rp1 = base_s + rc1 * RW;
     uint prev0 = 0u, prev1 = 0u;
-    nc_bg4_decode_block_g<RATE, uint(K)>(rp0, prev0, 0u, kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[0][r_base][0]) + kq_u);
-    nc_bg4_decode_block_g<RATE, uint(K)>(rp1, prev1, 0u, kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[0][r_base + 32u][0]) + kq_u);
+    nc_bg4_decode_block_g<RATE, uint(K)>(rp0, prev0, 0u, kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[0][r_base][0]) + kq_u, mat.k);
+    nc_bg4_decode_block_g<RATE, uint(K)>(rp1, prev1, 0u, kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[0][r_base + 32u][0]) + kq_u, mat.k);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int g = 0; g < Kg; ++g) {
         const int cur = g & 1;
         const int nxt = cur ^ 1;
         if (g + 1 < Kg) {
-            nc_bg4_decode_block_g<RATE, uint(K)>(rp0, prev0, uint(g + 1), kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[nxt][r_base][0]) + kq_u);
-            nc_bg4_decode_block_g<RATE, uint(K)>(rp1, prev1, uint(g + 1), kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[nxt][r_base + 32u][0]) + kq_u);
+            nc_bg4_decode_block_g<RATE, uint(K)>(rp0, prev0, uint(g + 1), kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[nxt][r_base][0]) + kq_u, mat.k);
+            nc_bg4_decode_block_g<RATE, uint(K)>(rp1, prev1, uint(g + 1), kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[nxt][r_base + 32u][0]) + kq_u, mat.k);
         }
         if (act0) {
             tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline> B(&tg_w[cur][0][0], dextents<int, 2>(128, 64));
@@ -92,7 +97,7 @@ if constexpr (PAIRED == 0) {
     uint prev[4] = { 0u, 0u, 0u, 0u };
     #pragma clang loop unroll(full)
     for (uint u = 0u; u < 4u; ++u) {
-        nc_bg4_decode_block_g<RATE, uint(K)>(rp[u], prev[u], 0u, kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[0][r_base + u * 16u][0]) + kq_u);
+        nc_bg4_decode_block_g<RATE, uint(K)>(rp[u], prev[u], 0u, kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[0][r_base + u * 16u][0]) + kq_u, mat.k);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int g = 0; g < Kg; ++g) {
@@ -101,7 +106,7 @@ if constexpr (PAIRED == 0) {
         if (g + 1 < Kg) {
             #pragma clang loop unroll(full)
             for (uint u = 0u; u < 4u; ++u) {
-                nc_bg4_decode_block_g<RATE, uint(K)>(rp[u], prev[u], uint(g + 1), kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[nxt][r_base + u * 16u][0]) + kq_u);
+                nc_bg4_decode_block_g<RATE, uint(K)>(rp[u], prev[u], uint(g + 1), kq_u, c0_u, c1_u, ((threadgroup uint32_t*)&tg_w[nxt][r_base + u * 16u][0]) + kq_u, mat.k);
             }
         }
         if (act0) {

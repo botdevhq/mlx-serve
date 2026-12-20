@@ -21,11 +21,11 @@ inline uint nc_bg4_decode_edge_fast(uint edge, uint fine_bits, uint c0, uint c1)
 
 template <int Rate, uint K, typename RowPtr, typename DstPtr>
 inline void nc_bg4_decode_block_g(RowPtr rp, thread uint& prev_w, uint g, uint kq, uint c0, uint c1,
-                                  DstPtr dst) {
+                                  DstPtr dst, uint k = K) {
     if (NC_BG4_FAST6 && nc_bg4_ksc<Rate>() == 6u) {
         const uint s = 2u * g + (kq >> 1u);
         const uint prev = kq < 2u ? prev_w : rp[6u * g + 2u];
-        const nc_bg4_block6 b = nc_bg4_half6<Rate, K>(rp, prev, s, kq & 1u);
+        const nc_bg4_block6 b = nc_bg4_half6<Rate, K>(rp, prev, s, kq & 1u, k);
         prev_w = rp[6u * g + 5u];
         // The caller already offset dst by kq. Each thread now writes eight consecutive groups.
         dst += 7u * kq;
@@ -37,7 +37,9 @@ inline void nc_bg4_decode_block_g(RowPtr rp, thread uint& prev_w, uint g, uint k
     }
     constexpr uint KSC = nc_bg4_ksc<Rate>();
     constexpr uint FB  = nc_bg4_fbits<Rate>();
-    constexpr uint SW  = nc_bg4_sw_words<Rate>(K);
+    const uint SW = nc_bg4_sw_words<Rate>(k);
+    // The loader requires u % 256 == 0 for every ragged expert and L % 256 == 0.
+    // Thus K (L or max u) and runtime k have the same even /128 parity for both fine planes.
     uint4 fw0 = uint4(0u), fw1 = uint4(0u);
     if constexpr (FB == 1u) {
         if constexpr (KSC == 4u || (((K / 128u) & 1u) == 0u)) {
