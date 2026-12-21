@@ -1,10 +1,21 @@
-# botdevhq/mlx-serve (`v26.12.4-botdev.10`)
+# botdevhq/mlx-serve (`v26.12.4-botdev.12`)
 
-`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 (`nemochonk`): 32 Metal kernels (19 native + 13 `BG4v3` compressed), the Tekken v15 tokenizer, native reasoning and tool-call parsing, 3-step MTP, lazy-loaded Pixtral vision, and, new in `botdev.10`, native Anthropic Messages API (`/v1/messages`) support for Claude Code (including streaming, thinking, tool calls, and images). It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, FITQ 1.0, and the `v2` and `v3` (`BG4v3`) compressed formats.
+`botdevhq` fork of [`ddalcu/mlx-serve`](https://github.com/ddalcu/mlx-serve), based on upstream `80260274`. It adds Mistral 5 (`nemochonk`): 32 Metal kernels (19 native + 13 `BG4v3` compressed), the Tekken v15 tokenizer, native reasoning and tool-call parsing, 3-step MTP, lazy-loaded Pixtral vision, native Anthropic Messages API (`/v1/messages`) support for Claude Code, and universal Apple Silicon (M1 through M5) Metal kernels for compressed Qwen4 MoE builds. It also keeps the earlier DeepSeek-V4.1 work: faster multi-stream decoding, bit-exact 512 GB Lossless kernels, and the `v2` and `v3` (`BG4v3`) compressed formats.
 
 Setup guide, client setup for `pi`, Claude Code, Cursor, Cline, and Open WebUI ([`bot.dev/local#connect`](https://bot.dev/local#connect)), 660-run prompt study, and 1-line installer: **[`https://bot.dev/local`](https://bot.dev/local)** · **[DeepSeek Prompt Guide](https://bot.dev/local/deepseek-prompting)**. Previous `v26.11.4` fork history is preserved on branch [`v26.11.4-botdev`](https://github.com/botdevhq/mlx-serve/tree/v26.11.4-botdev) and tag `v26.11.4-botdev.5`.
 
-## What is new in `v26.12.4-botdev.10`
+## What is new in `v26.12.4-botdev.12`
+
+Prebuilt bundle: `mlx-serve-v26.12.4-botdev.12-darwin-arm64.tar.gz`, `108,658,186` bytes, SHA-256 `5b63469d5617e5f62dedd62d2354a375528e90b44cd6b48209afa2edcd54b561`. It is published at [`botdevhq/mlx-serve-releases`](https://huggingface.co/botdevhq/mlx-serve-releases) and installed by `botdev-local` `v0.2.5`.
+
+- **M1 and M2 Mistral 5 long-prompt fix (Issues #4, #5, and #6):** Replaced all 10 `simdgroup_barrier(mem_flags::mem_threadgroup)` calls in `gdp_wy_prep.metal` and `gdp_wy_scan.metal` with uniform `threadgroup_barrier(mem_flags::mem_threadgroup)` so per-simdgroup scratch is ordered cleanly on Apple7 (M1) and Apple8 (M2) GPUs. Added a 64-chunk (`seq = 512`) repeatability and parity test, verified offline against Apple M1 (`g13`) and M2 (`g14`) Metal toolchain targets (Metal 3.1 and 4.1), and smoke-tested live on M4 Pro and M5 Ultra on multi-chunk long prompts.
+- **Universal M1 to M5 Qwen4 compressed MoE Metal kernels:** Added coalesced 8-lane decode, tuned grouped-routing threshold (`rows >= 6`), bank-conflict-free prefill tiles, register-shuffle Hadamard transforms, and shared per-stage kernel caching for compressed Qwen4 builds. On Apple M4 Pro, this lifts 4K decode from 57 to 58 tok/s up to 65 to 70 tok/s (+14% to +21%, up to 102 tok/s with MTP) and 13K cold prefill from 528 to 539 tok/s up to 601 to 611 tok/s (+13% to +14%).
+
+## What was new in `v26.12.4-botdev.11`
+
+Prebuilt bundle: `mlx-serve-v26.12.4-botdev.11-darwin-arm64.tar.gz`, SHA-256 `a1b8142fa8096701ae3358bf8227991d3a622a8fa0430f6d8926e7c7d9d43c34`. Added direct FP32 quantized output head, auto-fast trellis kernels, per-expert lossless compaction support for Mistral 5 Flash 422B, `/v1/messages` `count_tokens` and disabled-thinking polish, and Cascade-3 thinking support.
+
+## What was new in `v26.12.4-botdev.10`
 
 Prebuilt bundle: `mlx-serve-v26.12.4-botdev.10-darwin-arm64.tar.gz`, `107,717,573` bytes, SHA-256 `3333dcf89a29cef4eea476df5ede49a92789cff3f88431322fb5d9c28426f015`. It is published at [`botdevhq/mlx-serve-releases`](https://huggingface.co/botdevhq/mlx-serve-releases) and installed by `botdev-local` `v0.2.1`.
 

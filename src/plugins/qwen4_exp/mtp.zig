@@ -289,7 +289,7 @@ fn requantizeDenseMtpHead(allocator: std.mem.Allocator, config: ModelConfig, wei
 }
 
 /// Load the qwen4_exp MTP head when the pack ships `mtp.*` (null otherwise).
-pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !?Qwen4Mtp {
+pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream, bg4: *@import("trunk.zig").Bg4) !?Qwen4Mtp {
     const mtp_prefix = headPrefix(weights) orelse return null;
     var mcfg = config;
     // The head's experts stay whole on a tensor-parallel rank 0 (`distributed.headOnly`).
@@ -331,6 +331,8 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
             }
         }
     }
+    // Install BG4 handles after the dense-head requantizer has finished.
+    try bg4.prepare(allocator, weights, &mcfg, s);
     const ml = try initMoeLayers(allocator, mcfg, weights, name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer owned.deinit(allocator);

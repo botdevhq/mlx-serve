@@ -172,6 +172,8 @@ pub const Config = struct {
 
     /// The pack's index names n-gram shards beside the weights (oMLX, ModelOpt) instead of `ngram_table.bin`.
     embedded_ngram: bool = false,
+    /// Index hint for preflight. Actual BG4 selection uses each layer's metadata.
+    bg4_experts: bool = false,
     /// `ngram_table.file`: the n-gram table's file in the pack (an `exl3_ngram_trellis` table); none: `ngram_table.bin`.
     ngram_file: [ngram_file_max]u8 = @splat(0),
     ngram_file_len: u8 = 0,
@@ -739,21 +741,25 @@ fn applyProcessor(c: *Config, dir: *const abi.PackDir, buf: []u8) void {
     c.mv_max_image_tokens = tokens orelse 4096;
 }
 
-/// Whether the index names n-gram shards (the table rides in the weights instead of `ngram_table.bin`).
-fn indexNamesNgramShards(dir: *const abi.PackDir) bool {
-    const buf = std.heap.page_allocator.alloc(u8, 64 << 20) catch return false;
+/// Read both residency hints in one pass over the existing shard index.
+fn inspectIndex(c: *Config, dir: *const abi.PackDir) void {
+    const buf = std.heap.page_allocator.alloc(u8, 64 << 20) catch return;
     defer std.heap.page_allocator.free(buf);
     var why: abi.Verdict = .{};
-    const bytes = dir.readFile("model.safetensors.index.json", buf, &why) orelse return false;
+    const bytes = dir.readFile("model.safetensors.index.json", buf, &why) orelse return;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return false;
-    if (v != .object) return false;
-    const wm = v.object.get("weight_map") orelse return false;
-    if (wm != .object) return false;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return;
+    if (v != .object) return;
+    const wm = v.object.get("weight_map") orelse return;
+    if (wm != .object) return;
     var it = wm.object.iterator();
-    while (it.next()) |e| if (ple_table.embeddedTensorName(e.key_ptr.*)) return true;
-    return false;
+    while (it.next()) |e| {
+        const name = e.key_ptr.*;
+        if (ple_table.embeddedTensorName(name)) c.embedded_ngram = true;
+        if (std.mem.endsWith(u8, name, ".mlp.switch_mlp.bg4_meta")) c.bg4_experts = true;
+        if (c.embedded_ngram and c.bg4_experts) break;
+    }
 }
 
 // ── the table's parse ──
@@ -782,7 +788,7 @@ pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, s
     if (c.gen_top_k == null) c.gen_top_k = 20;
     if (c.gen_top_p == null) c.gen_top_p = 0.95;
     if (c.qwen_vision) applyProcessor(c, dir, buf);
-    c.embedded_ngram = indexNamesNgramShards(dir);
+    inspectIndex(c, dir);
 }
 
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
@@ -945,6 +951,17 @@ pub const tiny_text =
     \\ "make_ngram_vocab_size_divisible_by":8,"split_ngram_parts":2,"indexer_n_heads":2,"indexer_head_dim":16,
     \\ "indexer_budget":8,"indexer_compress_ratio":4,"eos_token_id":1,"max_position_embeddings":4096}
 ;
+
+test "qwen4_exp config: either text prefix signals BG4 before loading weights" {
+    inline for (.{ "model", "language_model.model" }) |prefix| {
+        const index = "{\"weight_map\":{\"" ++ prefix ++ ".layers.3.mlp.switch_mlp.bg4_meta\":\"a.safetensors\"}}";
+        const mem: fixture.MemDir = .{ .files = &.{.{ .name = "model.safetensors.index.json", .bytes = index }} };
+        const dir = mem.packDir();
+        var c: Config = .{};
+        inspectIndex(&c, &dir);
+        try testing.expect(c.bg4_experts and !c.embedded_ngram);
+    }
+}
 
 test "qwen4_exp config: claims Qwen3.8-Flash-Next, Qwen4 and Qwen4-MoE in both spellings, nothing else" {
     const none: fixture.MemDir = .{ .files = &.{} };

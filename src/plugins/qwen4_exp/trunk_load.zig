@@ -89,7 +89,18 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
     const ext: ?*outside_mod.Outside = if (opts.ctx) |ctx| try outside_mod.Outside.open(a, ctx, weights, s) else null;
     errdefer if (ext) |o| o.destroy();
     defer if (ext) |o| o.load.close();
-    try bindOutside(ext, config, weights, opts, s);
+    var bg4 = @import("trunk.zig").Bg4{};
+    errdefer bg4.deinit(a);
+    try bg4.prepare(a, weights, config, s);
+    const bg4_count = bg4.layers.count();
+    var bind_opts = opts;
+    var bind_config = config.*;
+    // The native routed banks need no external expert format handler.
+    if (bg4_count != 0 and ext == null) {
+        bind_opts.expert_quant = false;
+        bind_config.expert_quant = false;
+    }
+    try bindOutside(ext, config, weights, bind_opts, s);
 
     // Dense tables (float dtype) carry no scales; bias-less quant modes carry no biases.
     const bias_mandatory = config.quant_bits > 0 and config.quant_mode.hasBiases();
@@ -152,17 +163,13 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         } else log.info("[lm-head] mxfp8 declined: the head is {s}\n", .{if (lm_head_s.ctx != null) "already quantized" else "the embedding"});
     }
 
-    const ml = try initMoeLayers(a, config.*, weights, &name_buf, s);
+    const ml = try initMoeLayers(a, bind_config, weights, &name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .fromOwnedSlice(ml.owned_bf16);
     errdefer {
         for (owned.items) |arr| _ = mlx.mlx_array_free(arr);
         owned.deinit(a);
     }
     errdefer a.free(ml.moe_layers);
-    if (unservedLayout(config, ml.moe_layers)) |what| {
-        log.err("[qwen4] this pack carries {s}, which the trunk does not run\n", .{what});
-        return error.Qwen4UnservedLayout;
-    }
     // The layers' recurrent state lives on each slot; the binder's template entries are not kept.
     for (ml.ssm_entries) |*e| {
         _ = mlx.mlx_array_free(e.conv_state);
@@ -170,7 +177,13 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         ssmFreeQsaState(e);
     }
     a.free(ml.ssm_entries);
+    if (unservedLayout(config, ml.moe_layers)) |what| {
+        log.err("[qwen4] this pack carries {s}, which the trunk does not run\n", .{what});
+        return error.Qwen4UnservedLayout;
+    }
+    try bg4.checkBound(ml.moe_layers, bg4_count);
     if (ext) |o| for (ml.moe_layers, 0..) |*lw, li| if (lw.mlp == .moe) {
+        if (bg4.lookup(lw.mlp.moe.switch_gate_w) != null) continue;
         var bb: [160]u8 = undefined;
         _ = try o.bindBanks(try std.fmt.bufPrint(&bb, "{s}.layers.{d}.mlp.switch_mlp", .{ prefix, li }), &lw.mlp.moe, config.hidden_size, config.moe_intermediate_size);
     };
@@ -236,6 +249,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
             if (lw.hc_mlp) |*hw| weights_util.appendStructArrays(layer_vec, hw);
             if (lw.ple) |*pw| weights_util.appendStructArrays(layer_vec, pw);
             weights_util.appendHybridMlpWeights(layer_vec, &lw.mlp);
+            if (lw.mlp == .moe) {
+                if (bg4.lookup(lw.mlp.moe.switch_gate_w)) |b| try b.appendArrays(layer_vec);
+            }
             switch (lw.attn) {
                 .full => |fa| weights_util.appendFullAttnWeights(layer_vec, &fa),
                 .linear => |la| weights_util.appendLinearAttnWeights(layer_vec, &la),
@@ -281,14 +297,28 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         }
     }
     // A pipeline split's head would read the last layer's stream, which lives on the worker.
-    var head = if (config.dist_span != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
+    var head = if (config.dist_span != null) null else try loadQwen4Mtp(a, bind_config, weights, &name_buf, s, &bg4);
     errdefer if (head) |*h| h.deinit(a);
+    if (head) |*h| {
+        try bg4.checkBound(&[_]MoeLayerWeights{h.layer}, bg4.layers.count() - bg4_count);
+        if (h.layer.mlp == .moe) {
+            if (bg4.lookup(h.layer.mlp.moe.switch_gate_w)) |b| {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try b.appendArrays(vec);
+                try mlx.check(mlx.mlx_eval(vec));
+            }
+        }
+    }
     if (ext) |o| {
-        if (head) |*h| if (h.layer.mlp == .moe) {
+        if (head) |*h| if (h.layer.mlp == .moe and bg4.lookup(h.layer.mlp.moe.switch_gate_w) == null) {
             var bb: [160]u8 = undefined;
             _ = try o.bindBanks(try std.fmt.bufPrint(&bb, "{s}.layers.0.mlp.switch_mlp", .{headPrefix(weights).?}), &h.layer.mlp.moe, 0, 0);
         };
         try o.load.eval();
+    }
+    if (bg4.layers.count() != 0) {
+        log.info("[qwen4] BG4v3 routed layers={d} payload_bytes={d}\n", .{ bg4.layers.count(), bg4.payloadBytes() });
     }
     if (st.table) |t| {
         log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, mmapped), PLE at layer {d}, QSA budget {d}/{d}\n", .{ t.rows, t.dim, t.bits, config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
@@ -312,7 +342,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         break :blk if (sh.len == 2) sh[0] else 0;
     };
     // An outside plugin's pack keeps only a nominal affine block: no affine cost profile is its.
-    const calibrated = ext == null and mtp_nax_profile.mtpNaxCalibratedModelFrom(config, head_n) and config.quant_group_size == 64 and config.quant_mode == .affine;
+    const calibrated = bg4_count == 0 and ext == null and mtp_nax_profile.mtpNaxCalibratedModelFrom(config, head_n) and config.quant_group_size == 64 and config.quant_mode == .affine;
     const uniform_bits = config.quant_bits == 4 or config.quant_bits == 6 or config.quant_bits == 8;
     return .{
         .config = config.*,
@@ -341,6 +371,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .mtp_uniform_affine_trunk = calibrated and uniform_bits and mtp_nax_profile.mtpNaxUniformAffineTrunkFrom(config, ml.moe_layers),
         .mtp_oqe_affine_trunk = calibrated and config.quant_bits == 4 and mtp_nax_profile.mtpNaxOqeAffineTrunkFrom(config, ml.moe_layers),
         .outside = ext,
+        .bg4 = bg4,
     };
 }
 

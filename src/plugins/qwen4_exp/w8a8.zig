@@ -27,6 +27,9 @@ pub fn requested(c: *const Config, settings: []const u8) Mode {
         if (!parsed.value.accel or !parsed.value.int8_prefill) return .off;
         mode = parsed.value.qwen4_w8a8 orelse mode;
     }
+    // The routed BG4 banks never materialize a W8A8 copy. Decline
+    // before preflight adds the expert copies to the shard bytes.
+    if (mode == .experts and c.bg4_experts) return .off;
     return if (mode != .off and w8.nax()) mode else .off;
 }
 
@@ -93,6 +96,7 @@ pub const Bank = struct {
 
     pub fn init(t: *const Trunk, mode: Mode) !Bank {
         if (mode == .off) return .{};
+        if (mode == .experts and t.bg4.layers.count() != 0) return error.UnsupportedW8a8Layout;
         if (t.moe_layers.len != 40 or t.dist_tp != null or t.dist_peer != null or !mlx.streamIsGpu(t.s)) return error.UnsupportedW8a8Layout;
         const a = t.allocator;
         const s = t.s;

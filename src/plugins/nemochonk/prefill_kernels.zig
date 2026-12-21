@@ -783,6 +783,69 @@ test "nemochonk prefill_kernels: WY GDP matches sequential recurrence on Nano sh
     }
 }
 
+test "nemochonk prefill_kernels: WY GDP multi-chunk long sequence is repeatable and matches sequential" {
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const nk = @import("kernels.zig");
+    var prng = std.Random.DefaultPrng.init(0x5a17_0006);
+    const rnd = prng.random();
+
+    const seq: c_int = 512;
+    const h: c_int = 4;
+    const q = try randArray(rnd, &.{ 1, seq, h, 128 }, .bfloat16, -1.5, 1.5, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try randArray(rnd, &.{ 1, seq, h, 3, 128 }, .bfloat16, -1.5, 1.5, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try randArray(rnd, &.{ 1, seq, h, 3, 64 }, .bfloat16, -1.5, 1.5, s);
+    defer _ = mlx.mlx_array_free(v);
+    const dec = try randArray(rnd, &.{ 1, seq, h }, .bfloat16, -2.0, 2.0, s);
+    defer _ = mlx.mlx_array_free(dec);
+    const bet = try randArray(rnd, &.{ 1, seq, h, 3 }, .bfloat16, -2.0, 2.0, s);
+    defer _ = mlx.mlx_array_free(bet);
+    const a_log = try randArray(rnd, &.{h}, .float32, -1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(a_log);
+    const dt_bias = try randArray(rnd, &.{h}, .float32, -1.0, 1.0, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const st_in = try randArray(rnd, &.{ 1, h, 64, 128 }, .float32, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(st_in);
+
+    const ref = try nk.gdpRecurrenceSequential(s, .{
+        .q = q,
+        .k = k,
+        .v = v,
+        .decay = dec,
+        .beta_logits = bet,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .state_in = st_in,
+        .has_lower_bound = true,
+        .lower_bound = -20.0,
+    }, 1, seq, h, 128, 3, 64, .bfloat16);
+    defer {
+        _ = mlx.mlx_array_free(ref.o);
+        _ = mlx.mlx_array_free(ref.state);
+    }
+
+    const wy0 = (try gdpWyPrefill(s, q, k, v, dec, bet, a_log, dt_bias, st_in, true, -20.0)).?;
+    defer {
+        _ = mlx.mlx_array_free(wy0.o);
+        _ = mlx.mlx_array_free(wy0.state);
+    }
+    try std.testing.expect((try maxAbsDiff(wy0.o, ref.o, s)) < 1e-2);
+    try std.testing.expect((try maxAbsDiff(wy0.state, ref.state, s)) < 1e-3);
+
+    // Repeat to catch Apple7/Apple8 threadgroup scratch visibility races across chunks.
+    for (0..3) |_| {
+        const wy = (try gdpWyPrefill(s, q, k, v, dec, bet, a_log, dt_bias, st_in, true, -20.0)).?;
+        defer {
+            _ = mlx.mlx_array_free(wy.o);
+            _ = mlx.mlx_array_free(wy.state);
+        }
+        try std.testing.expectEqual(@as(f32, 0.0), try maxAbsDiff(wy.o, wy0.o, s));
+        try std.testing.expectEqual(@as(f32, 0.0), try maxAbsDiff(wy.state, wy0.state, s));
+    }
+}
+
 test "nemochonk prefill_kernels: fused DSA indexer and split-K sparse MQA match exact references" {
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s) or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;

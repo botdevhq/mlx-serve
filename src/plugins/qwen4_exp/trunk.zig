@@ -26,7 +26,10 @@ const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
 
+pub const Bg4 = @import("bg4_v3_moe.zig").Backend(mlx);
+
 pub const Trunk = struct {
+    bg4: Bg4 = .{},
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
     config: model.ModelConfig,
     s: mlx.mlx_stream,
@@ -383,6 +386,7 @@ pub const Trunk = struct {
     }
 
     pub fn deinit(self: *Trunk) void {
+        self.bg4.deinit(self.allocator);
         self.w8a8.deinit(self.allocator);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));

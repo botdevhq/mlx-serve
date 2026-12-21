@@ -15,6 +15,22 @@ const prefillTransientReserve = bills.prefillTransientReserve;
 const resolvePrefillChunk = @import("../../engines/mlx/admission/prefill_chunk.zig").resolvePrefillChunk;
 const verify_qmm_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
 
+/// The driver supplies the actual shard bytes, including every BG4 stream,
+/// scale, map, sign and metadata tensor. Sign views share this storage.
+/// Only materialized accelerator copies are additional resident weights.
+pub fn residentWeights(shards: u64, copies: u64) u64 {
+    return shards +| copies;
+}
+
+test "qwen4_exp bill: mixed BG4 shard payload is resident exactly once" {
+    const bg4 = @import("bg4_v3_moe.zig");
+    const m = try bg4.validateMeta(&.{ 3001, 0, 0, 1, 1, 35, 30, 25, 20, 256, 256, 1 }, 0, .{ .d = 256, .inter = 256, .experts = 2, .top = 2 });
+    // U32 stream strides 28/24 and 20/16 words, four F16 scale arrays.
+    const payload = 48 + 8 + 2 * 256 * 4 + 4 * (512 * (28 + 20) + 256 * (24 + 16)) + 2 * (512 + 256) * 2;
+    try std.testing.expectEqual(payload, m.bytes());
+    try std.testing.expectEqual(payload + 1024, residentWeights(m.bytes() + 1024, 0));
+}
+
 /// Bytes per (query, key) the QSA prefill holds for ONE live layer past the
 /// indexer budget: the `[S, kv]` bool mask, its additive copy for the sdpa
 /// arm, and the f32 indexer scores over kv/4 blocks (4 bytes/block = 1/key).

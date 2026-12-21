@@ -343,18 +343,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // Decode MoE-internals profiler (diag decode-profile, S==1 only).
     const moe_prof = decodeProfileEnabled() and mlx.getShape(expert_x)[1] == 1;
     var mclk: ProfClock = if (moe_prof) ProfClock.init() else undefined;
-    // Per-expert-weight params: mixed-precision MoE checkpoints vary bits
-    // (and, with non-affine modes, group size + mode) per weight — resolve
-    // each individually. gate/up consume the hidden dim; down consumes the
-    // expert intermediate dim.
-    const gate_qp = self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x));
-    const up_qp = self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x));
-    // down consumes what gate emits: its rows, not the config's width (a tensor-parallel rank's trunk holds half,
-    // the MTP head every row).
-    const gsh = mlx.getShape(mw.switch_gate_w);
-    const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
-    const down_qp = self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
-
     const router_logits = if (router_override) |given| blk: {
         var owned = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&owned, given));
@@ -412,6 +400,25 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         _ = mlx.mlx_array_free(norm_scores);
         norm_scores = uni;
     }
+
+    // BG4 consumes the router's scores directly, before the stock dtype
+    // conversion. Its down kernel already reduces K and returns x's dtype.
+    if (self.bg4.lookup(mw.switch_gate_w)) |bank| {
+        const y = try bank.forward(expert_x, inds, norm_scores, self.s);
+        return finishRouted(self, y, expert_x, mw, skip_shared, shared_down, routed.gate_logit);
+    }
+
+    // Per-expert-weight params: mixed-precision MoE checkpoints vary bits
+    // (and, with non-affine modes, group size + mode) per weight. Resolve
+    // each individually. gate/up consume the hidden dim; down consumes the
+    // expert intermediate dim.
+    const gate_qp = self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x));
+    const up_qp = self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x));
+    // down consumes what gate emits: its rows, not the config's width (a tensor-parallel rank's trunk holds half,
+    // the MTP head every row).
+    const gsh = mlx.getShape(mw.switch_gate_w);
+    const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
+    const down_qp = self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
 
     // The group-limited chain deliberately hands its weights back in f32
     // (a bf16 round trip after routed_scaling_factor costs real accuracy),
@@ -883,14 +890,21 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         try mlx.check(mlx.mlx_sum_axis(&expert_sum, weighted, -2, false, self.s)); // [B, S, hidden]
     }
 
-    if (skip_shared or shared_fused) return expert_sum;
+    return finishRouted(self, expert_sum, expert_x, mw, skip_shared or shared_fused, shared_down, routed.gate_logit);
+}
+
+/// Takes ownership of the reduced routed result. All bank formats use the
+/// same shared expert, including the router's optional folded gate logit.
+fn finishRouted(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.mlx_array, mw: *const MoeMlpWeights, skip_shared: bool, shared_down: ?mlx.mlx_array, gate_logit: mlx.mlx_array) !mlx.mlx_array {
+    if (skip_shared) return expert_sum;
 
     if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return expert_sum;
     defer _ = mlx.mlx_array_free(expert_sum);
     if (shared_down) |sd| {
         var gl3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(gl3);
-        try mlx.check(mlx.mlx_reshape(&gl3, routed.gate_logit, &.{ B, S, 1 }, 3, self.s));
+        const shape = mlx.getShape(expert_x);
+        try mlx.check(mlx.mlx_reshape(&gl3, gate_logit, &.{ shape[0], shape[1], 1 }, 3, self.s));
         return self.moeSharedGateTail(expert_sum, gl3, sd);
     }
     return self.moeAddGatedShared(expert_sum, expert_x, mw, null);

@@ -620,7 +620,7 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 /// An n-gram table embedded in the shards is read from disk per lookup: never resident.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
-    out.* = shards +| prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
+    out.* = bill_mod.residentWeights(shards, prompt_int8.resident(prompt_int8.requested(c, settings.slice())));
     if (!c.embedded_ngram) return .ok;
     var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
     defer mc.deinit(gpa);
@@ -834,6 +834,10 @@ test "qwen4 W8A8 retains packed weights and honors accelerator refusal in the re
         try t.expect(residentBytes(&p, .{}, .of(settings), 137, &bytes).isOk());
         try t.expectEqual(137, bytes);
     }
+    c.bg4_experts = true;
+    try t.expect(residentBytes(&p, .{}, .of("{\"qwen4_w8a8\":\"experts\"}"), 137, &bytes).isOk());
+    try t.expectEqual(137, bytes);
+    c.bg4_experts = false;
     w8.nax_override = false;
     try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
     try t.expectEqual(137, bytes);

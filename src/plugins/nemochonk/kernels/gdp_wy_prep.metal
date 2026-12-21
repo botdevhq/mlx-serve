@@ -137,21 +137,18 @@ for (uint idx = tid; idx < uint(M * M); idx += 128u) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-if (sg == 0u) {
-    for (int i = 1; i < M; ++i) {
-        float val = 0.0f;
-        if (int(lane) < i) {
-            val = tg_A[i][lane];
-            for (int k = int(lane) + 1; k < i; ++k) {
-                val = metal::fma(tg_A[i][k], tg_A[k][lane], val);
-            }
+for (int i = 1; i < M; ++i) {
+    float val = 0.0f;
+    if (sg == 0u && int(lane) < i) {
+        val = tg_A[i][lane];
+        for (int k = int(lane) + 1; k < i; ++k) {
+            val = metal::fma(tg_A[i][k], tg_A[k][lane], val);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (int(lane) < i) tg_A[i][lane] = -val;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && int(lane) < i) tg_A[i][lane] = -val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
 
 for (uint idx = tid; idx < uint(M * M); idx += 128u) {
     const int i = int(idx) / M;
@@ -160,27 +157,31 @@ for (uint idx = tid; idx < uint(M * M); idx += 128u) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (int tile = int(sg); tile < NM * NK; tile += 4) {
+constexpr int W_ITERS = (NM * NK + 3) / 4;
+for (int it = 0; it < W_ITERS; ++it) {
+    const int tile = it * 4 + int(sg);
+    const bool active = (tile < NM * NK);
     const int ti = tile / NK;
     const int tk = tile % NK;
-    metal::simdgroup_float8x8 acc = metal::simdgroup_float8x8(0.0f);
-    for (int mm = 0; mm <= ti; ++mm) {
-        metal::simdgroup_float8x8 a, bmat;
-        metal::simdgroup_load(a, &tg_B[ti * 8][mm * 8], uint64_t(M), ulong2(0, 0), false);
-        metal::simdgroup_load(bmat, &tg_K[mm * 8][tk * 8], uint64_t(DK), ulong2(0, 0), false);
-        metal::simdgroup_multiply_accumulate(acc, a, bmat, acc);
+    if (active) {
+        metal::simdgroup_float8x8 acc = metal::simdgroup_float8x8(0.0f);
+        for (int mm = 0; mm <= ti; ++mm) {
+            metal::simdgroup_float8x8 a, bmat;
+            metal::simdgroup_load(a, &tg_B[ti * 8][mm * 8], uint64_t(M), ulong2(0, 0), false);
+            metal::simdgroup_load(bmat, &tg_K[mm * 8][tk * 8], uint64_t(DK), ulong2(0, 0), false);
+            metal::simdgroup_multiply_accumulate(acc, a, bmat, acc);
+        }
+        metal::simdgroup_store(acc, &tg_out[sg][0], 8ul);
     }
-    metal::simdgroup_store(acc, &tg_out[sg][0], 8ul);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane < 16u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active && lane < 16u) {
         const uint r = lane >> 1u;
         const uint c4 = (lane & 1u) * 4u;
         const uint64_t w_row = (ch_idx * uint64_t(M) + uint64_t(ti * 8 + int(r))) * uint64_t(DK) + uint64_t(tk * 8) + c4;
         *((device half4*)(W_out + w_row)) = half4(*((const threadgroup float4*)(&tg_out[sg][r * 8u + c4])));
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
 
 for (uint idx = tid; idx < uint(M * M); idx += 128u) {
     const int i = int(idx) / M;
@@ -240,7 +241,10 @@ if (int(sg) < NM) {
         metal::simdgroup_multiply_accumulate(acc, qm, kt, acc);
     }
     metal::simdgroup_store(acc, &tg_out[sg][0], 8ul);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (int(sg) < NM) {
+    const int tj = int(sg);
     for (uint idx = lane; idx < 64u; idx += 32u) {
         const int t_loc = int(idx >> 3u);
         const int j = tj * 8 + int(idx & 7u);

@@ -70,10 +70,10 @@ for (int c_idx = 0; c_idx < NC; ++c_idx) {
             metal::simdgroup_multiply_accumulate(sw, S[kk], wf, sw);
         }
         metal::simdgroup_store(sw, &tg_buf[sg][0], 8ul);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         tg_buf[sg][r0_l * 8u + c0_l] = U_ch[uint64_t(mm * 8 + int(c0_l)) * uint64_t(DV) + uint64_t(v0 + r0_l)] - tg_buf[sg][r0_l * 8u + c0_l];
         tg_buf[sg][r1_l * 8u + c1_l] = U_ch[uint64_t(mm * 8 + int(c1_l)) * uint64_t(DV) + uint64_t(v0 + r1_l)] - tg_buf[sg][r1_l * 8u + c1_l];
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         metal::simdgroup_load(U_new[mm], &tg_buf[sg][0], 8ul);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -98,7 +98,7 @@ for (int c_idx = 0; c_idx < NC; ++c_idx) {
         metal::simdgroup_multiply_accumulate(O_tile, U_new[mm], pf, O_tile);
     }
     metal::simdgroup_store(O_tile, &tg_buf[sg][0], 8ul);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     {
         const int t0 = c_idx * C + int(c0_l);
         if (t0 < SEQ) {
@@ -111,12 +111,12 @@ for (int c_idx = 0; c_idx < NC; ++c_idx) {
             o_out[o1] = T(tg_buf[sg][r1_l * 8u + c1_l]);
         }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // 3. Decay S and accumulate U_new[8, M] * K_dec[M, DK], staging each 8xDK strip of K_dec once.
     tg_buf[sg][r0_l * 8u + c0_l] = (r0_l == c0_l) ? dec : 0.0f;
     tg_buf[sg][r1_l * 8u + c1_l] = (r1_l == c1_l) ? dec : 0.0f;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     metal::simdgroup_float8x8 D_g;
     metal::simdgroup_load(D_g, &tg_buf[sg][0], 8ul);
     for (int kk = 0; kk < NK; ++kk) {
